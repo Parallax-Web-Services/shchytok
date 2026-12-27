@@ -146,6 +146,10 @@ class CompiledResourceVerificationTest(unittest.TestCase):
 
     def write_os_packs(self, *, product="Parallax Station", notification="Parallax Station"):
         self.strings["IDS_PRODUCT_OS_NAME"] = product
+        for size in (32, 192):
+            self.images[f"IDR_CHROME_APP_ICON_{size}"] = (
+                self.source / f"chrome/app/theme/chromium/chromeos/chrome_app_icon_{size}.png"
+            ).read_bytes()
         self.write_browser_packs()
         self.write_pack("gen/ash/strings/grit/ash_strings.h",
                         "gen/ash/strings/ash_strings_en-US.pak",
@@ -158,6 +162,16 @@ class CompiledResourceVerificationTest(unittest.TestCase):
     def test_os_verification_checks_both_real_pack_identities(self):
         self.write_os_packs()
         verifier.verify(self.source, self.output, configuration="os-development")
+
+    def test_os_verification_rejects_a_browser_logo_in_either_station_icon(self):
+        for size in (32, 192):
+            with self.subTest(size=size):
+                self.write_os_packs()
+                name = f"IDR_CHROME_APP_ICON_{size}"
+                self.images[name] = self.images["IDR_PRODUCT_LOGO_64"]
+                self.write_browser_packs()
+                with self.assertRaisesRegex(verifier.VerificationError, name):
+                    verifier.verify(self.source, self.output, configuration="os-development")
 
     def test_os_verification_rejects_upstream_and_previous_os_identities(self):
         for field, expected in (("product", "IDS_PRODUCT_OS_NAME"),

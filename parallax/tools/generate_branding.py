@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproduce Chromium's product icons from the original Parallax orbital SVG.
+"""Reproduce the browser icons and copy Station's approved Ash icons.
 
 Install parallax/branding/requirements.txt with Python 3.10+ and native Cairo.
 Only existing unbranded product assets are replaced. --check writes nothing.
@@ -20,6 +20,11 @@ from pathlib import Path
 PARALLAX_ROOT = Path(__file__).resolve().parents[1]
 LOGO = PARALLAX_ROOT / "branding" / "parallax-orbital.svg"
 LOGO_SHA256 = "fb6317a9dda1267265ad18147173aa60ee14696a18b5dde3221973de8dbb13a5"
+# Ash uses the supplied exports directly. Keep their bytes independent of the browser artwork.
+STATION_ICONS = {
+    "chrome_app_icon_32.png": ("parallax-32.png", "64204d74fe75d44736c73932999066eda67f671b66f0e2731791c8822bbb4b69"),
+    "chrome_app_icon_192.png": ("parallax-192.png", "d0a855bb5b03db1c5b2536020cb4600c8e57388be427cc350f5c49839e0f9aaf"),
+}
 THEME_ROOTS = (
     Path("chrome/app/theme/chromium"),
     Path("chrome/app/theme/default_100_percent/chromium"),
@@ -83,8 +88,11 @@ def discover(source_root: Path, image_module) -> list[Asset]:
     register(theme / "mac" / "app.icns", "icns")
     for path in sorted((theme / "mac" / "Assets.xcassets").rglob("*.png")):
         register(path, "png")
-    for path in sorted((theme / "chromeos").glob("chrome_app_icon_*.png")):
-        register(path, "png")
+    for name in STATION_ICONS:
+        path = theme / "chromeos" / name
+        if not path.is_file() or path.resolve() != path:
+            raise ValueError(f"Missing or indirect Station icon: {path}")
+        register(path, "station")
 
     if not any(asset.kind == "png" for asset in assets.values()):
         raise ValueError("No Chromium product PNGs found; use --source-root with the src checkout")
@@ -116,6 +124,13 @@ class Renderer:
         return self.cache[size].copy()
 
     def encode(self, asset: Asset) -> bytes:
+        if asset.kind == "station":
+            name, expected = STATION_ICONS[asset.path.name]
+            source = PARALLAX_ROOT / "branding/station" / name
+            data = source.read_bytes()
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError(f"Approved Station icon changed: {source}")
+            return data
         if asset.kind == "svg":
             return self.svg
         output = io.BytesIO()
@@ -164,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-root", type=Path, required=True,
                         help="Chromium src directory (for this fork: ./src)")
     parser.add_argument("--check", action="store_true",
-                        help="Compare every discovered asset with a fresh render; write nothing")
+                        help="Compare browser renders and approved Station icons without writing files")
     args = parser.parse_args(argv)
     try:
         from PIL import Image

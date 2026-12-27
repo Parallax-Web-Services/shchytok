@@ -5,7 +5,7 @@
 - SHA-256: `fb6317a9dda1267265ad18147173aa60ee14696a18b5dde3221973de8dbb13a5`
 - Original viewBox: `0 0 713.34 692.91`
 - Preserve the SVG's gradients, blending, transparency, and aspect ratio. Reference it as an image rather than inlining multiple copies with overlapping gradient IDs.
-- Application icons are rasterized from this source. Keep this original as the canonical vector asset.
+- Browser icons are rasterized from this source. Keep this original as the canonical vector asset.
 
 The existing marketing site uses Inter for interface text (`public/assets/site-fonts.css` and `site-chrome.css`). Its home palette includes deep purple `#120020`, `#21043b`, `#35105c`, accent purple `#9b4dff`, pale purple `#d9b8ff`, and warm paper `#f1e5d2` (`public/assets/parallax-home.css`). These are reference colors; the orbital mark retains its original multicolor gradients.
 
@@ -28,9 +28,9 @@ The covered existing assets are:
 - The Linux `product_logo*.xpm` assets. XPM has binary transparency, so its alpha is thresholded at 128 and its colors are deterministically quantized.
 - Windows `chromium.ico`, `chromium_doc.ico`, `chromium_pdf.ico`, and `app_list.ico`, preserving each file's existing frame sizes, plus the `win/tiles/*Logo.png` images.
 - macOS `app.icns` and the PNGs in `Assets.xcassets`.
-- ChromeOS `chrome_app_icon_*.png`.
+- Station’s native Ash shelf and window use `chrome_app_icon_192.png` and the companion `chrome_app_icon_32.png`. The generator checks the SHA-256 digests of the two approved PNGs in `branding/station/` and copies them byte for byte from the supplied Parallax Icons set. The Linux browser launcher keeps the orbital mark.
 
-Private-mode, isolated-app, password-manager, web-store, and PDF content icons keep their semantic artwork. The Windows PDF file-association product icon is branded. `--check` compares every covered file byte-for-byte with a fresh render, reports mismatches, and returns 1 without writing anything. Invalid source layouts, a changed canonical SVG, or missing dependencies return 2. Generation writes only changed files and renders all outputs successfully before beginning writes.
+Private-mode, isolated-app, password-manager, web-store, and PDF content icons keep their semantic artwork. The Windows PDF file-association product icon is branded. `--check` compares each output with its browser render or approved Station export, reports mismatches, and returns 1 without writing anything. Invalid source layouts, a changed canonical SVG, or missing dependencies return 2. Generation writes only changed files and renders all outputs successfully before beginning writes.
 
 Reproduction is deterministic with the same pinned Python packages and native Cairo version; PNG rendering can differ across native Cairo releases. No network calls, AI generation, credentials, or desktop interaction occur in the generator.
 

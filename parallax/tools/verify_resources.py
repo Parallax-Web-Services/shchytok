@@ -116,6 +116,8 @@ def verify(source_root: Path, output_dir: Path, *, configuration: str = "release
             ash_strings_header=output_dir / "gen/ash/strings/grit/ash_strings.h",
             ash_strings_pack=output_dir / "gen/ash/strings/ash_strings_en-US.pak",
         )
+        for size in (32, 192):
+            files[f"IDR_CHROME_APP_ICON_{size}"] = ROOT / f"parallax/branding/station/parallax-{size}.png"
     missing = [str(path) for path in files.values() if not path.is_file()]
     if missing:
         raise VerificationError("missing required files (build the focused resource targets):\n  "
@@ -177,6 +179,12 @@ def verify(source_root: Path, output_dir: Path, *, configuration: str = "release
             if resource_bytes(images, images_header, name) != expected:
                 raise VerificationError(f"{name} differs from the checked-in Parallax artwork")
 
+        if native_os:
+            for size in (32, 192):
+                name = f"IDR_CHROME_APP_ICON_{size}"
+                if resource_bytes(images, images_header, name) != files[name].read_bytes():
+                    raise VerificationError(f"{name} differs from the approved Station icon")
+
         verify_version_header(files["version_header"].read_text(encoding="utf-8"))
     finally:
         sys.path.pop(0)
@@ -198,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print("PASS: compiled Parallax product names, company, copyrights, orbital SVGs, and Linux icon.")
     if args.configuration == "os-development":
-        print("PASS: compiled Parallax Station product name and native Ash system notification identity.")
+        print("PASS: compiled Parallax Station name, Ash notification identity and app icons.")
     return 0
 
 
