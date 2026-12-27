@@ -156,6 +156,8 @@
   E(kActionShowHistory, IDC_SHOW_HISTORY) \
   E(kActionShowBookmarkManager, IDC_SHOW_BOOKMARK_MANAGER) \
   E(kActionShowDownloadsPage, IDC_SHOW_DOWNLOADS) \
+  E(kActionParallaxRemoteAccess, IDC_PARALLAX_REMOTE_ACCESS) \
+  E(kActionParallaxRemoteSupport, IDC_PARALLAX_REMOTE_SUPPORT) \
   E(kActionImportSettings, IDC_IMPORT_SETTINGS) \
   E(kActionOptions, IDC_OPTIONS) \
   E(kActionEditSearchEngines, IDC_EDIT_SEARCH_ENGINES) \
@@ -557,6 +559,7 @@
 
 #define SUBMENU_ACTION_IDS                                                     \
   E(kActionAppMenuRoot)                                                        \
+  E(kActionParallaxRemoteDesktopSubmenu, IDC_PARALLAX_REMOTE_DESKTOP_MENU)     \
   E(kActionBookmarksSubmenu, IDC_BOOKMARKS_MENU)                               \
   E(kActionBookmarkBarSubmenu, IDC_BOOKMARK_BAR_SUBMENU)                       \
   E(kActionPasswordsAndAutofillSubmenu, IDC_PASSWORDS_AND_AUTOFILL_MENU)       \

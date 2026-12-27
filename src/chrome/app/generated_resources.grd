@@ -1899,6 +1899,15 @@ are declared in tools/grit/grit_args.gni.
       <message name="IDS_IMPORT_SETTINGS_MENU_LABEL" desc="The app menu label to import bookmarks and settings.">
         Import bookmarks and settings...
       </message>
+      <message name="IDS_PARALLAX_REMOTE_DESKTOP" desc="Browser menu for accessing computers via Chrome Remote Desktop.">
+        Remote desktop
+      </message>
+      <message name="IDS_PARALLAX_REMOTE_ACCESS" desc="Open your Chrome Remote Desktop computers in a browser tab.">
+        Your computers
+      </message>
+      <message name="IDS_PARALLAX_REMOTE_SUPPORT" desc="Open the page to share or enter a one-time remote support code.">
+        One-time support
+      </message>
       <if expr="not use_titlecase">
 
         <message name="IDS_PROFILING_ENABLED" desc="The toggle to turn profiling on / off">

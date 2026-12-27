@@ -4451,6 +4451,26 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
           .SetAccelerator(GetAcceleratorForCommandId(IDC_SHOW_DOWNLOADS))
           .Build());
 
+  auto open_remote_tab = [](BrowserWindowInterface* browser, const GURL& url,
+                            actions::ActionItem*,
+                            actions::ActionInvocationContext) {
+    ShowSingletonTab(browser, url);
+  };
+  root_action_item_->AddChild(
+      ChromeMenuAction(
+          base::BindRepeating(open_remote_tab, bwi,
+                              GURL(chrome::kParallaxRemoteAccessURL)),
+          kActionParallaxRemoteAccess, IDS_PARALLAX_REMOTE_ACCESS,
+          IDS_PARALLAX_REMOTE_ACCESS, kDevicesIcon, /*is_pinnable=*/false)
+          .Build());
+  root_action_item_->AddChild(
+      ChromeMenuAction(
+          base::BindRepeating(open_remote_tab, bwi,
+                              GURL(chrome::kParallaxRemoteSupportURL)),
+          kActionParallaxRemoteSupport, IDS_PARALLAX_REMOTE_SUPPORT,
+          IDS_PARALLAX_REMOTE_SUPPORT, kHelpCustomIcon, /*is_pinnable=*/false)
+          .Build());
+
   root_action_item_->AddChild(
       actions::ActionItem::Builder(
           base::BindRepeating(
@@ -4941,6 +4961,12 @@ void BrowserActions::InitializeSubmenuActions() {
 
   root_action_item_->AddChild(
       actions::ActionItem::Builder().SetActionId(kActionAppMenuRoot).Build());
+
+  root_action_item_->AddChild(
+      ChromeMenuAction(base::DoNothing(), kActionParallaxRemoteDesktopSubmenu,
+                       IDS_PARALLAX_REMOTE_DESKTOP, IDS_PARALLAX_REMOTE_DESKTOP,
+                       kDesktopWindowsIcon, /*is_pinnable=*/false)
+          .Build());
 
   root_action_item_->AddChild(
       ChromeMenuAction(

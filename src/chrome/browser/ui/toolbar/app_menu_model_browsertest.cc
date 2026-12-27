@@ -8,6 +8,7 @@
 #include <optional>
 #include <vector>
 
+#include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/memory/ptr_util.h"
 #include "base/test/metrics/histogram_tester.h"
@@ -35,6 +36,7 @@
 #include "chrome/browser/ui/safety_hub/safety_hub_test_util.h"
 #include "chrome/browser/ui/startup/default_browser_prompt/default_browser_prompt_manager.h"
 #include "chrome/browser/ui/tabs/recent_tabs_sub_menu_model.h"
+#include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/toolbar/app_menu_icon_controller.h"
 #include "chrome/browser/ui/toolbar/bookmark_sub_menu_model.h"
 #include "chrome/browser/ui/ui_features.h"
@@ -55,7 +57,10 @@
 #include "components/signin/public/identity_manager/identity_test_utils.h"
 #include "components/sync/base/features.h"
 #include "components/sync/test/test_sync_service.h"
+#include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_test.h"
+#include "content/public/test/browser_test_utils.h"
+#include "content/public/test/url_loader_interceptor.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/base/ui_base_features.h"
 
@@ -300,6 +305,42 @@ IN_PROC_BROWSER_TEST_F(AppMenuModelTest, DefaultBrowserPrompt) {
   EXPECT_TRUE(model.IsEnabledAt(default_prompt_index));
 }
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+IN_PROC_BROWSER_TEST_F(AppMenuModelTest, RemoteDesktopTabs) {
+  content::URLLoaderInterceptor intercept(base::BindRepeating(
+      [](content::URLLoaderInterceptor::RequestParams* request) {
+        if (request->url_request.url.host() != "remotedesktop.google.com") {
+          return false;
+        }
+        content::URLLoaderInterceptor::WriteResponse(
+            "HTTP/1.1 200 OK\nContent-Type: text/html\n\n",
+            "<title>Test computer</title>", request->client.get());
+        return true;
+      }));
+  AppMenuModel model(this, browser());
+  model.Init();
+  auto index = model.GetIndexOfCommandId(IDC_PARALLAX_REMOTE_DESKTOP_MENU);
+  ASSERT_TRUE(index);
+  ASSERT_TRUE(model.IsEnabledAt(*index));
+  auto* menu = model.GetSubmenuModelAt(*index);
+  ASSERT_TRUE(menu);
+  ASSERT_EQ(2u, menu->GetItemCount());
+  auto* tabs = browser()->GetTabStripModel();
+  const int initial_count = tabs->count();
+  auto open = [&](size_t item, const char* url, int extra_tabs) {
+    ASSERT_TRUE(menu->IsEnabledAt(item));
+    menu->ActivatedAt(item);
+    ASSERT_EQ(initial_count + extra_tabs, tabs->count());
+    auto* contents = tabs->GetActiveWebContents();
+    ASSERT_TRUE(contents);
+    ASSERT_TRUE(content::WaitForLoadStop(contents));
+    EXPECT_EQ(profile(), contents->GetBrowserContext());
+    EXPECT_EQ(GURL(url), contents->GetLastCommittedURL());
+  };
+  open(0, "https://remotedesktop.google.com/access", 1);
+  open(1, "https://remotedesktop.google.com/support", 2);
+  open(0, "https://remotedesktop.google.com/access", 2);
+}
 
 IN_PROC_BROWSER_TEST_F(AppMenuModelTest, PerformanceItem) {
   AppMenuModel model(this, browser());

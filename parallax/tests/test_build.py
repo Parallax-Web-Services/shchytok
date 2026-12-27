@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import configparser
 import importlib.util
 import os
 from pathlib import Path
@@ -346,6 +347,49 @@ class WorkflowTests(unittest.TestCase):
         binary.touch()
         args = launch.launch_arguments(self.root, "development", ["--user-data-dir=/tmp/parallax-test"])
         self.assertEqual(sum(arg.startswith("--user-data-dir") for arg in args), 1)
+
+    def test_remote_desktop_uses_the_selected_browser_and_its_normal_profile(self):
+        for configuration, output, profile in (
+            ("release", "Parallax", "parallax"),
+            ("development", "ParallaxDevelopment", "parallax-development"),
+            ("os-development", "ParallaxStation", "parallax-station-development"),
+        ):
+            binary = self.root / "src/out" / output / "chrome"
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            config = self.root / "isolated profiles"
+            for action in ("access", "support"):
+                with self.subTest(configuration=configuration, action=action), \
+                        patch.object(launch, "ROOT", self.root), \
+                        patch.object(launch.sys, "platform", "linux"), \
+                        patch.object(os, "geteuid", return_value=1000, create=True), \
+                        patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}), \
+                        patch.object(os, "execv") as execute:
+                    self.assertEqual(launch.main(["--configuration", configuration, "--remote-desktop", action]), 0)
+                    normal = launch.launch_arguments(self.root, configuration, [])
+                    self.assertIn(f"--user-data-dir={config / profile}", normal)
+                    execute.assert_called_once_with(str(binary), [*normal, f"https://remotedesktop.google.com/{action}"])
+
+    def test_remote_desktop_rejects_custom_destinations_flags_and_profiles(self):
+        for arguments in (
+            ["https://example.test"], ["access", "https://example.test"],
+            ["support", "--", "--user-data-dir=/other"], ["access", "--", "--no-sandbox"],
+            ["support", "--", "--load-extension=/other"],
+        ):
+            with self.subTest(arguments=arguments), patch.object(os, "execv") as execute, \
+                    patch.object(launch.sys, "stderr"), self.assertRaises(SystemExit) as error:
+                launch.main(["--remote-desktop", *arguments])
+            self.assertEqual(error.exception.code, 2)
+            execute.assert_not_called()
+
+    def test_desktop_actions_pass_fixed_urls_to_the_installed_browser_wrapper(self):
+        desktop = configparser.ConfigParser(interpolation=None)
+        desktop.read(TOOLS.parent / "parallax.desktop", encoding="utf-8")
+        self.assertEqual(desktop["Desktop Entry"]["Exec"], "parallax %U")
+        self.assertEqual(desktop["Desktop Entry"]["Actions"], "RemoteAccess;RemoteSupport;")
+        for action in ("access", "support"):
+            self.assertEqual(desktop[f"Desktop Action Remote{action.title()}"]["Exec"],
+                             "parallax " + launch.REMOTE_DESKTOP_URLS[action])
 
 
 if __name__ == "__main__":

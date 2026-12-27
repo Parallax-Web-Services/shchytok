@@ -390,6 +390,12 @@ inline constexpr char kPageInfoHelpCenterURL[] =
     "https://support.google.com/chrome?p=ui_security_indicator";
 #endif
 
+// Top-level pages for the Parallax Remote desktop menu.
+inline constexpr char kParallaxRemoteAccessURL[] =
+    "https://remotedesktop.google.com/access";
+inline constexpr char kParallaxRemoteSupportURL[] =
+    "https://remotedesktop.google.com/support";
+
 // Help center article URL for automated password change.
 inline constexpr char16_t kPasswordChangeLearnMoreURL[] =
     u"https://support.google.com/chrome?p=automatedpasswordchange";

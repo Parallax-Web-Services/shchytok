@@ -11,3 +11,12 @@ Categories=Network;WebBrowser;
 MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
 StartupNotify=true
 StartupWMClass=parallax
+Actions=RemoteAccess;RemoteSupport;
+
+[Desktop Action RemoteAccess]
+Name=Access a remote computer
+Exec=parallax https://remotedesktop.google.com/access
+
+[Desktop Action RemoteSupport]
+Name=Give or get remote support
+Exec=parallax https://remotedesktop.google.com/support

@@ -4,6 +4,14 @@ Parallax Station is a browser-first business operating environment under develop
 
 The native system shell is **Ash**, the ChromeOS window manager and system UI already included in this Chromium fork. **Helm** is intended to supply business interface components within that environment. These have separate responsibilities: Ash owns windows, the shelf, launcher, notifications, and system controls; the Parallax workspace owns business navigation and work.
 
+## Remote desktop
+
+Open the main browser menu and choose **Remote desktop → Your computers** or **Remote desktop → One-time support**. Each command opens the [Google access page](https://remotedesktop.google.com/access) or [support page](https://remotedesktop.google.com/support) in the current browser profile. Choosing the same destination again focuses its tab if the URL still matches. An active session at another URL keeps its own tab. Sign-in, approval, the PIN and disconnection stay with the site.
+
+Use `python3 parallax/tools/launch.py --configuration os-development --remote-desktop access` to start directly on the access page. Use `support` for one-time help. The Linux desktop entry includes both actions.
+
+The [browser roadmap](BROWSER-PARITY.md) covers the Windows port, everyday Chrome and Edge workflows and release checks.
+
 ## Current development target
 
 The [native Windows Station host](../station/windows/README.md) is a separate

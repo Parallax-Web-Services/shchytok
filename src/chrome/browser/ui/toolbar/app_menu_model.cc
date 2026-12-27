@@ -2166,6 +2166,19 @@ void AppMenuModel::Build() {
       features::IsRoundedIconsEnabled() ? kDownloadIcon : kDownloadMenuOldIcon);
   SetElementIdentifierAt(GetIndexOfCommandId(IDC_SHOW_DOWNLOADS).value(),
                          kDownloadsMenuItem);
+
+  auto remote_desktop = std::make_unique<ui::SimpleMenuModel>(this);
+  AddItemWithStringIdAndVectorIcon(remote_desktop.get(),
+                                   IDC_PARALLAX_REMOTE_ACCESS,
+                                   IDS_PARALLAX_REMOTE_ACCESS, kDevicesIcon);
+  AddItemWithStringIdAndVectorIcon(
+      remote_desktop.get(), IDC_PARALLAX_REMOTE_SUPPORT,
+      IDS_PARALLAX_REMOTE_SUPPORT, kHelpCustomIcon);
+  AddSubMenuWithStringIdAndVectorIcon(
+      this, IDC_PARALLAX_REMOTE_DESKTOP_MENU, IDS_PARALLAX_REMOTE_DESKTOP,
+      remote_desktop.get(), kDesktopWindowsIcon);
+  sub_menus_.push_back(std::move(remote_desktop));
+
   if (!browser_->GetProfile()->IsGuestSession()) {
     bookmark_sub_menu_model_ =
         std::make_unique<BookmarkSubMenuModel>(this, browser_);

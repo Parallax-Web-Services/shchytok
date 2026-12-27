@@ -14,6 +14,10 @@ OUTPUTS = {"release": "Parallax", "development": "ParallaxDevelopment",
            "os-development": "ParallaxStation"}
 PROFILES = {"release": "parallax", "development": "parallax-development",
             "os-development": "parallax-station-development"}
+REMOTE_DESKTOP_URLS = {
+    "access": "https://remotedesktop.google.com/access",
+    "support": "https://remotedesktop.google.com/support",
+}
 UNSAFE_FLAGS = {
     "--no-sandbox", "--disable-setuid-sandbox", "--disable-seccomp-filter-sandbox",
     "--disable-namespace-sandbox", "--disable-gpu-sandbox", "--single-process",
@@ -41,9 +45,15 @@ def launch_arguments(root: Path, configuration: str, browser_args: list[str]) ->
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--configuration", choices=tuple(OUTPUTS), default="release")
+    parser.add_argument("--remote-desktop", choices=tuple(REMOTE_DESKTOP_URLS),
+                        help="Open Chrome Remote Desktop in a regular tab in the selected profile")
     parser.add_argument("browser_args", nargs=argparse.REMAINDER, help="Browser arguments after --")
     args = parser.parse_args(argv)
     browser_args = args.browser_args[1:] if args.browser_args[:1] == ["--"] else args.browser_args
+    if args.remote_desktop:
+        if browser_args:
+            parser.error("--remote-desktop cannot be combined with browser arguments")
+        browser_args = [REMOTE_DESKTOP_URLS[args.remote_desktop]]
     try:
         if sys.platform != "linux":
             raise ValueError("This launcher supports Linux builds")
