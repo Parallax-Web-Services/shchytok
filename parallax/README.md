@@ -57,6 +57,8 @@ Set-Location D:\px
 
 The script checks branding, version and Remote Desktop menu commands, uses pinned depot_tools and a separate Windows-only gclient configuration, then compiles the Chromium installer archive with Siso. Supply `-DepotTools D:\px-tools\depot_tools` for an existing clean checkout at the pinned revision. Use `-Action Fetch` to download dependencies without running SDK hooks during toolchain installation. Use `-SkipSync` for incremental compilation after a successful dependency sync at the same revision. `-Action CheckSource` checks the source layout without installing tools or downloading dependencies.
 
+With [optional compile workers](tools/compileworker/README.md), use `-CompilerWrapper D:\tools\station-cc.exe` on the first and subsequent builds. Windows retains the SDK and linker. Only trusted worker hosts should receive LLVM intermediate files. Omitting the option keeps the build local.
+
 Pass the printed `Chrome-bin` directory to the [Station](https://github.com/Parallax-Web-Services/station) Windows build. The executable and its matching version directory must stay together. Example from the Station checkout, with `$browser` set to the printed directory and a fresh output directory:
 
 ```powershell

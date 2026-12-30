@@ -4,6 +4,7 @@ param(
     [ValidateSet('CheckSource','Doctor','Fetch','Build')][string]$Action = 'Build',
     [ValidateRange(1,256)][int]$Jobs = 8,
     [string]$DepotTools,
+    [string]$CompilerWrapper,
     [switch]$SkipSync
 )
 $ErrorActionPreference = 'Stop'
@@ -45,6 +46,13 @@ $targets = 'target_os = ["linux", "chromeos"]'
 if (!$client.Contains($targets) -or !$client.Contains('target_os_only = True')) { throw 'Review changes to the Chromium checkout configuration.' }
 $client = $client.Replace($targets,'target_os = ["win"]')
 $preset = Read-SourceText 'parallax\config\windows.gn'
+if ($CompilerWrapper) {
+    $wrapper = Get-Item -LiteralPath $CompilerWrapper
+    if ($wrapper.PSIsContainer -or $wrapper.FullName -notmatch '^[A-Za-z]:\\[A-Za-z0-9_.\\-]+\.exe$') {
+        throw 'Provide an absolute, trusted compiler wrapper executable on a local drive without spaces.'
+    }
+    $preset += 'cc_wrapper = "' + $wrapper.FullName.Replace('\','/') + '"' + "`n"
+}
 Write-Output "Parallax Chromium $tag, Windows x64, depot_tools $revision"
 if ($Action -eq 'CheckSource') { return }
 
