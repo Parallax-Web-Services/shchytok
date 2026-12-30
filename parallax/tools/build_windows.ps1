@@ -121,8 +121,13 @@ try {
     Set-Location -LiteralPath $source
     [IO.Directory]::CreateDirectory($output) | Out-Null
     Write-PreservedFile (Join-Path $output 'args.gn') $preset
-    Invoke-CheckedTool (Join-Path $tools 'gn.bat') @('gen','out/ParallaxWindows','--check')
-    Invoke-CheckedTool (Join-Path $tools 'autoninja.bat') @('-C','out/ParallaxWindows','-j',"$Jobs",'chrome/installer/mini_installer:mini_installer_archive')
+    # Siso regenerates an existing manifest when its declared inputs change.
+    # Keep the full GN include check for a fresh tree or a dependency sync.
+    if (!$SkipSync -or !(Test-Path -LiteralPath (Join-Path $output 'build.ninja') -PathType Leaf)) {
+        Invoke-CheckedTool (Join-Path $tools 'gn.bat') @('gen','out/ParallaxWindows','--check')
+    }
+    # The pinned autoninja drops -j values above the number of logical CPUs.
+    Invoke-CheckedTool (Join-Path $tools 'autoninja.bat') @('-C','out/ParallaxWindows',"-local_jobs=$Jobs",'chrome/installer/mini_installer:mini_installer_archive')
     # Use Chromium's own installer file list. Never run setup.exe.
     $archive = Join-Path $output 'chrome.7z'
     $package = Join-Path $output ('station-' + (Get-FileHash -LiteralPath $archive).Hash.Substring(0,16))
