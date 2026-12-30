@@ -8,7 +8,7 @@ The same source also supports the native Ash `os-development` target. See [the P
 
 ## Build on Linux
 
-The first build workflow targets **Linux x86-64**. Use a Linux checkout path without spaces, Git, Python **3.10 or newer** (3.11+ recommended), **more than 16 GiB RAM**, and **at least 100 GiB free disk space**. Allow additional room for dependencies, debug outputs and future upgrades. A full build can take hours. Windows and macOS compilation and packaging have not been validated.
+The first build workflow targets **Linux x86-64**. Use a Linux checkout path without spaces, Git, Python **3.10 or newer** (3.11+ recommended), **more than 16 GiB RAM**, and **at least 100 GiB free disk space**. Allow additional room for dependencies, debug outputs and future upgrades. A full build can take hours. For the Windows browser package, see the Windows section below. macOS builds are unvalidated.
 
 Run these commands from the outer repository root. The Linux system dependency installer may request administrator access; the Parallax scripts never install system packages automatically.
 
@@ -43,6 +43,27 @@ python3 parallax/tools/build.py build --configuration development --jobs 16
 The browser presets produce `src/out/Parallax/chrome` for `release` and `src/out/ParallaxDevelopment/chrome` for `development`. The `os-development` preset produces `src/out/ParallaxStation/chrome` with the native ChromeOS/Ash system UI running on the Linux host. All presets use local compilation with Siso through `autoninja`; no remote build account is required. The release preset uses optimization with limited symbols and disables PGO profile consumption. It is an initial local build preset, not an official Chrome distribution configuration.
 
 Once branding and system dependencies are ready, `python3 parallax/tools/build.py all` combines bootstrap, dependency sync and build. It validates checked-in branding and does not regenerate it automatically.
+
+## Windows x64 browser for Station
+
+Use a separate, clean Windows checkout on a local NTFS volume. The checkout owns the source, dependencies and output directories. Allow at least 100 GiB free, preferably more for incremental work. Install Git for Windows, Visual Studio 2026 C++ build tools with x64 and MFC/ATL support, the Windows SDK in the 10.0.28000 series (10.0.28000.2270 or later), and SDK Debugging Tools 10.0.26100.3323 or later. See [the pinned Chromium instructions](../src/docs/windows_build_instructions.md).
+
+```powershell
+git clone --single-branch --branch codex/parallax-chromium --config core.autocrlf=false --config core.longpaths=true https://github.com/Parallax-Web-Services/shchytok.git D:\px
+Set-Location D:\px
+.\parallax\tools\build_windows.ps1 -Action Doctor
+.\parallax\tools\build_windows.ps1 -Jobs 8
+```
+
+The script checks branding, version and Remote Desktop menu commands, uses pinned depot_tools and a separate Windows-only gclient configuration, then compiles the Chromium installer archive with Siso. Supply `-DepotTools D:\px-tools\depot_tools` for an existing clean checkout at the pinned revision. Use `-Action Fetch` to download dependencies without running SDK hooks during toolchain installation. Use `-SkipSync` for incremental compilation after a successful dependency sync at the same revision. `-Action CheckSource` checks the source layout without installing tools or downloading dependencies.
+
+Pass the printed `Chrome-bin` directory to the [Station](https://github.com/Parallax-Web-Services/station) Windows build. The executable and its matching version directory must stay together. Example from the Station checkout, with `$browser` set to the printed directory and a fresh output directory:
+
+```powershell
+.\windows\build.ps1 -BrowserDirectory $browser -OutputDirectory D:\StationPackage\app -SmokeTest
+```
+
+This produces an unsigned local build. Before public distribution, review the Chromium security baseline and notices, sign the release, and arrange browser updates. The build does not install Chromium globally or register it as the system browser.
 
 ## Launch
 
