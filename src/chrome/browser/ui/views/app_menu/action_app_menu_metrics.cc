@@ -331,6 +331,11 @@ void ActionAppMenuMetrics::LogMenuActionWithId(actions::ActionId action_id) {
     case kActionShowDownloadsPage:
       RecordAction(MENU_ACTION_SHOW_DOWNLOADS, "ShowDownloads");
       break;
+    case kActionParallaxRemoteAccess:
+    case kActionParallaxRemoteSupport:
+      // Fork-specific actions have no entry in Chromium's MenuAction enum.
+      RecordTimeToAction();
+      break;
     case kActionOptions:
       RecordAction(MENU_ACTION_OPTIONS, "Settings");
       break;

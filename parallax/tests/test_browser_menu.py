@@ -36,6 +36,13 @@ class RemoteDesktopMenuTests(unittest.TestCase):
             r"\.AddAction\(kActionParallaxRemoteSupport\)",
         )
 
+    def test_action_menu_clicks_have_metrics_cases(self):
+        # Unhandled actions hit NOTREACHED on invocation, even in release builds.
+        source = (CHROME / "browser/ui/views/app_menu/action_app_menu_metrics.cc").read_text()
+        dispatch = source.split("void ActionAppMenuMetrics::LogMenuActionWithId(", 1)[1]
+        for name in ("Access", "Support"):
+            self.assertIn("case kActionParallaxRemote" + name + ":", dispatch)
+
     def test_access_opens_account_computers(self):
         constants = (CHROME / "common/url_constants.h").read_text()
         self.assertRegex(constants, r'kParallaxRemoteAccessURL\[\]\s*=\s*"https://slipstream\.codes/station/computers";')
