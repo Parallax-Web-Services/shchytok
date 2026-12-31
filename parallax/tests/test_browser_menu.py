@@ -1,4 +1,4 @@
-"""Catch collisions with newly allocated Chromium commands before compiling."""
+"""Check command allocation and both Chromium desktop menu implementations."""
 
 from pathlib import Path
 import re
@@ -19,6 +19,22 @@ class RemoteDesktopMenuTests(unittest.TestCase):
                 self.assertEqual(len(ids), 1)
                 self.assertEqual([command for command, number in commands if number == ids[0]], [name])
                 self.assertEqual(actions.count(", " + name + ")"), 1)
+
+    def test_remote_desktop_is_in_both_app_menus(self):
+        ui = CHROME / "browser/ui"
+        classic = (ui / "toolbar/app_menu_model.cc").read_text()
+        current = (ui / "views/app_menu/action_app_menu_manager.cc").read_text()
+        registered = (ui / "browser_actions.cc").read_text()
+        for command in ("ACCESS", "SUPPORT", "DESKTOP_MENU"):
+            self.assertIn("IDC_PARALLAX_REMOTE_" + command, classic)
+        for name in ("DesktopSubmenu", "Access", "Support"):
+            self.assertIn("kActionParallaxRemote" + name, registered)
+        self.assertRegex(
+            current,
+            r"(?s)\.AddSubmenu\(\s*kActionParallaxRemoteDesktopSubmenu,[^}]*"
+            r"\.AddAction\(kActionParallaxRemoteAccess\)\s*"
+            r"\.AddAction\(kActionParallaxRemoteSupport\)",
+        )
 
     def test_access_opens_account_computers(self):
         constants = (CHROME / "common/url_constants.h").read_text()

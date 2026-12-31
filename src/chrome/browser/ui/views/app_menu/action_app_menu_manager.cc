@@ -797,6 +797,12 @@ void ActionAppMenuManager::AddYourChromeActions(actions::ActionItem* root) {
         section.AddAction(kActionShowDownloadsPage,
                           {.element_id = AppMenuModel::kDownloadsMenuItem});
 
+        section.AddSubmenu(
+            kActionParallaxRemoteDesktopSubmenu, [](AppMenuBuilder& sub) {
+              sub.AddAction(kActionParallaxRemoteAccess)
+                  .AddAction(kActionParallaxRemoteSupport);
+            });
+
         if (!profile->IsGuestSession()) {
           section.AddDynamicSubmenu(
               kActionBookmarksSubmenu,
