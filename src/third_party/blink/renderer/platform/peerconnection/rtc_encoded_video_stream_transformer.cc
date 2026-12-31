@@ -6,21 +6,28 @@
 
 #include <inttypes.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
 #include <utility>
 
+#include "base/location.h"
 #include "base/memory/ptr_util.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/strings/stringprintf.h"
 #include "base/synchronization/lock.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/thread_annotations.h"
 #include "third_party/blink/public/platform/modules/webrtc/webrtc_logging.h"
-#include "third_party/blink/renderer/platform/heap/persistent.h"
-#include "third_party/blink/renderer/platform/peerconnection/rtc_scoped_refptr_cross_thread_copier.h"
 #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
-#include "third_party/blink/renderer/platform/wtf/cross_thread_copier_base.h"
-#include "third_party/blink/renderer/platform/wtf/cross_thread_copier_std.h"
 #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
 #include "third_party/blink/renderer/platform/wtf/thread_safe_ref_counted.h"
+#include "third_party/blink/renderer/platform/wtf/vector.h"
+#include "third_party/blink/renderer/platform/wtf/wtf_size_t.h"
 #include "third_party/webrtc/api/frame_transformer_interface.h"
+#include "third_party/webrtc/api/metronome/metronome.h"
+#include "third_party/webrtc/api/scoped_refptr.h"
 #include "third_party/webrtc/rtc_base/ref_counted_object.h"
 
 namespace blink {
@@ -286,6 +293,13 @@ void RTCEncodedVideoStreamTransformer::Broker::StartShortCircuiting() {
   }
 }
 
+void RTCEncodedVideoStreamTransformer::Broker::StopShortCircuiting() {
+  base::AutoLock locker(transformer_lock_);
+  if (transformer_) {
+    transformer_->StopShortCircuiting();
+  }
+}
+
 RTCEncodedVideoStreamTransformer::RTCEncodedVideoStreamTransformer(
     scoped_refptr<base::SingleThreadTaskRunner> realm_task_runner,
     std::unique_ptr<Metronome> metronome)
@@ -402,6 +416,14 @@ void RTCEncodedVideoStreamTransformer::StartShortCircuiting() {
                          buffered_frames.size()));
   for (auto& buffered_frame : buffered_frames) {
     SendFrameToSink(std::move(buffered_frame));
+  }
+}
+
+void RTCEncodedVideoStreamTransformer::StopShortCircuiting() {
+  base::AutoLock locker(sink_lock_);
+  short_circuit_ = false;
+  for (const auto& sink_callback : send_frame_to_sink_callbacks_) {
+    sink_callback.second->StopShortCircuiting();
   }
 }
 

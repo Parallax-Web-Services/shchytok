@@ -8,7 +8,7 @@ import {webUIListenerCallback} from 'chrome://resources/js/cr.js';
 import {PromiseResolver} from 'chrome://resources/js/promise_resolver.js';
 import type {ClearBrowsingDataResult, SettingsCheckboxElement, SettingsClearBrowsingDataDialogElement, SettingsHistoryDeletionDialogElement} from 'chrome://settings/lazy_load.js';
 import {BrowsingDataType, ClearBrowsingDataBrowserProxyImpl, getDataTypePrefName, getTimePeriodString, TimePeriod} from 'chrome://settings/lazy_load.js';
-import {loadTimeData, MetricsBrowserProxyImpl, PrefService, resetRouterForTesting, Router, routes, SignedInState, StatusAction, SyncBrowserProxyImpl} from 'chrome://settings/settings.js';
+import {AiSettingsSection, loadTimeData, MetricsBrowserProxyImpl, PrefService, resetRouterForTesting, Router, routes, SignedInState, StatusAction, SyncBrowserProxyImpl} from 'chrome://settings/settings.js';
 import {assertArrayEquals, assertEquals, assertFalse, assertNotReached, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {eventToPromise, isVisible, microtasksFinished} from 'chrome://webui-test/test_util.js';
 
@@ -40,7 +40,10 @@ suite('DeleteBrowsingDataDialog', function() {
     MetricsBrowserProxyImpl.setInstance(testMetricsBrowserProxy);
 
     await setClearBrowsingDataPrefs(false);
-    loadTimeData.overrideValues({showGlicSettings: true});
+    loadTimeData.overrideValues({
+      aiSettingsSection: AiSettingsSection.GEMINI,
+      showDeleteSkillsDataType: false,
+    });
     return createDialog();
   });
 
@@ -64,6 +67,8 @@ suite('DeleteBrowsingDataDialog', function() {
     await prefService.setPrefValue(
         getDataTypePrefName(BrowsingDataType.HOSTED_APPS_DATA),
         enableCheckboxes);
+    await prefService.setPrefValue(
+        getDataTypePrefName(BrowsingDataType.SKILLS), enableCheckboxes);
   }
 
   async function createDialog() {
@@ -134,9 +139,52 @@ suite('DeleteBrowsingDataDialog', function() {
 
   test('CancelButton', async function() {
     dialog.$.cancelButton.click();
+    await testMetricsBrowserProxy.whenCalled(
+        'recordClearBrowsingDataCancelled');
     await eventToPromise('close', dialog);
   });
 
+  test('DialogEscapeKey', async function() {
+    // Pressing Escape on the native dialog dispatches 'cancel', which should
+    // record cancellation when deletion is not in progress.
+    dialog.$.deleteBrowsingDataDialog.getNative().dispatchEvent(
+        new Event('cancel'));
+    await testMetricsBrowserProxy.whenCalled(
+        'recordClearBrowsingDataCancelled');
+  });
+
+  test('DialogCancelIgnoredWhileDeleting', async function() {
+    // Neither clicking the disabled Cancel button nor a native 'cancel' event
+    // while deletion is in progress should record cancellation.
+    const historyCheckbox = getCheckboxForDataType(BrowsingDataType.HISTORY);
+    assertTrue(!!historyCheckbox);
+    historyCheckbox.$.checkbox.click();
+    await microtasksFinished();
+
+    const promiseResolver = new PromiseResolver<ClearBrowsingDataResult>();
+    testClearBrowsingDataBrowserProxy.setClearBrowsingDataPromise(
+        promiseResolver.promise);
+    dialog.$.deleteButton.click();
+    await testClearBrowsingDataBrowserProxy.whenCalled('clearBrowsingData');
+    await microtasksFinished();
+
+    assertTrue(dialog.$.cancelButton.disabled);
+    dialog.$.cancelButton.click();
+    dialog.$.deleteBrowsingDataDialog.getNative().dispatchEvent(
+        new Event('cancel'));
+    await microtasksFinished();
+    assertEquals(
+        0,
+        testMetricsBrowserProxy.getCallCount(
+            'recordClearBrowsingDataCancelled'));
+
+    promiseResolver.resolve(
+        {showHistoryNotice: false, showPasswordsNotice: false});
+    await promiseResolver.promise;
+  });
+
+  // <if expr="not is_macosx">
+  // TODO(crbug.com/594650277): Flaky on Mac.
   test('DeleteButton', async function() {
     // Initially the button is disabled because no checkbox is selected and the
     // spinner is not visible.
@@ -184,6 +232,7 @@ suite('DeleteBrowsingDataDialog', function() {
     promiseResolver.resolve(
         {showHistoryNotice: false, showPasswordsNotice: false});
   });
+  // </if>
 
   test('DeleteButtonLabel', async function() {
     // Signed out: Button label should be "delete data from device".
@@ -517,6 +566,99 @@ suite('DeleteBrowsingDataDialog', function() {
     assertEquals(
         'browser.clear_data.hosted_apps_data',
         getDataTypePrefName(BrowsingDataType.HOSTED_APPS_DATA));
+    assertEquals(
+        'browser.clear_data.skills',
+        getDataTypePrefName(BrowsingDataType.SKILLS));
+  });
+
+  test('SkillsCheckboxHiddenWhenUnavailable', async function() {
+    dialog.$.showMoreButton.click();
+    await microtasksFinished();
+
+    assertEquals(undefined, getCheckboxForDataType(BrowsingDataType.SKILLS));
+  });
+
+  test('SkillsCheckboxVisibleWhenAvailable', async function() {
+    loadTimeData.overrideValues({showDeleteSkillsDataType: true});
+    await createDialog();
+
+    verifyCheckboxesVisibleForDataTypesInOrder([
+      BrowsingDataType.HISTORY,
+      BrowsingDataType.SITE_DATA,
+      BrowsingDataType.CACHE,
+    ]);
+
+    dialog.$.showMoreButton.click();
+    await microtasksFinished();
+
+    verifyCheckboxesVisibleForDataTypesInOrder([
+      BrowsingDataType.HISTORY,
+      BrowsingDataType.SITE_DATA,
+      BrowsingDataType.CACHE,
+      BrowsingDataType.DOWNLOADS,
+      BrowsingDataType.FORM_DATA,
+      BrowsingDataType.SITE_SETTINGS,
+      BrowsingDataType.HOSTED_APPS_DATA,
+      BrowsingDataType.SKILLS,
+    ]);
+
+    const skillsCheckbox = getCheckboxForDataType(BrowsingDataType.SKILLS);
+    assertTrue(!!skillsCheckbox);
+    assertEquals(
+        loadTimeData.getString('clearSkills'),
+        skillsCheckbox.querySelector('.checkbox-title')!.textContent.trim());
+
+    webUIListenerCallback(
+        'browsing-data-counter-text-update', 'browser.clear_data.skills',
+        'skills result');
+    await microtasksFinished();
+    assertEquals(
+        'skills result',
+        getCheckboxForDataType(BrowsingDataType.SKILLS)!.subLabelHtml);
+  });
+
+  test('SkillsCheckboxExpandedWhenPrefSelected', async function() {
+    loadTimeData.overrideValues({showDeleteSkillsDataType: true});
+    await prefService.setPrefValue(
+        getDataTypePrefName(BrowsingDataType.SKILLS), true);
+    await createDialog();
+
+    verifyCheckboxesVisibleForDataTypesInOrder([
+      BrowsingDataType.HISTORY,
+      BrowsingDataType.SITE_DATA,
+      BrowsingDataType.CACHE,
+      BrowsingDataType.SKILLS,
+    ]);
+  });
+
+  test('ClearSkillsData', async function() {
+    loadTimeData.overrideValues({showDeleteSkillsDataType: true});
+    await createDialog();
+
+    dialog.$.showMoreButton.click();
+    await microtasksFinished();
+    const skillsCheckbox = getCheckboxForDataType(BrowsingDataType.SKILLS);
+    assertTrue(!!skillsCheckbox);
+    skillsCheckbox.$.checkbox.click();
+    await microtasksFinished();
+    assertFalse(dialog.$.deleteButton.disabled);
+
+    const promiseResolver = new PromiseResolver<ClearBrowsingDataResult>();
+    testClearBrowsingDataBrowserProxy.setClearBrowsingDataPromise(
+        promiseResolver.promise);
+    dialog.$.deleteButton.click();
+
+    // Verify the Skills pref is updated.
+    assertEquals(true, prefService.getPref('browser.clear_data.skills').value);
+
+    // Verify the Skills datatype is sent to the proxy.
+    const args =
+        await testClearBrowsingDataBrowserProxy.whenCalled('clearBrowsingData');
+    assertArrayEquals(['browser.clear_data.skills'], args[0]);
+
+    promiseResolver.resolve(
+        {showHistoryNotice: false, showPasswordsNotice: false});
+    await promiseResolver.promise;
   });
 
   test('TimePeriodChangesRestartCounters', async function() {
@@ -655,7 +797,7 @@ suite('DeleteBrowsingDataDialog', function() {
 
   test('OtherGoogleDataRow', async function() {
     loadTimeData.overrideValues({
-      showGlicSettings: false,
+      aiSettingsSection: AiSettingsSection.NONE,
     });
     await createDialog();
     function setSignedInAndDseState(
@@ -738,7 +880,7 @@ suite('DeleteBrowsingDataDialog', function() {
 
     // Case 7: User is signed-out, has Google as DSE, and actor flags are ON.
     loadTimeData.overrideValues({
-      showGlicSettings: true,
+      aiSettingsSection: AiSettingsSection.GEMINI,
     });
     await createDialog();
     setSignedInAndDseState(SignedInState.SIGNED_OUT, /*isGoogleDse=*/ true);
@@ -903,7 +1045,7 @@ suite('DeleteBrowsingDataDialog', function() {
     // actual signOut string is passed from the C++ side.
     webUIListenerCallback(
         'browsing-data-counter-text-update', 'browser.clear_data.cookies',
-        `<a href="#" id="signOutLink"></a>`);
+        '<a href="#" id="signOutLink"></a>');
     await microtasksFinished();
 
     const cookiesCheckbox = getCheckboxForDataType(BrowsingDataType.SITE_DATA);

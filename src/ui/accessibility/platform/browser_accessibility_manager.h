@@ -127,6 +127,9 @@ class COMPONENT_EXPORT(AX_PLATFORM) BrowserAccessibilityManager
       AXPlatformTreeManagerDelegate* delegate);
 
   static BrowserAccessibilityManager* FromID(AXTreeID ax_tree_id);
+  static BrowserAccessibilityManager* FromAXTreeManager(AXTreeManager* manager);
+  static const BrowserAccessibilityManager* FromAXTreeManager(
+      const AXTreeManager* manager);
 
   BrowserAccessibilityManager(const BrowserAccessibilityManager&) = delete;
   BrowserAccessibilityManager& operator=(const BrowserAccessibilityManager&) =
@@ -158,6 +161,9 @@ class COMPONENT_EXPORT(AX_PLATFORM) BrowserAccessibilityManager
                                int action_request_id) {}
 
   // AXPlatformTreeManager overrides.
+  BrowserAccessibilityManager* AsBrowserAccessibilityManager() final;
+  const BrowserAccessibilityManager* AsBrowserAccessibilityManager()
+      const final;
   void FireGeneratedEvent(AXEventGenerator::Event event_type,
                           const AXNode* node) override;
 
@@ -252,7 +258,7 @@ class COMPONENT_EXPORT(AX_PLATFORM) BrowserAccessibilityManager
               ax::mojom::Action scroll_action);
   void ScrollToMakeVisible(
       const BrowserAccessibility& node,
-      gfx::Rect subfocus,
+      std::optional<gfx::Rect> subfocus = std::nullopt,
       ax::mojom::ScrollAlignment horizontal_scroll_alignment =
           ax::mojom::ScrollAlignment::kScrollAlignmentCenter,
       ax::mojom::ScrollAlignment vertical_scroll_alignment =

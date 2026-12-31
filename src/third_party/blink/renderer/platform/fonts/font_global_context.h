@@ -39,7 +39,6 @@ class PLATFORM_EXPORT FontGlobalContext
   void Dispose();
 
   static FontGlobalContext& Get();
-  static FontGlobalContext* TryGet();
 
   void Trace(Visitor* visitor) const {
     visitor->Trace(font_cache_);
@@ -56,6 +55,12 @@ class PLATFORM_EXPORT FontGlobalContext
   }
 
   static FontUniqueNameLookup* GetFontUniqueNameLookup();
+
+  // Replaces this thread's `FontUniqueNameLookup`. Passing nullptr restores the
+  // platform default. Callers must also invalidate the `FontCache`, which
+  // caches typefaces obtained through the lookup.
+  static void SetFontUniqueNameLookupForTesting(
+      std::unique_ptr<FontUniqueNameLookup>);
 
   // |Init()| should be called in main thread.
   static void Init();

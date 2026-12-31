@@ -11,8 +11,8 @@
 
 #include "base/component_export.h"
 #include "base/containers/flat_map.h"
-#include "base/memory/advanced_memory_safety_checks.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/sanitized_object.h"
 #include "base/task/sequenced_task_runner.h"
 #include "cc/input/touch_action.h"
 #include "components/input/gesture_event_queue.h"
@@ -55,7 +55,7 @@ class COMPONENT_EXPORT(INPUT) InputRouterImpl
       public TouchActionFilterClient,
       public blink::mojom::WidgetInputHandlerHost {
   // TODO(crbug.com/422044720): Remove this macro once the bug gets fixed.
-  ADVANCED_MEMORY_SAFETY_CHECKS();
+  SANITIZED_OBJECT();
 
  public:
   InputRouterImpl(InputRouterClient* client,
@@ -242,6 +242,12 @@ class COMPONENT_EXPORT(INPUT) InputRouterImpl
       blink::mojom::InputEventResultState state,
       blink::mojom::DidOverscrollParamsPtr overscroll,
       blink::mojom::TouchActionOptionalPtr touch_action);
+
+  // Decrements the in-flight event count on `client_` when `source` is not
+  // `kBrowser`. Returns false if `this` was synchronously destroyed during the
+  // call.
+  [[nodiscard]] bool DecrementInFlightEventCountIfNeeded(
+      blink::mojom::InputEventResultSource source);
 
   // Called when a touch timeout-affecting bit has changed, in turn toggling the
   // touch ack timeout feature of the |touch_event_queue_| as appropriate. Input

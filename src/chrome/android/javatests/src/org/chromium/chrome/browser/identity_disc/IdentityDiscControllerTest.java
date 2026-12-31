@@ -35,7 +35,6 @@ import androidx.test.filters.SmallTest;
 import androidx.test.platform.app.InstrumentationRegistry;
 
 import org.junit.After;
-import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Rule;
@@ -57,22 +56,22 @@ import org.chromium.base.test.params.ParameterAnnotations.UseMethodParameterBefo
 import org.chromium.base.test.params.ParameterAnnotations.UseRunnerDelegate;
 import org.chromium.base.test.params.ParameterizedRunner;
 import org.chromium.base.test.util.ApplicationTestUtils;
-import org.chromium.base.test.util.CommandLineFlags;
+import org.chromium.base.test.util.Batch;
 import org.chromium.base.test.util.DisableLeakChecks;
-import org.chromium.base.test.util.DoNotBatch;
 import org.chromium.base.test.util.Feature;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
+import org.chromium.base.test.util.RequiresRestart;
 import org.chromium.base.test.util.Restriction;
 import org.chromium.chrome.R;
+import org.chromium.chrome.browser.ChromeTabbedActivity;
 import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
-import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.night_mode.ChromeNightModeTestUtils;
 import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileManager;
-import org.chromium.chrome.browser.settings.SettingsActivity;
+import org.chromium.chrome.browser.settings.MainSettings;
 import org.chromium.chrome.browser.signin.SigninAndHistorySyncActivity;
 import org.chromium.chrome.browser.signin.services.IdentityServicesProvider;
 import org.chromium.chrome.browser.signin.services.SigninManager;
@@ -82,13 +81,13 @@ import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.toolbar.optional_button.ButtonDataProvider;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
 import org.chromium.chrome.test.ChromeJUnit4RunnerDelegate;
+import org.chromium.chrome.test.transit.AutoResetCtaTransitTestRule;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
-import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
 import org.chromium.chrome.test.transit.ntp.RegularNewTabPageStation;
 import org.chromium.chrome.test.util.ActivityTestUtils;
 import org.chromium.chrome.test.util.ChromeRenderTestRule;
 import org.chromium.chrome.test.util.ChromeTabUtils;
-import org.chromium.chrome.test.util.NewTabPageTestUtils;
+import org.chromium.chrome.test.util.SettingsTestUtils;
 import org.chromium.chrome.test.util.browser.signin.SigninTestRule;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
 import org.chromium.components.browser_ui.device_lock.DeviceLockActivityLauncher;
@@ -114,24 +113,17 @@ import org.chromium.ui.test.util.ViewUtils;
 import java.io.IOException;
 
 /** Instrumentation test for Identity Disc. */
-@DoNotBatch(reason = "This test relies on native initialization")
+@Batch(Batch.PER_CLASS)
 @RunWith(ParameterizedRunner.class)
 @UseRunnerDelegate(ChromeJUnit4RunnerDelegate.class)
-@CommandLineFlags.Add({ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE})
-@DisableFeatures({
-    SigninFeatures.SIGNIN_LEVEL_UP_BUTTON,
-    ChromeFeatureList.ANDROID_BOTTOM_BAR,
-    ChromeFeatureList.SETTINGS_IN_TAB, // crbug.com/521895796
-    ChromeFeatureList.SETTINGS_IN_TAB_DESKTOP, // crbug.com/556881398
-    ChromeFeatureList.USE_WEB_UI_NTP_ANDROID // crbug.com/555414915
-})
+@DisableFeatures({SigninFeatures.SIGNIN_LEVEL_UP_BUTTON, ChromeFeatureList.ANDROID_BOTTOM_BAR})
 @DisableLeakChecks("crbug.com/527131198")
 public class IdentityDiscControllerTest {
 
-    private final FreshCtaTransitTestRule mActivityTestRule =
-            ChromeTransitTestRules.freshChromeTabbedActivityRule();
+    private final AutoResetCtaTransitTestRule mActivityTestRule =
+            ChromeTransitTestRules.fastAutoResetCtaActivityRule();
 
-    private final SigninTestRule mSigninTestRule = new SigninTestRule();
+    private final SigninTestRule mSigninTestRule = SigninTestRule.createWithCleanups();
 
     // Mock sign-in environment needs to be destroyed after ChromeTabbedActivity in case there are
     // observers registered in the AccountManagerFacade mock.
@@ -151,6 +143,7 @@ public class IdentityDiscControllerTest {
 
     private RegularNewTabPageStation mPage;
     private Tab mTab;
+    private ChromeTabbedActivity mActivity;
     private SettableMonotonicObservableSupplier<Profile> mProfileSupplier;
     private String mFallbackAccountName;
     private WindowAndroid mWindowAndroid;
@@ -174,13 +167,9 @@ public class IdentityDiscControllerTest {
 
     @UseMethodParameterBefore(NightModeTestUtils.NightModeParams.class)
     public void setupNightMode(boolean nightModeEnabled) {
-        ChromeNightModeTestUtils.setUpNightModeForChromeActivity(nightModeEnabled);
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> ChromeNightModeTestUtils.setUpNightModeForChromeActivity(nightModeEnabled));
         mRenderTestRule.setNightModeEnabled(nightModeEnabled);
-    }
-
-    @AfterClass
-    public static void tearDownAfterActivityDestroyed() {
-        ChromeNightModeTestUtils.tearDownNightModeAfterChromeActivityDestroyed();
     }
 
     @Before
@@ -189,17 +178,17 @@ public class IdentityDiscControllerTest {
                 () -> mProfileSupplier = ObservableSuppliers.createMonotonic());
         mPage = mActivityTestRule.startOnNtp();
         mTab = mPage.getTab();
-        NewTabPageTestUtils.waitForNtpLoaded(mTab);
-        Activity activity = mActivityTestRule.getActivity();
-        assertNotNull(activity);
-        mFallbackAccountName = activity.getString(R.string.default_google_account_username);
+        mActivity = mPage.getActivity();
+        assertNotNull(mActivity);
+        mActivityTestRule.getActivityTestRule().setActivity(mActivity);
+        mFallbackAccountName = mActivity.getString(R.string.default_google_account_username);
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     mWindowAndroid =
                             new ActivityWindowAndroid(
-                                    activity,
+                                    mActivity,
                                     /* listenToActivityState= */ true,
-                                    IntentRequestTracker.createFromActivity(activity),
+                                    IntentRequestTracker.createFromActivity(mActivity),
                                     /* insetObserver= */ null,
                                     /* occlusionTrackingAllowed= */ true);
                 });
@@ -207,6 +196,22 @@ public class IdentityDiscControllerTest {
 
     @After
     public void tearDown() {
+        // TODO(crbug.com/562594074): Remove this workaround once TabImpl.updateAttachment tears
+        // down
+        // the NativePage on detach.
+        // Navigate away from the NTP while the Activity is still alive. NewTabPageCoordinator
+        // posts #updateSearchBoxOnScroll to the UI thread; if that callback is still queued when
+        // the Activity is destroyed or recreated (the night mode tests toggle the theme on a live
+        // Activity), ToolbarManager#destroy() has already cleared the tab strip height supplier
+        // and the callback crashes with an NPE in
+        // SearchBoxMediator#getToolbarTransitionPercentage. Leaving the NTP destroys the
+        // NewTabPageCoordinator, which removes the pending callback.
+        if (mActivity != null && !mActivity.isActivityFinishingOrDestroyed()) {
+            mActivityTestRule.loadUrl(ContentUrlConstants.ABOUT_BLANK_DISPLAY_URL);
+            ChromeTabUtils.waitForTabPageLoaded(
+                    mActivityTestRule.getActivityTab(),
+                    ContentUrlConstants.ABOUT_BLANK_DISPLAY_URL);
+        }
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     if (mWindowAndroid != null) {
@@ -217,6 +222,9 @@ public class IdentityDiscControllerTest {
                             UserPrefs.get(ProfileManager.getLastUsedRegularProfile());
                     prefService.clearPref(Pref.SIGNIN_ALLOWED);
                 });
+        if (mSigninTestRule.getPrimaryAccount() != null) {
+            mSigninTestRule.forceSignOut();
+        }
     }
 
     @Test
@@ -243,10 +251,8 @@ public class IdentityDiscControllerTest {
 
     @Test
     @MediumTest
-    @DisableFeatures({
-        SigninFeatures.ENABLE_SEAMLESS_SIGNIN,
-        SigninFeatures.ENABLE_ACTIVITYLESS_SIGNIN_ALL_ENTRY_POINT
-    })
+    @RequiresRestart("Requires clean platform account list with zero accounts")
+    @DisableFeatures(SigninFeatures.ENABLE_ACTIVITYLESS_SIGNIN_ALL_ENTRY_POINT)
     public void testIdentityDiscSignedOut_noAccount_legacy() throws Exception {
         // When user is signed out, a signed-out avatar should be visible on the NTP.
         @StringRes int descriptionId = R.string.accessibility_toolbar_btn_signed_out_identity_disc;
@@ -269,10 +275,8 @@ public class IdentityDiscControllerTest {
 
     @Test
     @MediumTest
-    @EnableFeatures({
-        SigninFeatures.ENABLE_SEAMLESS_SIGNIN,
-        SigninFeatures.ENABLE_ACTIVITYLESS_SIGNIN_ALL_ENTRY_POINT
-    })
+    @RequiresRestart("Requires clean platform account list with zero accounts")
+    @EnableFeatures(SigninFeatures.ENABLE_ACTIVITYLESS_SIGNIN_ALL_ENTRY_POINT)
     public void testIdentityDiscSignedOut_noAccount() {
         // When user is signed out, a signed-out avatar should be visible on the NTP.
         @StringRes int descriptionId = R.string.accessibility_toolbar_btn_signed_out_identity_disc;
@@ -316,12 +320,11 @@ public class IdentityDiscControllerTest {
                                 R.string.accessibility_toolbar_btn_signed_out_identity_disc)));
 
         // Clicking the signed-out avatar should lead to the settings screen.
-        Activity settingsActivity =
-                ActivityTestUtils.waitForActivity(
-                        InstrumentationRegistry.getInstrumentation(),
-                        SettingsActivity.class,
-                        () -> onView(withId(R.id.optional_toolbar_button)).perform(click()));
-        ApplicationTestUtils.finishActivity(settingsActivity);
+        Activity settingsHost =
+                SettingsTestUtils.waitForSettingsFragment(
+                        () -> onView(withId(R.id.optional_toolbar_button)).perform(click()),
+                        MainSettings.class);
+        SettingsTestUtils.closeSettings(settingsHost);
     }
 
     @Test
@@ -350,17 +353,15 @@ public class IdentityDiscControllerTest {
     // is the min version that supports split stores UPM backend, to avoid
     // UserActionableError.NEEDS_UPM_BACKEND_UPGRADE.
     @Restriction(GmsCoreVersionRestriction.RESTRICTION_TYPE_VERSION_GE_24W15)
+    @RequiresRestart("Account without name requires clean identity manager state")
     public void testIdentityDiscSignedIn_noName() {
         // Identity Disc should be shown on sign-in state change with a NTP refresh.
         mSigninTestRule.addAccountThenSignin(TestAccounts.TEST_ACCOUNT_NO_NAME);
         String expectedContentDescription =
-                mActivityTestRule
-                        .getActivity()
-                        .getString(
-                                R.string
-                                        .accessibility_toolbar_btn_identity_disc_with_name_and_email,
-                                mFallbackAccountName,
-                                TestAccounts.TEST_ACCOUNT_NO_NAME.getEmail());
+                mActivity.getString(
+                        R.string.accessibility_toolbar_btn_identity_disc_with_name_and_email,
+                        mFallbackAccountName,
+                        TestAccounts.TEST_ACCOUNT_NO_NAME.getEmail());
         ViewUtils.waitForVisibleView(
                 allOf(
                         withId(R.id.optional_toolbar_button),
@@ -382,15 +383,14 @@ public class IdentityDiscControllerTest {
     // is the min version that supports split stores UPM backend, to avoid
     // UserActionableError.NEEDS_UPM_BACKEND_UPGRADE.
     @Restriction(GmsCoreVersionRestriction.RESTRICTION_TYPE_VERSION_GE_24W15)
+    @RequiresRestart("Child accounts irreversibly affect global account and supervision state")
     public void testIdentityDiscSignedIn_nonDisplayableEmail() {
         // Identity Disc should be shown on sign-in state change with a NTP refresh.
         AccountInfo accountInfo = addAndSigninAccountWithNonDisplayableEmail();
         String expectedContentDescription =
-                mActivityTestRule
-                        .getActivity()
-                        .getString(
-                                R.string.accessibility_toolbar_btn_identity_disc_with_name,
-                                accountInfo.getFullName());
+                mActivity.getString(
+                        R.string.accessibility_toolbar_btn_identity_disc_with_name,
+                        accountInfo.getFullName());
         ViewUtils.waitForVisibleView(
                 allOf(
                         withId(R.id.optional_toolbar_button),
@@ -412,17 +412,16 @@ public class IdentityDiscControllerTest {
     // is the min version that supports split stores UPM backend, to avoid
     // UserActionableError.NEEDS_UPM_BACKEND_UPGRADE.
     @Restriction(GmsCoreVersionRestriction.RESTRICTION_TYPE_VERSION_GE_24W15)
+    @RequiresRestart("Child accounts irreversibly affect global account and supervision state")
     public void testIdentityDiscSignedIn_nonDisplayableEmail_noName() {
         // Identity Disc should be shown on sign-in state change with a NTP refresh.
         mSigninTestRule.addAccount(TestAccounts.CHILD_ACCOUNT_NON_DISPLAYABLE_EMAIL_AND_NO_NAME);
         mSigninTestRule.waitForSignin(TestAccounts.CHILD_ACCOUNT_NON_DISPLAYABLE_EMAIL_AND_NO_NAME);
 
         String expectedContentDescription =
-                mActivityTestRule
-                        .getActivity()
-                        .getString(
-                                R.string.accessibility_toolbar_btn_identity_disc_with_name,
-                                mFallbackAccountName);
+                mActivity.getString(
+                        R.string.accessibility_toolbar_btn_identity_disc_with_name,
+                        mFallbackAccountName);
         ViewUtils.waitForVisibleView(
                 allOf(
                         withId(R.id.optional_toolbar_button),
@@ -452,13 +451,10 @@ public class IdentityDiscControllerTest {
         // Identity Disc should be shown on sign-in state change with a NTP refresh.
         mSigninTestRule.addAccountThenSignin(TestAccounts.ACCOUNT1);
         String expectedContentDescription =
-                mActivityTestRule
-                        .getActivity()
-                        .getString(
-                                R.string
-                                        .accessibility_toolbar_btn_identity_disc_error_with_name_and_email,
-                                TestAccounts.ACCOUNT1.getFullName(),
-                                TestAccounts.ACCOUNT1.getEmail());
+                mActivity.getString(
+                        R.string.accessibility_toolbar_btn_identity_disc_error_with_name_and_email,
+                        TestAccounts.ACCOUNT1.getFullName(),
+                        TestAccounts.ACCOUNT1.getEmail());
         ViewUtils.waitForVisibleView(
                 allOf(
                         withId(R.id.optional_toolbar_button),
@@ -476,6 +472,7 @@ public class IdentityDiscControllerTest {
 
     @Test
     @MediumTest
+    @RequiresRestart("Child accounts irreversibly affect global account and supervision state")
     public void testIdentityDiscWithErrorBadgeSignedIn_nonDisplayableEmail() {
         // Fake an identity error.
         ThreadUtils.runOnUiThreadBlocking(
@@ -488,11 +485,9 @@ public class IdentityDiscControllerTest {
         // Identity Disc should be shown on sign-in state change with a NTP refresh.
         AccountInfo accountInfo = addAndSigninAccountWithNonDisplayableEmail();
         String expectedContentDescription =
-                mActivityTestRule
-                        .getActivity()
-                        .getString(
-                                R.string.accessibility_toolbar_btn_identity_disc_error_with_name,
-                                accountInfo.getFullName());
+                mActivity.getString(
+                        R.string.accessibility_toolbar_btn_identity_disc_error_with_name,
+                        accountInfo.getFullName());
         ViewUtils.waitForVisibleView(
                 allOf(
                         withId(R.id.optional_toolbar_button),
@@ -544,23 +539,30 @@ public class IdentityDiscControllerTest {
 
     @Test
     @SmallTest
-    @UiThreadTest
+    @RequiresRestart("Replaces global SyncServiceFactory with FakeSyncServiceImpl")
     public void testPreExistingErrorAtCreation() {
         // Fake an identity error.
-        FakeSyncServiceImpl fakeSyncService = new FakeSyncServiceImpl();
-        SyncServiceFactory.setInstanceForTesting(fakeSyncService);
-        fakeSyncService.setRequiresClientUpgrade(true);
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    FakeSyncServiceImpl fakeSyncService = new FakeSyncServiceImpl();
+                    SyncServiceFactory.setInstanceForTesting(fakeSyncService);
+                    fakeSyncService.setRequiresClientUpgrade(true);
+                });
 
         mSigninTestRule.addAccountThenSignin(TestAccounts.ACCOUNT1);
-        IdentityDiscController identityDiscController = buildController();
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    IdentityDiscController identityDiscController = buildController();
 
-        assertEquals(UserActionableError.NONE, identityDiscController.getIdentityError());
+                    assertEquals(
+                            UserActionableError.NONE, identityDiscController.getIdentityError());
 
-        mProfileSupplier.set(ProfileManager.getLastUsedRegularProfile());
+                    mProfileSupplier.set(ProfileManager.getLastUsedRegularProfile());
 
-        assertEquals(
-                UserActionableError.NEEDS_CLIENT_UPGRADE,
-                identityDiscController.getIdentityError());
+                    assertEquals(
+                            UserActionableError.NEEDS_CLIENT_UPGRADE,
+                            identityDiscController.getIdentityError());
+                });
     }
 
     @Test
@@ -604,28 +606,30 @@ public class IdentityDiscControllerTest {
     @Test
     @MediumTest
     @Feature("RenderTest")
+    @RequiresRestart("NightMode toggling destroys and recreates ChromeTabbedActivity")
     @UseMethodParameter(NightModeTestUtils.NightModeParams.class)
     public void testIdentityDisc_signedOut(boolean nightModeEnabled) throws IOException {
         mRenderTestRule.render(
-                mActivityTestRule.getActivity().findViewById(R.id.optional_toolbar_button),
-                "identity_disc_signed_out");
+                mActivity.findViewById(R.id.optional_toolbar_button), "identity_disc_signed_out");
     }
 
     @Test
     @MediumTest
     @Feature("RenderTest")
+    @RequiresRestart("NightMode toggling destroys and recreates ChromeTabbedActivity")
     @EnableFeatures(SigninFeatures.ENABLE_AI_SUBSCRIPTION_AVATAR_RING)
     @UseMethodParameter(NightModeTestUtils.NightModeParams.class)
     public void testIdentityDisc_signedOut_aiTierRingEnabled(boolean nightModeEnabled)
             throws IOException {
         mRenderTestRule.render(
-                mActivityTestRule.getActivity().findViewById(R.id.optional_toolbar_button),
+                mActivity.findViewById(R.id.optional_toolbar_button),
                 "identity_disc_signed_out_ai_tier_ring_enabled");
     }
 
     @Test
     @MediumTest
     @Feature("RenderTest")
+    @RequiresRestart("NightMode toggling destroys and recreates ChromeTabbedActivity")
     @UseMethodParameter(NightModeTestUtils.NightModeParams.class)
     // Specifies the test to run only with the GMS Core version greater than or equal to 24w15 which
     // is the min version that supports split stores UPM backend, to avoid
@@ -639,13 +643,13 @@ public class IdentityDiscControllerTest {
         // Test the profile image shown in signed-in state to ensure the image is not tinted
         // accidentally.
         mRenderTestRule.render(
-                mActivityTestRule.getActivity().findViewById(R.id.optional_toolbar_button),
-                "identity_disc_signed_in");
+                mActivity.findViewById(R.id.optional_toolbar_button), "identity_disc_signed_in");
     }
 
     @Test
     @MediumTest
     @Feature("RenderTest")
+    @RequiresRestart("NightMode toggling destroys and recreates ChromeTabbedActivity")
     @UseMethodParameter(NightModeTestUtils.NightModeParams.class)
     // Specifies the test to run only with the GMS Core version greater than or equal to 24w15 which
     // is the min version that supports split stores UPM backend, to avoid
@@ -660,13 +664,14 @@ public class IdentityDiscControllerTest {
         // Test the profile image shown in signed-in state to ensure the image is not tinted
         // accidentally.
         mRenderTestRule.render(
-                mActivityTestRule.getActivity().findViewById(R.id.optional_toolbar_button),
+                mActivity.findViewById(R.id.optional_toolbar_button),
                 "identity_disc_signed_in_no_identity_error");
     }
 
     @Test
     @MediumTest
     @Feature("RenderTest")
+    @RequiresRestart("NightMode toggling destroys and recreates ChromeTabbedActivity")
     @EnableFeatures(SigninFeatures.ENABLE_AI_SUBSCRIPTION_AVATAR_RING)
     @UseMethodParameter(NightModeTestUtils.NightModeParams.class)
     @Restriction(GmsCoreVersionRestriction.RESTRICTION_TYPE_VERSION_GE_24W15)
@@ -686,13 +691,14 @@ public class IdentityDiscControllerTest {
 
         // Test the profile image shown in signed-in state with the ring.
         mRenderTestRule.render(
-                mActivityTestRule.getActivity().findViewById(R.id.optional_toolbar_button),
+                mActivity.findViewById(R.id.optional_toolbar_button),
                 "identity_disc_signed_in_with_ai_tier_ring");
     }
 
     @Test
     @MediumTest
     @Feature("RenderTest")
+    @RequiresRestart("NightMode toggling destroys and recreates ChromeTabbedActivity")
     @UseMethodParameter(NightModeTestUtils.NightModeParams.class)
     public void testIdentityDisc_signedIn_identityErrorExist(boolean nightModeEnabled)
             throws IOException {
@@ -707,13 +713,10 @@ public class IdentityDiscControllerTest {
         // Sign-in and wait for the user profile image to appear.
         mSigninTestRule.addAccountThenSignin(TestAccounts.ACCOUNT1);
         String expectedContentDescription =
-                mActivityTestRule
-                        .getActivity()
-                        .getString(
-                                R.string
-                                        .accessibility_toolbar_btn_identity_disc_error_with_name_and_email,
-                                TestAccounts.ACCOUNT1.getFullName(),
-                                TestAccounts.ACCOUNT1.getEmail());
+                mActivity.getString(
+                        R.string.accessibility_toolbar_btn_identity_disc_error_with_name_and_email,
+                        TestAccounts.ACCOUNT1.getFullName(),
+                        TestAccounts.ACCOUNT1.getEmail());
         ViewUtils.waitForVisibleView(
                 allOf(
                         withId(R.id.optional_toolbar_button),
@@ -723,13 +726,14 @@ public class IdentityDiscControllerTest {
         // Test the profile image shown with an error badge in signed-in state when an identity
         // error exist.
         mRenderTestRule.render(
-                mActivityTestRule.getActivity().findViewById(R.id.optional_toolbar_button),
+                mActivity.findViewById(R.id.optional_toolbar_button),
                 "identity_disc_signed_in_identity_error_exist");
     }
 
     @Test
     @MediumTest
     @Feature("RenderTest")
+    @RequiresRestart("NightMode toggling destroys and recreates ChromeTabbedActivity")
     @EnableFeatures(SigninFeatures.ENABLE_AI_SUBSCRIPTION_AVATAR_RING)
     @UseMethodParameter(NightModeTestUtils.NightModeParams.class)
     @Restriction(GmsCoreVersionRestriction.RESTRICTION_TYPE_VERSION_GE_24W15)
@@ -755,13 +759,10 @@ public class IdentityDiscControllerTest {
                 });
 
         String expectedContentDescription =
-                mActivityTestRule
-                        .getActivity()
-                        .getString(
-                                R.string
-                                        .accessibility_toolbar_btn_identity_disc_error_with_name_and_email,
-                                TestAccounts.ACCOUNT1.getFullName(),
-                                TestAccounts.ACCOUNT1.getEmail());
+                mActivity.getString(
+                        R.string.accessibility_toolbar_btn_identity_disc_error_with_name_and_email,
+                        TestAccounts.ACCOUNT1.getFullName(),
+                        TestAccounts.ACCOUNT1.getEmail());
         ViewUtils.waitForVisibleView(
                 allOf(
                         withId(R.id.optional_toolbar_button),
@@ -771,16 +772,13 @@ public class IdentityDiscControllerTest {
         // Test the profile image shown with an error badge in signed-in state when an identity
         // error exist and AI tier ring is enabled.
         mRenderTestRule.render(
-                mActivityTestRule.getActivity().findViewById(R.id.optional_toolbar_button),
+                mActivity.findViewById(R.id.optional_toolbar_button),
                 "identity_disc_signed_in_ai_tier_ring_enabled_identity_error_exist");
     }
 
     @Test
     @MediumTest
-    @EnableFeatures({
-        SigninFeatures.ENABLE_SEAMLESS_SIGNIN,
-        SigninFeatures.ENABLE_ACTIVITYLESS_SIGNIN_ALL_ENTRY_POINT
-    })
+    @EnableFeatures(SigninFeatures.ENABLE_ACTIVITYLESS_SIGNIN_ALL_ENTRY_POINT)
     public void testSetProfile_IncognitoProfile_DoesNotCreateSigninCoordinator() {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
@@ -799,10 +797,7 @@ public class IdentityDiscControllerTest {
 
     @Test
     @MediumTest
-    @EnableFeatures({
-        SigninFeatures.ENABLE_SEAMLESS_SIGNIN,
-        SigninFeatures.ENABLE_ACTIVITYLESS_SIGNIN_ALL_ENTRY_POINT
-    })
+    @EnableFeatures(SigninFeatures.ENABLE_ACTIVITYLESS_SIGNIN_ALL_ENTRY_POINT)
     public void testSetProfile_SwitchToIncognito_DestroysSigninCoordinator() {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
@@ -844,7 +839,7 @@ public class IdentityDiscControllerTest {
     private IdentityDiscController buildController() {
         IdentityDiscController controller =
                 new IdentityDiscController(
-                        mActivityTestRule.getActivity(),
+                        mActivity,
                         mWindowAndroid,
                         mActivityResultTracker,
                         mDeviceLockActivityLauncher,
@@ -862,12 +857,10 @@ public class IdentityDiscControllerTest {
     }
 
     private String getContentDescriptionWithNameAndEmail(AccountInfo accountInfo) {
-        return mActivityTestRule
-                .getActivity()
-                .getString(
-                        R.string.accessibility_toolbar_btn_identity_disc_with_name_and_email,
-                        accountInfo.getFullName(),
-                        accountInfo.getEmail());
+        return mActivity.getString(
+                R.string.accessibility_toolbar_btn_identity_disc_with_name_and_email,
+                accountInfo.getFullName(),
+                accountInfo.getEmail());
     }
 
     private void waitForVisibleIdentityDisc(String contentDescription) {

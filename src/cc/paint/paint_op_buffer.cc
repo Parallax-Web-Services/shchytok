@@ -5,13 +5,16 @@
 #include "cc/paint/paint_op_buffer.h"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
+#include "base/memory/safety_checks.h"
 #include "base/notreached.h"
 #include "base/types/optional_util.h"
 #include "cc/paint/display_item_list.h"
+#include "cc/paint/image_provider.h"
 #include "cc/paint/paint_flags.h"
 #include "cc/paint/paint_image_builder.h"
 #include "cc/paint/paint_op.h"
@@ -21,6 +24,7 @@
 #include "cc/paint/paint_record.h"
 #include "cc/paint/scoped_raster_flags.h"
 #include "cc/paint/skottie_serialization_history.h"
+#include "third_party/abseil-cpp/absl/container/inlined_vector.h"
 #include "third_party/skia/include/core/SkTextBlob.h"
 #include "third_party/skia/include/gpu/ganesh/GrRecordingContext.h"
 #include "third_party/skia/include/gpu/graphite/Recorder.h"
@@ -53,7 +57,7 @@ PaintOpBuffer::SerializeOptions::SerializeOptions(
     bool can_use_lcd_text,
     bool context_supports_distance_field_text,
     int max_texture_size,
-    const ScrollOffsetMap* raster_inducing_scroll_offsets)
+    const RasterInducingValues* raster_inducing_values)
     : image_provider(image_provider),
       transfer_cache(transfer_cache),
       paint_cache(paint_cache),
@@ -64,7 +68,7 @@ PaintOpBuffer::SerializeOptions::SerializeOptions(
       context_supports_distance_field_text(
           context_supports_distance_field_text),
       max_texture_size(max_texture_size),
-      raster_inducing_scroll_offsets(raster_inducing_scroll_offsets) {}
+      raster_inducing_values(raster_inducing_values) {}
 
 PaintOpBuffer::SerializeOptions::SerializeOptions() = default;
 PaintOpBuffer::SerializeOptions::SerializeOptions(const SerializeOptions&) =
@@ -79,41 +83,141 @@ PaintOpBuffer::PaintOpBuffer(PaintOpBuffer&& other) {
   *this = std::move(other);
 }
 
-PaintRecord PaintOpBuffer::DeepCopyAsRecord() const {
+PaintRecord PaintOpBuffer::DeepCopyAsRecord(
+    bool strip_read_back_disallowed_ops) const {
   // TODO(paint-dev): This was added at a time when DrawTextBlobOp was racy, but
   // it's not any more, so is this method still necessary, or can we safely
   // share PaintOpBuffers across threads?
+  if (is_read_back_disallowed_ && strip_read_back_disallowed_ops) {
+    return PaintRecord();
+  }
   auto result = sk_make_sp<PaintOpBuffer>();
-  *result += *this;
+  result->Append(*this, /*replacements=*/nullptr,
+                 strip_read_back_disallowed_ops);
+  if (is_read_back_disallowed_) {
+    result->set_is_read_back_disallowed();
+  }
+  result->ShrinkToFit();
+  DCHECK(!strip_read_back_disallowed_ops ||
+         !result->has_read_back_disallowed_content());
   return PaintRecord(std::move(result));
 }
 
 PaintRecord PaintOpBuffer::ReplaceCustomData(
-    const base::flat_map<uint32_t, PaintRecord>& replacements) const {
+    const base::flat_map<uint32_t, PaintRecord>& replacements,
+    bool strip_read_back_disallowed_ops) const {
   if (replacements.empty()) {
-    return DeepCopyAsRecord();
+    return DeepCopyAsRecord(strip_read_back_disallowed_ops);
+  }
+  if (is_read_back_disallowed_ && strip_read_back_disallowed_ops) {
+    return PaintRecord();
   }
   auto result = sk_make_sp<PaintOpBuffer>();
-  result->Append(*this, &replacements);
-  return result->ReleaseAsRecord();
+  result->Append(*this, &replacements, strip_read_back_disallowed_ops);
+  if (is_read_back_disallowed_) {
+    result->set_is_read_back_disallowed();
+  }
+  // Replacing `CustomDataOp` with a larger `DrawRecordOp` can grow `result`
+  // geometrically, and stripping ops can leave unused capacity.
+  result->ShrinkToFit();
+  DCHECK(!strip_read_back_disallowed_ops ||
+         !result->has_read_back_disallowed_content());
+  return PaintRecord(std::move(result));
+}
+
+void PaintOpBuffer::Append(const PaintOpBuffer& other,
+                           bool strip_read_back_disallowed_ops) {
+  if (!strip_read_back_disallowed_ops) {
+    CHECK(!other.is_read_back_disallowed_);
+  } else if (other.is_read_back_disallowed_) {
+    return;
+  }
+  const bool had_disallowed = has_read_back_disallowed_content_;
+  Append(other, /*replacements=*/nullptr, strip_read_back_disallowed_ops);
+  DCHECK(!strip_read_back_disallowed_ops || had_disallowed ||
+         !has_read_back_disallowed_content_);
 }
 
 PaintOpBuffer& PaintOpBuffer::operator+=(const PaintOpBuffer& other) {
-  Append(other, nullptr);
+  Append(other, /*strip_read_back_disallowed_ops=*/false);
   return *this;
 }
 
+namespace {
+
+bool ContainsCustomDataToReplace(
+    const PaintOpBuffer& buffer,
+    const base::flat_map<uint32_t, PaintRecord>& replacements) {
+  for (const PaintOp& op : buffer) {
+    if (op.GetType() == PaintOpType::kCustomData) {
+      if (replacements.contains(static_cast<const CustomDataOp&>(op).id)) {
+        return true;
+      }
+    } else if (op.GetType() == PaintOpType::kDrawRecord) {
+      if (ContainsCustomDataToReplace(
+              static_cast<const DrawRecordOp&>(op).record.buffer(),
+              replacements)) {
+        return true;
+      }
+    } else if (op.GetType() == PaintOpType::kDrawScrollingContents) {
+      if (ContainsCustomDataToReplace(
+              static_cast<const DrawScrollingContentsOp&>(op)
+                  .display_item_list->paint_op_buffer(),
+              replacements)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 void PaintOpBuffer::Append(
     const PaintOpBuffer& other,
-    const base::flat_map<uint32_t, PaintRecord>* replacements) {
+    const base::flat_map<uint32_t, PaintRecord>* replacements,
+    bool strip_read_back_disallowed_ops) {
   CHECK_NE(this, &other);
+  DCHECK(!other.is_read_back_disallowed_ ||
+         (empty() && !strip_read_back_disallowed_ops));
   if (other.used_) {
     // Note: If `replacements` is provided, replacing CustomDataOp with
     // DrawRecordOp may exceed this initial reservation. `push()` will
     // reallocate if needed.
     ReallocBuffer(used_ + other.used_);
   }
+  const bool check_disallowed_ops =
+      strip_read_back_disallowed_ops && other.has_read_back_disallowed_content_;
+  // Tracks save-stack depth inside an omitted SaveLayer[Filters]Op so its
+  // matching RestoreOp (and any nested Save..Restore pairs) is also skipped
+  // without unbalancing the outer save stack.
+  size_t omitted_save_layer_depth = 0;
   for (const PaintOp& op : other) {
+    if (omitted_save_layer_depth > 0) {
+      switch (op.GetType()) {
+        case PaintOpType::kSave:
+        case PaintOpType::kSaveLayer:
+        case PaintOpType::kSaveLayerAlpha:
+        case PaintOpType::kSaveLayerFilters:
+          ++omitted_save_layer_depth;
+          break;
+        case PaintOpType::kRestore:
+          --omitted_save_layer_depth;
+          break;
+        default:
+          break;
+      }
+      continue;
+    }
+    if (check_disallowed_ops && op.GetType() != PaintOpType::kDrawRecord &&
+        op.GetType() != PaintOpType::kDrawScrollingContents &&
+        PaintOp::OpHasReadBackDisallowedContent(op)) {
+      if (op.GetType() == PaintOpType::kSaveLayer ||
+          op.GetType() == PaintOpType::kSaveLayerFilters) {
+        omitted_save_layer_depth = 1;
+      }
+      continue;
+    }
     switch (op.GetType()) {
       case PaintOpType::kAnnotate: {
         const auto& o = static_cast<const AnnotateOp&>(op);
@@ -140,7 +244,16 @@ void PaintOpBuffer::Append(
         if (replacements) {
           auto it = replacements->find(o.id);
           if (it != replacements->end()) {
-            push<DrawRecordOp>(it->second);
+            if (strip_read_back_disallowed_ops &&
+                it->second.has_read_back_disallowed_content()) {
+              PaintRecord filtered = it->second.buffer().DeepCopyAsRecord(
+                  /*strip_read_back_disallowed_ops=*/true);
+              if (!filtered.empty()) {
+                push<DrawRecordOp>(std::move(filtered));
+              }
+            } else if (!it->second.empty()) {
+              push<DrawRecordOp>(it->second);
+            }
             break;
           }
         }
@@ -195,11 +308,13 @@ void PaintOpBuffer::Append(
       } break;
       case PaintOpType::kDrawRecord: {
         const auto& o = static_cast<const DrawRecordOp&>(op);
-        if (replacements) {
-          push<DrawRecordOp>(o.record.ReplaceCustomData(*replacements),
-                             o.local_ctm);
-        } else {
-          push<DrawRecordOp>(o.record.buffer().DeepCopyAsRecord(), o.local_ctm);
+        PaintRecord record =
+            replacements ? o.record.ReplaceCustomData(
+                               *replacements, strip_read_back_disallowed_ops)
+                         : o.record.buffer().DeepCopyAsRecord(
+                               strip_read_back_disallowed_ops);
+        if (!record.empty()) {
+          push<DrawRecordOp>(std::move(record), o.local_ctm);
         }
       } break;
       case PaintOpType::kDrawRect: {
@@ -212,6 +327,37 @@ void PaintOpBuffer::Append(
       } break;
       case PaintOpType::kDrawScrollingContents: {
         const auto& o = static_cast<const DrawScrollingContentsOp&>(op);
+        const bool replace_custom_data =
+            replacements &&
+            ContainsCustomDataToReplace(o.display_item_list->paint_op_buffer(),
+                                        *replacements);
+        const bool strip_scrolling_ops =
+            check_disallowed_ops &&
+            o.HasReadBackDisallowedContentIgnoringFlags();
+        if (replace_custom_data || strip_scrolling_ops) {
+          PaintRecord subrecord =
+              replace_custom_data
+                  ? o.display_item_list->paint_op_buffer().ReplaceCustomData(
+                        *replacements, strip_read_back_disallowed_ops)
+                  : o.display_item_list->paint_op_buffer().DeepCopyAsRecord(
+                        strip_read_back_disallowed_ops);
+          if (subrecord.empty()) {
+            break;
+          }
+          auto new_list = base::MakeRefCounted<DisplayItemList>();
+          new_list->StartPaint();
+          new_list->push<DrawRecordOp>(std::move(subrecord));
+          constexpr gfx::Rect kInfiniteBounds(
+              std::numeric_limits<int>::min() / 2,
+              std::numeric_limits<int>::min() / 2,
+              std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
+          new_list->EndPaintOfUnpaired(
+              o.display_item_list->bounds().value_or(kInfiniteBounds));
+          new_list->Finalize();
+          push<DrawScrollingContentsOp>(o.scroll_element_id,
+                                        std::move(new_list));
+          break;
+        }
         push<DrawScrollingContentsOp>(o.scroll_element_id, o.display_item_list);
       } break;
       case PaintOpType::kDrawSkottie: {
@@ -283,7 +429,16 @@ void PaintOpBuffer::Append(
 }
 
 PaintOpBuffer::~PaintOpBuffer() {
+  // Frees immutable serialized `PaintOp` value/Skia buffers and internal
+  // `AlignedAlloc` backing bytes with no JS/DOM callbacks or escaping
+  // untrusted pointers. Excluding paint teardown avoids quarantine churn on
+  // the backing buffer and allows immediate `ThreadCache` reuse of
+  // `SkTextBlob` and `SkPathData` allocations.
+  base::ScopedSafetyChecksExclusion excluded;
   DestroyOps();
+  // Explicitly free `data_` before `excluded` goes out of scope, since member
+  // destructors run after the destructor body exits.
+  data_ = BufferData();
 }
 
 PaintOpBuffer& PaintOpBuffer::operator=(PaintOpBuffer&& other) {
@@ -297,12 +452,13 @@ PaintOpBuffer& PaintOpBuffer::operator=(PaintOpBuffer&& other) {
   has_non_aa_paint_ = other.has_non_aa_paint_;
   has_draw_ops_ = other.has_draw_ops_;
   has_draw_text_ops_ = other.has_draw_text_ops_;
-  has_save_layer_ops_ = other.has_save_layer_ops_;
   has_save_layer_alpha_ops_ = other.has_save_layer_alpha_ops_;
   has_effects_preventing_lcd_text_for_save_layer_alpha_ =
       other.has_effects_preventing_lcd_text_for_save_layer_alpha_;
   has_discardable_images_ = other.has_discardable_images_;
-  content_color_usage_ = other.content_color_usage_;
+  is_read_back_disallowed_ = other.is_read_back_disallowed_;
+  has_read_back_disallowed_content_ = other.has_read_back_disallowed_content_;
+  content_color_volume_ = other.content_color_volume_;
 
   // Make sure the other pob can destruct safely or is ready for reuse.
   other.ResetRetainingBuffer();
@@ -321,7 +477,14 @@ void PaintOpBuffer::DestroyOps() {
 
 void PaintOpBuffer::Reset() {
   DCHECK(is_mutable());
-  DestroyOps();
+  {
+    // Frees immutable serialized `PaintOp` value/Skia buffers with no JS/DOM
+    // callbacks or escaping untrusted pointers, allowing immediate
+    // `ThreadCache` reuse of `SkTextBlob` and `SkPathData` allocations during
+    // paint teardown.
+    base::ScopedSafetyChecksExclusion excluded;
+    DestroyOps();
+  }
   // Leave data_ allocated, reserved_ unchanged. ShrinkToFit() will take care
   // of that if called.
   ResetRetainingBuffer();
@@ -337,11 +500,12 @@ void PaintOpBuffer::ResetRetainingBuffer() {
   subrecord_op_count_ = 0;
   has_draw_ops_ = false;
   has_draw_text_ops_ = false;
-  has_save_layer_ops_ = false;
   has_save_layer_alpha_ops_ = false;
   has_effects_preventing_lcd_text_for_save_layer_alpha_ = false;
   has_discardable_images_ = false;
-  content_color_usage_ = gfx::ContentColorUsage::kSRGB;
+  is_read_back_disallowed_ = false;
+  has_read_back_disallowed_content_ = false;
+  content_color_volume_ = gfx::ContentColorVolume();
 }
 
 void PaintOpBuffer::Playback(SkCanvas* canvas) const {
@@ -365,6 +529,63 @@ PaintRecord PaintOpBuffer::ReleaseAsRecord() {
   return PaintRecord(std::move(result));
 }
 
+namespace {
+
+// Keeps image decodes from SaveLayerOp/SaveLayerFiltersOp alive until the
+// matching layer is restored, since SkCanvas evaluates layer filters and
+// shaders during restore() rather than saveLayer().
+class ScopedSaveLayerDecodes {
+  STACK_ALLOCATED();
+
+ public:
+  explicit ScopedSaveLayerDecodes(SkCanvas* canvas) : canvas_(canvas) {}
+  ScopedSaveLayerDecodes(const ScopedSaveLayerDecodes&) = delete;
+  ScopedSaveLayerDecodes& operator=(const ScopedSaveLayerDecodes&) = delete;
+
+  ~ScopedSaveLayerDecodes() {
+    PopRestored();
+    if (!entries_.empty()) {
+      // Restore any remaining stashed layers before unlocking their decodes,
+      // even if unbalanced RestoreOps lowered the save count below the
+      // caller's SkAutoCanvasRestore.
+      canvas_->restoreToCount(entries_.front().save_count - 1);
+    }
+  }
+
+  void Push(int save_count_before,
+            int save_count_after,
+            absl::InlinedVector<ImageProvider::ScopedResult, 1> decodes) {
+    PopRestored(save_count_before);
+    DCHECK_GT(save_count_after, save_count_before);
+    DCHECK(!decodes.empty());
+    DCHECK(entries_.empty() || entries_.back().save_count < save_count_after);
+    entries_.push_back({save_count_after, std::move(decodes)});
+  }
+
+  void PopRestored() {
+    if (!entries_.empty()) {
+      PopRestored(canvas_->getSaveCount());
+    }
+  }
+
+ private:
+  struct Entry {
+    int save_count = 0;
+    absl::InlinedVector<ImageProvider::ScopedResult, 1> decodes;
+  };
+
+  void PopRestored(int save_count) {
+    while (!entries_.empty() && entries_.back().save_count > save_count) {
+      entries_.pop_back();
+    }
+  }
+
+  SkCanvas* const canvas_;
+  std::vector<Entry> entries_;
+};
+
+}  // namespace
+
 void PaintOpBuffer::Playback(SkCanvas* canvas,
                              const PlaybackParams& params,
                              bool local_ctm,
@@ -373,6 +594,11 @@ void PaintOpBuffer::Playback(SkCanvas* canvas,
     return;
   if (offsets && offsets->empty())
     return;
+
+  // Declared before `save_restore` so `save_restore` restores pending saves
+  // above entry count first while stashed decodes are still alive.
+  ScopedSaveLayerDecodes save_layer_decodes(canvas);
+
   // Make sure the there are no pending saves after we are done. Add a save if
   // this `PaintOpBuffer` isn't meant to impact the global CTM (to prevent
   // PaintOps from having side effects back into the canvas)
@@ -433,15 +659,29 @@ void PaintOpBuffer::Playback(SkCanvas* canvas,
       }
 
       const auto& flags_op = static_cast<const PaintOpWithFlags&>(*op);
-      const ScopedRasterFlags scoped_flags(
-          &flags_op.flags, new_params.image_provider, canvas->getTotalMatrix(),
-          max_texture_size, iter.alpha());
-      if (const auto* raster_flags = scoped_flags.flags())
+      ScopedRasterFlags scoped_flags(&flags_op.flags, new_params.image_provider,
+                                     canvas->getTotalMatrix(), max_texture_size,
+                                     iter.alpha());
+      if (const auto* raster_flags = scoped_flags.flags()) {
+        const bool track_save_layer =
+            !op->IsDrawOp() && scoped_flags.HasDecodedImages();
+        const int save_count_before =
+            track_save_layer ? canvas->getSaveCount() : 0;
         flags_op.RasterWithFlags(canvas, raster_flags, new_params);
+        if (track_save_layer) {
+          const int save_count_after = canvas->getSaveCount();
+          if (save_count_after > save_count_before) {
+            save_layer_decodes.Push(save_count_before, save_count_after,
+                                    scoped_flags.ReleaseDecodedImages());
+          }
+        }
+      }
     } else {
       DCHECK_EQ(iter.alpha(), 1.0f);
       op->Raster(canvas, new_params);
     }
+
+    save_layer_decodes.PopRestored();
 
     if (!new_params.callbacks.did_draw_op_callback.is_null()) {
       new_params.callbacks.did_draw_op_callback.Run();
@@ -548,13 +788,23 @@ base::span<uint8_t> PaintOpBuffer::AllocatePaintOpSlowPath(
   while (required_size > new_size) {
     new_size *= 2;
   }
-  ReallocBuffer(new_size);
+  {
+    // Frees the superseded internal `AlignedAlloc` backing buffer during
+    // geometric growth, with no JS/DOM callbacks or escaping untrusted
+    // pointers, avoiding quarantine churn on transient intermediate buffers.
+    base::ScopedSafetyChecksExclusion excluded;
+    ReallocBuffer(new_size);
+  }
   DCHECK_LE(required_size, data_.size());
 
   return AllocatePaintOp(aligned_size);
 }
 
 void PaintOpBuffer::ShrinkToFit() {
+  // Frees excess internal `AlignedAlloc` backing bytes during buffer
+  // compaction, with no JS/DOM callbacks or escaping untrusted pointers,
+  // avoiding quarantine churn on the old backing buffer.
+  base::ScopedSafetyChecksExclusion excluded;
   ReallocIfNeededToFit();
 }
 
@@ -581,7 +831,10 @@ bool PaintOpBuffer::EqualsForTesting(const PaintOpBuffer& other) const {
       has_effects_preventing_lcd_text_for_save_layer_alpha_ !=
           other.has_effects_preventing_lcd_text_for_save_layer_alpha_ ||
       has_non_aa_paint_ != other.has_non_aa_paint_ ||
-      has_discardable_images_ != other.has_discardable_images_) {
+      has_discardable_images_ != other.has_discardable_images_ ||
+      is_read_back_disallowed_ != other.is_read_back_disallowed_ ||
+      has_read_back_disallowed_content_ !=
+          other.has_read_back_disallowed_content_) {
     return false;
   }
 

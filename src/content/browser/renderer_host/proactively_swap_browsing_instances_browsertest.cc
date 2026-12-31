@@ -21,7 +21,6 @@
 #include "content/public/test/content_browser_test_content_browser_client.h"
 #include "content/public/test/content_browser_test_utils.h"
 #include "content/public/test/content_mock_cert_verifier.h"
-#include "content/public/test/fenced_frame_test_util.h"
 #include "content/public/test/test_frame_navigation_observer.h"
 #include "content/public/test/test_navigation_observer.h"
 #include "content/shell/browser/shell.h"
@@ -1172,8 +1171,9 @@ IN_PROC_BROWSER_TEST_P(ProactivelySwapBrowsingInstancesTest,
   ASSERT_TRUE(controller.NeedsReload());
 
   // Set the controller as active, triggering the requested reload.
+  TestNavigationObserver lazy_reload_observer(web_contents);
   controller.SetActive(true);
-  EXPECT_TRUE(WaitForLoadStop(web_contents));
+  lazy_reload_observer.Wait();
   ASSERT_FALSE(controller.NeedsReload());
   scoped_refptr<SiteInstanceImpl> site_instance_2 =
       static_cast<SiteInstanceImpl*>(
@@ -1265,8 +1265,9 @@ IN_PROC_BROWSER_TEST_P(ProactivelySwapBrowsingInstancesTest,
   ASSERT_TRUE(controller.NeedsReload());
 
   // Set the controller as active, triggering the requested reload.
+  TestNavigationObserver lazy_reload_observer(shell()->web_contents());
   controller.SetActive(true);
-  EXPECT_TRUE(WaitForLoadStop(shell()->web_contents()));
+  lazy_reload_observer.Wait();
   // The reload should not crash.
   ASSERT_FALSE(controller.NeedsReload());
 }
@@ -1961,12 +1962,7 @@ class ProactivelySwapBrowsingInstancesOptOutTest
     return child;
   }
 
-  test::FencedFrameTestHelper& fenced_frame_test_helper() {
-    return fenced_frame_test_helper_;
-  }
-
  private:
-  test::FencedFrameTestHelper fenced_frame_test_helper_;
   base::test::ScopedFeatureList feature_list_;
 };
 
@@ -2159,25 +2155,6 @@ IN_PROC_BROWSER_TEST_P(ProactivelySwapBrowsingInstancesOptOutTest,
 }
 
 IN_PROC_BROWSER_TEST_P(ProactivelySwapBrowsingInstancesOptOutTest,
-                       CannotOptOutFromFencedFrame) {
-  // _unfencedTop navigations force a browsing instance swap, which should take
-  // priority over the requested opt out.
-  RunOptOutTest(
-      [this]() {
-        const GURL fenced_frame_url(
-            embedded_test_server()->GetURL("/fenced_frames/title0.html"));
-        const GURL next_url(embedded_test_server()->GetURL("/title2.html"));
-        RenderFrameHost* ff_rfh = fenced_frame_test_helper().CreateFencedFrame(
-            shell()->web_contents()->GetPrimaryMainFrame(), fenced_frame_url,
-            net::OK, blink::FencedFrame::DeprecatedFencedFrameMode::kOpaqueAds);
-        CreateAnchorAndNavigate(ff_rfh, next_url,
-                                /*target_name=*/"_unfencedTop",
-                                /*rel=*/"opener");
-      },
-      /*expect_opt_out_applies=*/false);
-}
-
-IN_PROC_BROWSER_TEST_P(ProactivelySwapBrowsingInstancesOptOutTest,
                        RelOpenerAndNoopener) {
   // Contradicting rel types of both opener and noopener should be treated as
   // noopener.
@@ -2196,7 +2173,6 @@ class ProactivelySwapBrowsingInstancesSameSiteCoopTest
  public:
   ProactivelySwapBrowsingInstancesSameSiteCoopTest()
       : https_server_(net::EmbeddedTestServer::TYPE_HTTPS) {
-    std::vector<base::test::FeatureRef> features;
     feature_list_.InitAndEnableFeature(
         network::features::kCrossOriginOpenerPolicy);
   }

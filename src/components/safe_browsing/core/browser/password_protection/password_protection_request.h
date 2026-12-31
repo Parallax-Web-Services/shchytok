@@ -11,7 +11,6 @@
 #include <vector>
 
 #include "base/memory/raw_ptr.h"
-#include "base/memory/raw_ref.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/ref_counted_delete_on_sequence.h"
 #include "base/memory/weak_ptr.h"
@@ -119,21 +118,6 @@ class PasswordProtectionRequest
   }
 
   virtual base::WeakPtr<PasswordProtectionRequest> AsWeakPtr() = 0;
-
-  // Returns true if this request has an OTP phishing verdict callback.
-  bool HasOtpPhishingVerdictCallback() const {
-    return otp_phishing_verdict_callback_.has_value();
-  }
-
-  // Moves and returns the OTP phishing verdict callback.
-  // HasOtpPhishingVerdictCallback should be called before this to ensure
-  // callback is valid.
-  OtpPhishingVerdictCallback TakeOtpPhishingVerdictCallback() {
-    CHECK(otp_phishing_verdict_callback_.has_value());
-    auto callback = std::move(otp_phishing_verdict_callback_.value());
-    otp_phishing_verdict_callback_.reset();
-    return callback;
-  }
 
  protected:
   friend class base::RefCountedThreadSafe<PasswordProtectionRequest>;
@@ -253,7 +237,7 @@ class PasswordProtectionRequest
   const GURL password_form_frame_url_;
 
   // The contents MIME type.
-  const raw_ref<const std::string, DanglingUntriaged> mime_type_;
+  const std::string mime_type_;
 
   // The username of the reused password hash. The username can be an email or
   // a username for a non-GAIA or saved-password reuse. No validation has been

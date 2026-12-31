@@ -14,6 +14,7 @@
 #include "base/numerics/ranges.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/to_string.h"
+#include "base/strings/utf_string_conversions.h"
 #include "base/values.h"
 #include "pdf/mojom/pdf.mojom.h"
 #include "pdf/pdf_ink_conversions.h"
@@ -44,6 +45,8 @@ std::string GetAnnotationModeMessageString(InkAnnotationMode mode) {
       return "draw";
     case InkAnnotationMode::kText:
       return "text";
+    case InkAnnotationMode::kSignature:
+      return "signature";
   }
   NOTREACHED();
 }
@@ -99,6 +102,24 @@ base::DictValue CreateSetAnnotationUndoRedoMessageForTesting(
       return base::DictValue().Set("type", "annotationRedo");
   }
   NOTREACHED();
+}
+
+base::DictValue CreateDeleteTextAnnotationMessage(int frontend_id,
+                                                  int page_index) {
+  return CreateDeleteTextAnnotationMessageWithSource(frontend_id, page_index,
+                                                     "user");
+}
+
+base::DictValue CreateDeleteTextAnnotationMessageWithSource(
+    int frontend_id,
+    int page_index,
+    std::string_view source) {
+  return base::DictValue()
+      .Set("type", "deleteTextAnnotation")
+      .Set("data", base::DictValue()
+                       .Set("id", frontend_id)
+                       .Set("pageIndex", page_index)
+                       .Set("source", source));
 }
 
 base::DictValue CreateEditTextAnnotationMessage(int frontend_id) {
@@ -273,7 +294,9 @@ void PrintTo(const InkTextInfo& info, std::ostream* os) {
       << ",\n  location=" << info.location.ToString()
       << ",\n  glyphs=" << testing::PrintToString(info.glyphs)
       << ",\n  glyph_positions=" << testing::PrintToString(info.glyph_positions)
-      << "\n}";
+      << ",\n  text=\"" << base::UTF16ToUTF8(info.text) << "\""
+      << ",\n  join_prev_actualtext="
+      << base::ToString(info.join_prev_actualtext) << "\n}";
 }
 
 void PrintTo(const InkTextBoxAttributes& info, std::ostream* os) {
@@ -327,9 +350,17 @@ bool InkTextInfoEquals(const InkTextInfo& lhs, const InkTextInfo& rhs) {
       lhs.glyph_positions, rhs.glyph_positions, [](float lhs, float rhs) {
         return base::IsApproximatelyEqual(lhs, rhs, 0.01f);
       });
-  return glyph_positions_eq && lhs.font_id == rhs.font_id &&
-         lhs.glyphs == rhs.glyphs && lhs.location == rhs.location &&
-         lhs.is_horizontal == rhs.is_horizontal && lhs.text == rhs.text;
+  const bool location_eq =
+      base::IsApproximatelyEqual(lhs.location.x(), rhs.location.x(), 0.01f) &&
+      base::IsApproximatelyEqual(lhs.location.y(), rhs.location.y(), 0.01f) &&
+      base::IsApproximatelyEqual(lhs.location.width(), rhs.location.width(),
+                                 0.01f) &&
+      base::IsApproximatelyEqual(lhs.location.height(), rhs.location.height(),
+                                 0.01f);
+  return glyph_positions_eq && location_eq && lhs.font_id == rhs.font_id &&
+         lhs.glyphs == rhs.glyphs && lhs.is_horizontal == rhs.is_horizontal &&
+         lhs.text == rhs.text &&
+         lhs.join_prev_actualtext == rhs.join_prev_actualtext;
 }
 
 }  // namespace chrome_pdf

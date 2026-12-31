@@ -11,6 +11,7 @@
 
 #include "base/i18n/rtl.h"
 #include "base/memory/raw_ptr.h"
+#include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/simple_test_tick_clock.h"
 #include "chrome/browser/ui/browser_window/test/mock_browser_window_interface.h"
@@ -31,7 +32,10 @@
 #include "chrome/browser/ui/views/tabs/tab_slot_controller.h"
 #include "chrome/browser/ui/views/tabs/tab_strip.h"
 #include "chrome/browser/ui/views/tabs/tab_style_views.h"
+#include "chrome/grit/theme_resources.h"
+#include "chrome/test/base/test_theme_provider.h"
 #include "chrome/test/base/testing_profile.h"
+#include "chrome/test/views/chrome_test_widget.h"
 #include "chrome/test/views/chrome_views_test_base.h"
 #include "components/collaboration/public/messaging/message.h"
 #include "components/tabs/public/mock_tab_interface.h"
@@ -41,8 +45,10 @@
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/base/pointer/touch_ui_controller.h"
 #include "ui/base/unowned_user_data/unowned_user_data_host.h"
+#include "ui/gfx/canvas.h"
 #include "ui/gfx/color_utils.h"
 #include "ui/gfx/favicon_size.h"
+#include "ui/gfx/image/image_skia.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/controls/button/image_button.h"
 #include "ui/views/controls/label.h"
@@ -75,6 +81,26 @@ PersistentMessage CreateMessage(std::string given_name,
 
   return message;
 }
+
+// Provides a custom toolbar image, so active tabs paint a theme image fill.
+class ToolbarImageThemeProvider : public TestThemeProvider {
+ public:
+  ToolbarImageThemeProvider() {
+    SkBitmap bitmap;
+    bitmap.allocN32Pixels(16, 16);
+    bitmap.eraseColor(SK_ColorRED);
+    image_ = gfx::ImageSkia::CreateFrom1xBitmap(bitmap);
+  }
+
+  // TestThemeProvider:
+  gfx::ImageSkia* GetImageSkiaNamed(int id) const override {
+    return id == IDR_THEME_TOOLBAR ? &image_ : nullptr;
+  }
+  bool HasCustomImage(int id) const override { return id == IDR_THEME_TOOLBAR; }
+
+ private:
+  mutable gfx::ImageSkia image_;
+};
 
 }  // namespace
 
@@ -623,12 +649,11 @@ TEST_F(TabTest, LayeredThrobber) {
 
 TEST_F(TabTest, EmptyBoundsDeferPaintToLayer) {
   TabIcon icon;
-  icon.SetCanPaintToLayer(true);
   ASSERT_TRUE(icon.GetContentsBounds().IsEmpty());
 
   tabs::TabData data;
   data.network_state = tabs::TabNetworkState::kWaiting;
-  icon.SetData(data);
+  icon.SetData(data, /*can_paint_to_layer=*/true);
   EXPECT_FALSE(icon.layer());
 
   icon.SetBounds(0, 0, gfx::kFaviconSize, gfx::kFaviconSize);
@@ -639,11 +664,29 @@ TEST_F(TabTest, EmptyBoundsDeferPaintToLayer) {
   EXPECT_TRUE(icon.layer());
 
   data.network_state = tabs::TabNetworkState::kNone;
-  icon.SetData(data);
+  icon.SetData(data, /*can_paint_to_layer=*/true);
   EXPECT_FALSE(icon.layer());
 
   icon.SetBounds(0, 0, gfx::kFaviconSize, gfx::kFaviconSize);
   EXPECT_FALSE(icon.layer());
+}
+
+TEST_F(TabTest, SetDataUpdatesCanPaintToLayerBeforeUpdateThrobber) {
+  TabIcon icon;
+  icon.SetBounds(0, 0, 100, 100);
+  ASSERT_FALSE(icon.GetContentsBounds().IsEmpty());
+
+  tabs::TabData data;
+  data.network_state = tabs::TabNetworkState::kNone;
+  icon.SetData(data, /*can_paint_to_layer=*/true);
+  ASSERT_FALSE(icon.layer());
+
+  base::HistogramTester histogram_tester;
+  data.network_state = tabs::TabNetworkState::kWaiting;
+  icon.SetData(data, /*can_paint_to_layer=*/false);
+  EXPECT_FALSE(icon.layer());
+  histogram_tester.ExpectTotalCount("Tab.Icon.UpdateThrobber.Time.NotCached",
+                                    0);
 }
 
 TEST_F(TabTest, TitleHiddenWhenSmall) {
@@ -828,6 +871,108 @@ TEST_F(TabTest, ActiveTabFaviconSwapWithCloseOnHover) {
   EXPECT_TRUE(icon->GetVisible());
 }
 
+TEST_F(TabTest, ActiveTabCloseHideDisabledByParam) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      features::kTabStripDeclutter,
+      {{features::kTabStripDeclutterActiveTabCloseHideEnabled.name, "false"}});
+
+  auto controller = std::make_unique<FakeTabSlotController>();
+  std::unique_ptr<views::Widget> widget =
+      CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+  Tab* tab = widget->SetContentsView(
+      std::make_unique<Tab>(tabs::TabHandle(1), controller.get()));
+  controller->set_active_tab(tab);
+
+  tabs::TabData data;
+  data.should_display_favicon = true;
+  tab->SetDataForTesting(data);
+
+  const int close_button_width =
+      GetLayoutConstant(LayoutConstant::kTabCloseButtonSize) +
+      GetLayoutConstant(LayoutConstant::kTabAfterTitlePadding);
+  const int favicon_width = gfx::kFaviconSize;
+
+  // Set width such that it can fit favicon OR close button, but not both.
+  const int insets_width = tab->tab_style_views()->GetContentsInsets().width();
+  const int available_width = favicon_width + close_button_width - 1;
+  const int total_width = available_width + insets_width;
+
+  widget->SetBounds(gfx::Rect(0, 0, total_width, 50));
+  tab->InvalidateLayout();
+  LayoutTab(tab);
+
+  const views::View* close = GetCloseButton(tab);
+  const views::View* icon = GetTabIcon(tab);
+
+  // With active_tab_close_hide disabled, the active tab should always show the
+  // close button and hide the favicon when space is limited, even unhovered.
+  EXPECT_TRUE(close->GetVisible());
+  EXPECT_FALSE(icon->GetVisible());
+}
+
+TEST_F(TabTest, CloseButtonVisibilityCustomMaxTabWidthParam) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      features::kTabStripDeclutter,
+      {{features::kTabStripDeclutterMaxTabWidthForCloseHide.name, "120"}});
+
+  auto controller = std::make_unique<FakeTabSlotController>();
+  std::unique_ptr<views::Widget> widget =
+      CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+  Tab* tab = widget->SetContentsView(
+      std::make_unique<Tab>(tabs::TabHandle(1), controller.get()));
+
+  const int insets_width = tab->tab_style_views()->GetContentsInsets().width();
+  const views::View* close = GetCloseButton(tab);
+
+  widget->Show();
+  widget->Activate();
+  tab->GetFocusManager()->ClearFocus();
+
+  // At available width 110 (above the default 100, but <= custom 120), close
+  // button should be hidden for an inactive, unhovered tab.
+  tab->parent()->SetBounds(0, 0, insets_width + 110 + gfx::kFaviconSize, 50);
+  tab->InvalidateLayout();
+  LayoutTab(tab);
+  EXPECT_FALSE(close->GetVisible());
+
+  // At available width 130 (> custom 120), close button should be visible.
+  tab->parent()->SetBounds(0, 0, insets_width + 130 + gfx::kFaviconSize, 50);
+  tab->InvalidateLayout();
+  LayoutTab(tab);
+  EXPECT_TRUE(close->GetVisible());
+}
+
+TEST_F(TabTest, InactiveTabCloseHideDisabledByParam) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      features::kTabStripDeclutter,
+      {{features::kTabStripDeclutterInactiveTabCloseHideEnabled.name,
+        "false"}});
+
+  auto controller = std::make_unique<FakeTabSlotController>();
+  std::unique_ptr<views::Widget> widget =
+      CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+  Tab* tab = widget->SetContentsView(
+      std::make_unique<Tab>(tabs::TabHandle(1), controller.get()));
+
+  const int insets_width = tab->tab_style_views()->GetContentsInsets().width();
+  const views::View* close = GetCloseButton(tab);
+
+  widget->Show();
+  widget->Activate();
+  tab->GetFocusManager()->ClearFocus();
+
+  // At available width 80 (<= default 100, but >= minimum width for close
+  // buttons), close button should remain visible when inactive_tab_close_hide
+  // is false.
+  tab->parent()->SetBounds(0, 0, insets_width + 80 + gfx::kFaviconSize, 50);
+  tab->InvalidateLayout();
+  LayoutTab(tab);
+  EXPECT_TRUE(close->GetVisible());
+}
+
 TEST_F(TabTest, CloseButtonOnlyIconShowingOnHoverAndCentered) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitAndEnableFeature(features::kTabStripDeclutter);
@@ -993,11 +1138,60 @@ TEST_F(TabTest, TitleTextHasSufficientContrast) {
   }
 }
 
+// Painting an active tab with a custom theme image must not crash when the
+// tab has no BrowserView to align the image to.
+TEST_F(TabTest, PaintActiveTabWithThemeImageWithoutBrowserView) {
+  FakeTabSlotController controller;
+  ASSERT_FALSE(controller.GetBrowserWindowInterface());
+  auto widget = std::make_unique<ChromeTestWidget>();
+  widget->Init(CreateParams(views::Widget::InitParams::CLIENT_OWNS_WIDGET,
+                            views::Widget::InitParams::TYPE_WINDOW_FRAMELESS));
+  widget->SetThemeProvider(std::make_unique<ToolbarImageThemeProvider>());
+  Tab* tab = widget->SetContentsView(
+      std::make_unique<Tab>(tabs::TabHandle(1), &controller));
+  controller.set_active_tab(tab);
+  tab->SetBounds(0, 0, 100, GetLayoutConstant(LayoutConstant::kTabHeight));
+
+  gfx::Canvas canvas(tab->size(), 1.0f, false);
+  tab->tab_style_views()->PaintTab(&canvas);
+}
+
+TEST_F(TabTest, GlassFrameTabBackgroundColors) {
+  std::unique_ptr<views::Widget> widget =
+      CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+  const ui::ColorProvider* color_provider = widget->GetColorProvider();
+
+  // In a glass frame, selected tabs should have 80% opacity, and hovering a
+  // selected tab should blend the hover state over the translucent color.
+  constexpr SkAlpha kExpectedSelectedAlpha = 0.80 * SK_AlphaOPAQUE;
+  for (bool frame_active : {false, true}) {
+    const SkColor selected_bg = TabStyle::Get()->GetTabBackgroundColor(
+        TabStyle::TabSelectionState::kSelected, /*hovered=*/false, frame_active,
+        /*frame_glass=*/true, color_provider);
+    EXPECT_EQ(SkColorGetA(selected_bg), kExpectedSelectedAlpha);
+
+    const SkColor selected_hovered_bg = TabStyle::Get()->GetTabBackgroundColor(
+        TabStyle::TabSelectionState::kSelected, /*hovered=*/true, frame_active,
+        /*frame_glass=*/true, color_provider);
+    EXPECT_NE(selected_hovered_bg, selected_bg);
+    EXPECT_LT(SkColorGetA(selected_hovered_bg), SK_AlphaOPAQUE);
+  }
+
+  // Unhovered inactive tabs in a glass frame should be fully transparent.
+  for (bool frame_active : {false, true}) {
+    const SkColor inactive_bg = TabStyle::Get()->GetTabBackgroundColor(
+        TabStyle::TabSelectionState::kInactive, /*hovered=*/false, frame_active,
+        /*frame_glass=*/true, color_provider);
+    EXPECT_EQ(SkColorGetA(inactive_bg), 0u);
+  }
+}
+
 // This test verifies that the tab has its icon state updated when the alert
 // animation fade-out finishes.
 TEST_F(TabContentsTest, ShowsAndHidesAlertIndicator) {
   controller_->AddTab(0, TabActive::kInactive, TabPinned::kPinned);
   controller_->AddTab(1, TabActive::kActive);
+  views::test::RunScheduledLayout(tab_strip_);
   Tab* media_tab = tab_strip_->tab_at(0);
 
   // Pinned inactive tab only has an icon.
@@ -1040,6 +1234,7 @@ TEST_F(TabContentsTest, MinHoldDurationTest) {
   base::test::ScopedFeatureList scoped_feature_list_;
 
   controller_->AddTab(0, TabActive::kActive);
+  views::test::RunScheduledLayout(tab_strip_);
   Tab* media_tab = tab_strip_->tab_at(0);
 
   EXPECT_FALSE(showing_alert_indicator(media_tab));
@@ -1071,6 +1266,7 @@ TEST_F(TabContentsTest, 1SecondFadeoutAnimationTest) {
   base::test::ScopedFeatureList scoped_feature_list_;
 
   controller_->AddTab(0, TabActive::kActive);
+  views::test::RunScheduledLayout(tab_strip_);
   Tab* media_tab = tab_strip_->tab_at(0);
 
   EXPECT_FALSE(showing_alert_indicator(media_tab));
@@ -1344,7 +1540,7 @@ TEST_F(TabTest, SingleElementCentering) {
 namespace {
 class SeparatorTestTabSlotController : public FakeTabSlotController {
  public:
-  void SetTabs(std::vector<Tab*> tabs) { tabs_ = std::move(tabs); }
+  void SetTabs(std::vector<raw_ptr<Tab>> tabs) { tabs_ = std::move(tabs); }
 
   Tab* GetAdjacentTab(const Tab* tab, int offset) override {
     auto it = std::find(tabs_.begin(), tabs_.end(), tab);
@@ -1361,7 +1557,7 @@ class SeparatorTestTabSlotController : public FakeTabSlotController {
   int GetTabCount() const override { return static_cast<int>(tabs_.size()); }
 
  private:
-  std::vector<Tab*> tabs_;
+  std::vector<raw_ptr<Tab>> tabs_;
 };
 }  // namespace
 
@@ -1397,6 +1593,8 @@ TEST_F(TabTest, HorizontalSeparators) {
   auto opacities2 = tab2->tab_style_views()->GetSeparatorOpacitiesForTesting();
   EXPECT_EQ(opacities2.left, 1.0f);
   EXPECT_EQ(opacities2.right, 1.0f);
+
+  controller->SetTabs({});
 }
 
 #if BUILDFLAG(IS_MAC)

@@ -26,6 +26,7 @@
 #include "ui/views/controls/highlight_path_generator.h"
 #include "ui/views/controls/textfield/textfield.h"
 #include "ui/views/view_class_properties.h"
+#include "ui/views/view_tracker.h"
 
 namespace message_center {
 
@@ -119,7 +120,7 @@ void NotificationInputContainer::AnimateBackground(const ui::Event& event) {
   std::unique_ptr<ui::Event> located_event =
       notification_view_util::ConvertToBoundedLocatedEvent(event, this);
   auto* ink_drop = views::InkDrop::Get(this);
-  DCHECK(ink_drop);
+  CHECK(ink_drop, base::NotFatalUntil::M163);
   ink_drop->AnimateToState(views::InkDropState::ACTION_PENDING,
                            ui::LocatedEvent::FromIfValid(located_event.get()));
 }
@@ -152,7 +153,7 @@ void NotificationInputContainer::RemoveLayerFromRegions(ui::Layer* layer) {
 views::ProposedLayout NotificationInputContainer::CalculateProposedLayout(
     const views::SizeBounds& size_bounds) const {
   views::ProposedLayout layout;
-  DCHECK(size_bounds.is_fully_bounded());
+  CHECK(size_bounds.is_fully_bounded(), base::NotFatalUntil::M163);
   layout.host_size =
       gfx::Size(size_bounds.width().value(), size_bounds.height().value());
   if (!ink_drop_container_) {
@@ -170,17 +171,22 @@ bool NotificationInputContainer::HandleKeyEvent(views::Textfield* sender,
                                                 const ui::KeyEvent& event) {
   if (event.type() == ui::EventType::kKeyPressed &&
       event.key_code() == ui::VKEY_RETURN) {
+    views::ViewTracker tracker(this);
     delegate_->OnNotificationInputSubmit(
         textfield_->GetProperty(kTextfieldIndexKey),
         std::u16string(textfield_->GetText()));
-    textfield_->SetText(std::u16string());
+    // Submitting input may synchronously close the notification and delete
+    // `this`.
+    if (tracker) {
+      textfield_->SetText(std::u16string());
+    }
     return true;
   }
   return event.type() == ui::EventType::kKeyReleased;
 }
 
 void NotificationInputContainer::OnAfterUserAction(views::Textfield* sender) {
-  DCHECK_EQ(sender, textfield_);
+  CHECK_EQ(sender, textfield_, base::NotFatalUntil::M163);
   UpdateButtonImage();
 }
 

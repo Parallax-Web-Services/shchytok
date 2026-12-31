@@ -223,7 +223,7 @@ struct GPU_GLES2_EXPORT ContextState {
   void RestoreVertexAttribValues() const;
   void RestoreVertexAttribArrays(
       const scoped_refptr<VertexAttribManager> attrib_manager) const;
-  void RestoreVertexAttribs(const ContextState* prev_state) const;
+  void RestoreVertexAttribs() const;
   void RestoreBufferBindings() const;
   void RestoreGlobalState(const ContextState* prev_state) const;
   void RestoreProgramSettings(const ContextState* prev_state,
@@ -401,7 +401,6 @@ struct GPU_GLES2_EXPORT ContextState {
   bool pack_reverse_row_order = false;
   bool ignore_cached_state = false;
 
-  mutable bool fbo_binding_for_scissor_workaround_dirty = false;
   mutable bool stencil_state_changed_since_validation = true;
 
   GLuint current_draw_framebuffer_client_id = 0;

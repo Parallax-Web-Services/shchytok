@@ -17,14 +17,12 @@
 #import "components/translate/core/browser/translate_infobar_delegate.h"
 #import "components/translate/core/browser/translate_manager.h"
 #import "components/translate/core/browser/translate_prefs.h"
-#import "ios/chrome/browser/dom_distiller/model/offline_page_distiller_viewer.h"
 #import "ios/chrome/browser/flags/chrome_switches.h"
 #import "ios/chrome/browser/infobars/model/infobar_ios.h"
 #import "ios/chrome/browser/infobars/model/infobar_manager_impl.h"
 #import "ios/chrome/browser/infobars/model/overlays/infobar_overlay_request_inserter.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/language/model/language_model_manager_factory.h"
-#import "ios/chrome/browser/reader_mode/model/features.h"
 #import "ios/chrome/browser/reader_mode/model/reader_mode_content_tab_helper.h"
 #import "ios/chrome/browser/reader_mode/model/reader_mode_distiller_page.h"
 #import "ios/chrome/browser/reader_mode/model/reader_mode_distiller_viewer.h"
@@ -408,7 +406,6 @@ void ReaderModeTabHelper::PageDistillationCompleted(
     ReaderModeAccessPoint access_point,
     const GURL& page_url,
     const std::string& html,
-    const std::vector<DistillerViewerInterface::ImageInfo>& images,
     const std::string& title,
     const std::string& csp_nonce) {
   // Cancel the distillation timeout request if page distillation completes.
@@ -458,14 +455,17 @@ void ReaderModeTabHelper::CreateReaderModeContent(
     content_tab_helper->AttachSupportedTabHelpers(web_state_.get());
   }
 
+  // Prepare the scroll anchor before any translation changes are reverted so
+  // that the anchor element and progress match the layout currently visible to
+  // the user.
   web::WebFramesManager* web_frames_manager =
       ReaderModeScrollAnchorJavaScriptFeature::GetInstance()
           ->GetWebFramesManager(web_state_);
   if (web_frames_manager) {
     web::WebFrame* main_frame = web_frames_manager->GetMainWebFrame();
     if (main_frame) {
-      ReaderModeScrollAnchorJavaScriptFeature::GetInstance()->FindScrollAnchor(
-          main_frame);
+      ReaderModeScrollAnchorJavaScriptFeature::GetInstance()
+          ->PrepareScrollAnchor(main_frame);
     }
   }
 
@@ -480,7 +480,7 @@ void ReaderModeTabHelper::CreateReaderModeContent(
     // If Reading Mode distillation has not completed by the expected timeout,
     // remove the blur overlay to avoid blocking the app UI.
     reader_mode_blur_timer_.Start(
-        FROM_HERE, base::Seconds(0),
+        FROM_HERE, ReaderModeDistillationTimeout(),
         base::BindOnce(&ReaderModeTabHelper::HideBlurOverlay,
                        weak_ptr_factory_.GetWeakPtr()));
   } else {
@@ -631,6 +631,19 @@ void ReaderModeTabHelper::CompleteDistillation(
       GenerateTranslationState(translate_client, web_state_.get());
   if (source_translation_state_.is_page_translated) {
     translate_client->GetTranslateManager()->RevertTranslation();
+  }
+
+  // Find the scroll anchor after any translation changes have been reverted so
+  // that the anchor text matches the distilled content.
+  web::WebFramesManager* web_frames_manager =
+      ReaderModeScrollAnchorJavaScriptFeature::GetInstance()
+          ->GetWebFramesManager(web_state_);
+  if (web_frames_manager) {
+    web::WebFrame* main_frame = web_frames_manager->GetMainWebFrame();
+    if (main_frame) {
+      ReaderModeScrollAnchorJavaScriptFeature::GetInstance()->FindScrollAnchor(
+          main_frame);
+    }
   }
 
   std::unique_ptr<ReaderModeDistillerPage> distiller_page =

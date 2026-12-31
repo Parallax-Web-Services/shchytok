@@ -119,13 +119,6 @@ class CORE_EXPORT WorkerThread : public Thread::TaskObserver {
              const std::optional<WorkerBackingThreadStartupData>&,
              std::unique_ptr<WorkerDevToolsParams>);
 
-  // Posts a task to evaluate a top-level classic script on the worker thread.
-  // Called on the parent thread after Start().
-  void EvaluateClassicScript(const KURL& script_url,
-                             const String& source_code,
-                             std::unique_ptr<Vector<uint8_t>> cached_meta_data,
-                             const v8_inspector::V8StackTraceId& stack_id);
-
   // Posts a task to fetch and run a top-level classic script on the worker
   // thread. Called on the parent thread after Start().
   void FetchAndRunClassicScript(
@@ -357,11 +350,6 @@ class CORE_EXPORT WorkerThread : public Thread::TaskObserver {
   // from other threads.
   void MakeSureTaskRunnersAreInitialized();
 
-  void EvaluateClassicScriptOnWorkerThread(
-      const KURL& script_url,
-      String source_code,
-      std::unique_ptr<Vector<uint8_t>> cached_meta_data,
-      const v8_inspector::V8StackTraceId& stack_id);
   void FetchAndRunClassicScriptOnWorkerThread(
       const KURL& script_url,
       std::unique_ptr<WorkerMainScriptLoadParameters>
@@ -420,7 +408,8 @@ class CORE_EXPORT WorkerThread : public Thread::TaskObserver {
   void PauseOrFreeze(mojom::blink::FrameLifecycleState state,
                      bool is_in_back_forward_cache);
   void PauseOrFreezeOnWorkerThread(mojom::blink::FrameLifecycleState state,
-                                   bool is_in_back_forward_cache);
+                                   bool is_in_back_forward_cache,
+                                   bool is_in_v8_interrupt);
   void ResumeOnWorkerThread();
   void PauseOrFreezeWithInterruptDataOnWorkerThread(InterruptData*);
   static void PauseOrFreezeInsideV8InterruptOnWorkerThread(v8::Isolate*,
@@ -475,6 +464,14 @@ class CORE_EXPORT WorkerThread : public Thread::TaskObserver {
   // Whether the thread is paused in a nested message loop or not. Used
   // only on the worker thread.
   int pause_or_freeze_count_ = 0;
+
+  // Whether the nested message loop for pausing runs inside a V8 interrupt,
+  // i.e. on top of running script. Used only on the worker thread.
+  bool is_paused_in_v8_interrupt_ = false;
+
+  // Whether PrepareForShutdownOnWorkerThread() was deferred while paused in a
+  // V8 interrupt. Used only on the worker thread.
+  bool is_shutdown_deferred_ = false;
 
   // The `PauseHandle` needs to be destroyed before the scheduler is destroyed
   // otherwise we will hit a DCHECK.

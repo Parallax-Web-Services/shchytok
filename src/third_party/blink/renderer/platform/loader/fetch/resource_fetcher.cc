@@ -105,9 +105,11 @@
 #include "third_party/blink/renderer/platform/weborigin/scheme_registry.h"
 #include "third_party/blink/renderer/platform/weborigin/security_origin.h"
 #include "third_party/blink/renderer/platform/weborigin/security_policy.h"
+#include "third_party/blink/renderer/platform/wtf/text/format.h"
 #include "third_party/blink/renderer/platform/wtf/text/strcat.h"
 #include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
 #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+#include "third_party/blink/renderer/platform/wtf/thread_specific.h"
 #include "third_party/blink/renderer/platform/wtf/wtf.h"
 #include "third_party/perfetto/include/perfetto/tracing/track.h"
 
@@ -963,6 +965,7 @@ void ResourceFetcher::DidLoadResourceFromMemoryCache(
     }
     resource_load_observer_->DidFinishLoading(
         request.InspectorId(), base::TimeTicks(), 0,
+        resource->GetResponse().EncodedBodyLength(),
         resource->GetResponse().DecodedBodyLength());
   }
 
@@ -1270,6 +1273,16 @@ void ResourceFetcher::RemovePreload(Resource* resource) {
   }
 }
 
+void ResourceFetcher::DidLoadResourceFromFontCache(
+    const AtomicString& font_name) {
+  if (font_name.empty() ||
+      !loaded_local_fonts_.insert(font_name).is_new_entry) {
+    return;
+  }
+  ++subresource_load_metrics_.number_of_subresource_loads_from_local_font_cache;
+  context_->UpdateSubresourceLoadMetrics(subresource_load_metrics_);
+}
+
 std::optional<ResourceRequestBlockedReason>
 ResourceFetcher::UpdateRequestForTransparentPlaceholderImage(
     FetchParameters& params) {
@@ -1354,7 +1367,7 @@ ukm::MojoUkmRecorder* ResourceFetcher::UkmRecorder() {
 Resource* ResourceFetcher::RequestResource(FetchParameters& params,
                                            const ResourceFactory& factory,
                                            ResourceClient* client) {
-  base::AutoReset<bool> r(&is_in_request_resource_, true);
+  base::AutoReset<bool> r(&is_initiating_request_, true);
 
   // If detached, we do very early return here to skip all processing below.
   if (properties_->IsDetached()) {
@@ -1375,6 +1388,10 @@ Resource* ResourceFetcher::RequestResource(FetchParameters& params,
   resource_request.SetInspectorId(identifier);
   resource_request.SetFromOriginDirtyStyleSheet(
       params.IsFromOriginDirtyStyleSheet());
+
+  // TODO(crbug.com/563000235): Centralize `SetSkipServiceWorker()` call here
+  // for Isolated World Resources.
+
   TRACE_EVENT_BEGIN(TRACE_DISABLED_BY_DEFAULT("network"), "ResourceLoad",
                     perfetto::NamedTrack("BlinkResourceID", identifier), "url",
                     resource_request.Url());
@@ -1910,20 +1927,28 @@ Resource* ResourceFetcher::MatchPreload(
   }
 
   const Resource::MatchStatus match_status = resource->CanReuse(params);
-  if (match_status != Resource::MatchStatus::kOk) {
+  if (match_status != Resource::MatchStatus::kOk &&
+      match_status != Resource::MatchStatus::k304NotModified) {
     PrintPreloadMismatch(resource, match_status);
     return nullptr;
   }
 
   resource->MatchPreload(params);
   preloads_.erase(it);
-  matched_preloads_.push_back(resource);
 
-  auto record_it = preload_records_.find(resource->Url());
-  if (record_it != preload_records_.end()) {
-    record_it->value.used_time = base::TimeTicks::Now();
+  if (RuntimeEnabledFeatures::SpeculationMeasurementEnabled(
+          context_->GetFeatureContext())) {
+    auto record_it = preload_records_.find(resource->Url());
+    if (record_it != preload_records_.end()) {
+      record_it->value.used_time = base::TimeTicks::Now();
+    }
   }
 
+  if (match_status == Resource::MatchStatus::k304NotModified) {
+    return nullptr;
+  }
+
+  matched_preloads_.push_back(resource);
   return resource;
 }
 
@@ -1940,6 +1965,7 @@ void ResourceFetcher::PrintPreloadMismatch(Resource* resource,
 
   switch (status) {
     case Resource::MatchStatus::kOk:
+    case Resource::MatchStatus::k304NotModified:
       NOTREACHED();
     case Resource::MatchStatus::kUnknownFailure:
       builder.Append("due to an unknown reason.");
@@ -1980,6 +2006,15 @@ void ResourceFetcher::PrintPreloadMismatch(Resource* resource,
     case Resource::MatchStatus::kCrossWorldServiceWorkerResourceMismatch:
       builder.Append(
           "because it is a cross-world service worker resource mismatch.");
+      break;
+    case Resource::MatchStatus::kSkipServiceWorkerDoesNotMatch:
+      builder.Append("because the Service Worker skip policy does not match.");
+      break;
+    case Resource::MatchStatus::kPreventAllCrossWorldForCspReuse:
+      builder.Append("because it is a cross-world-for-csp resource mismatch.");
+      break;
+    case Resource::MatchStatus::kPreventAllCrossTargetWorldReuse:
+      builder.Append("because it is a cross-target-world resource mismatch.");
       break;
   }
   console_logger_->AddConsoleMessage(mojom::ConsoleMessageSource::kOther,
@@ -2308,12 +2343,16 @@ bool ResourceFetcher::ShouldDeferImageLoad(const KURL& url) const {
 }
 
 void ResourceFetcher::ReloadImagesIfNotDeferred() {
-  for (Resource* resource : not_loaded_image_resources_) {
+  // Copy to a vector so that the iteration stays valid even if `StartLoad()`
+  // re-entrantly modifies `not_loaded_image_resources_`.
+  HeapVector<Member<Resource>> not_loaded_snapshot(not_loaded_image_resources_);
+  for (Resource* resource : not_loaded_snapshot) {
     DCHECK_EQ(resource->GetType(), ResourceType::kImage);
     if (resource->StillNeedsLoad() && !ShouldDeferImageLoad(resource->Url())) {
       StartLoad(resource);
     }
   }
+  not_loaded_snapshot.clear();
 }
 
 void ResourceFetcher::PopulateResourceRequestPermissionsPolicy(
@@ -2461,8 +2500,7 @@ void ResourceFetcher::RecordPreconnect(const KURL& url,
   const String origin = SecurityOrigin::Create(url)->ToString();
   // Preconnects with distinct crossorigin values to the same origin are
   // reported separately.
-  const String key =
-      StrCat({origin, "|", String::Number(static_cast<int>(crossorigin))});
+  const String key = Format("{}|{}", origin, static_cast<int>(crossorigin));
   auto it = preconnect_records_.find(key);
   if (it == preconnect_records_.end()) {
     PreconnectInfo info;
@@ -2674,6 +2712,7 @@ void ResourceFetcher::HandleLoaderFinish(Resource* resource,
     DCHECK(!IsDetached());
     resource_load_observer_->DidFinishLoading(
         resource->InspectorId(), response_end, encoded_data_length,
+        resource->GetResponse().EncodedBodyLength(),
         resource->GetResponse().DecodedBodyLength());
   }
   MaybeSaveResourceToStrongReference(resource);
@@ -2761,6 +2800,8 @@ bool ResourceFetcher::StartLoad(
     RenderBlockingBehavior render_blocking_behavior) {
   DCHECK(resource);
   DCHECK(resource->StillNeedsLoad());
+
+  base::AutoReset<bool> r(&is_initiating_request_, true);
 
   ResourceLoader* loader = nullptr;
 
@@ -2944,9 +2985,15 @@ void ResourceFetcher::UpdateImagePrioritiesAndSpeculativeDecodes() {
                "UpdateImagePrioritiesAndSpeculativeDecodes");
 
   // Update ResourcePriority for all resources.
-  for (Resource* resource : speculative_decode_candidate_images_) {
+  // Copy to a vector since UpdateResourceInfoFromObservers() may trigger
+  // additional resource loads and modify
+  // `speculative_decode_candidate_images_`.
+  HeapVector<Member<Resource>> candidate_snapshot(
+      speculative_decode_candidate_images_);
+  for (Resource* resource : candidate_snapshot) {
     resource->UpdateResourceInfoFromObservers();
   }
+  candidate_snapshot.clear();
   speculative_decode_candidate_images_.erase_if(
       [](const WeakMember<Resource>& resource) -> bool {
         return resource->PriorityFromObservers()
@@ -2955,10 +3002,12 @@ void ResourceFetcher::UpdateImagePrioritiesAndSpeculativeDecodes() {
       });
   StartSpeculativeImageDecodes();
 
-  HeapVector<Member<Resource>> to_be_removed;
-  for (Resource* resource : not_loaded_image_resources_) {
+  // Copy to a vector since UpdateResourceInfoFromObservers() may trigger
+  // additional resource loads and modify `not_loaded_image_resources_`.
+  HeapVector<Member<Resource>> not_loaded_snapshot(not_loaded_image_resources_);
+  for (Resource* resource : not_loaded_snapshot) {
     if (resource->IsLoaded()) {
-      to_be_removed.push_back(resource);
+      not_loaded_image_resources_.erase(resource);
       continue;
     }
 
@@ -3038,10 +3087,9 @@ void ResourceFetcher::UpdateImagePrioritiesAndSpeculativeDecodes() {
         resource_priority.intra_priority_value);
   }
 
-  not_loaded_image_resources_.RemoveAll(to_be_removed);
   // Explicitly free the backing store to not regress memory.
   // TODO(bikineev): Revisit when young generation is done.
-  to_be_removed.clear();
+  not_loaded_snapshot.clear();
 }
 
 String ResourceFetcher::GetCacheIdentifier(const KURL& url,
@@ -3091,21 +3139,12 @@ ResourceFetcher::GetSubresourceBundleToken(const KURL& url) const {
   return bundle->WebBundleToken();
 }
 
-std::optional<KURL> ResourceFetcher::GetSubresourceBundleSourceUrl(
-    const KURL& url) const {
-  SubresourceWebBundle* bundle = GetMatchingBundle(url);
-  if (!bundle) {
-    return std::nullopt;
-  }
-  return bundle->GetBundleUrl();
-}
-
 void ResourceFetcher::EmulateLoadStartedForInspector(
     Resource* resource,
     mojom::blink::RequestContextType request_context,
     network::mojom::RequestDestination request_destination,
     const AtomicString& initiator_name) {
-  base::AutoReset<bool> r(&is_in_request_resource_, true);
+  base::AutoReset<bool> r(&is_initiating_request_, true);
 
   const KURL& url = resource->Url();
   if (CachedResource(url)) {
@@ -3219,9 +3258,15 @@ void ResourceFetcher::RevalidateStaleResource(Resource* stale_resource) {
   // requests.
   ResourceRequest request;
   request.CopyHeadFrom(stale_resource->GetResourceRequest());
+  if (stale_resource->Options().TargetWorld()) {
+    // Do not revalidate Isolated World Resources, to limit the triggering
+    // points of Isolated World Resources to simplify security considerations.
+    // Perhaps such revalidation is safe, but prioritizing the safety for now.
+    return;
+  }
   FetchParameters params(
       std::move(request),
-      ResourceLoaderOptions(stale_resource->Options().world_for_csp.Get()));
+      ResourceLoaderOptions(stale_resource->Options().WorldForCsp()));
   params.SetStaleRevalidation(true);
   params.MutableResourceRequest().SetSkipServiceWorker(true);
   // Stale revalidation resource requests should be very low regardless of
@@ -3255,8 +3300,8 @@ void ResourceFetcher::PopulateAndAddResourceTimingInfo(
 
   // Resource timing entries that correspond to resources fetched by extensions
   // are precluded.
-  if (resource->Options().world_for_csp &&
-      resource->Options().world_for_csp->IsIsolatedWorld()) {
+  if (resource->Options().WorldForCsp() &&
+      resource->Options().WorldForCsp()->IsIsolatedWorld()) {
     return;
   }
 

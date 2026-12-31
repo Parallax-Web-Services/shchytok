@@ -9,6 +9,7 @@
 
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/test/allow_check_is_test_for_testing.h"
 #include "base/test/metrics/user_action_tester.h"
@@ -62,7 +63,9 @@ class FakeExtensionActionDelegate : public ExtensionActionDelegate {
   void UnregisterCommand() override {}
   bool IsShowingPopup() const override { return false; }
   void HidePopup() override {}
-  gfx::NativeView GetPopupNativeView() override { return gfx::NativeView(); }
+  gfx::NativeView GetPopupNativeViewForTesting() override {
+    return gfx::NativeView();
+  }
   void TriggerPopup(std::unique_ptr<extensions::ExtensionViewHost> host,
                     PopupShowAction show_action,
                     bool by_user,
@@ -420,6 +423,47 @@ IN_PROC_BROWSER_TEST_F(ExtensionsMenuViewModelBrowserTest,
             PermissionsManager::UserSiteAccess::kOnClick);
 }
 
+// Tests that the extensions menu view model fails to update site access if the
+// origin changes.
+IN_PROC_BROWSER_TEST_F(ExtensionsMenuViewModelBrowserTest,
+                       UpdateSiteAccess_FailsIfOriginChanges) {
+  // Add extension that requests host permissions and withheld site access.
+  scoped_refptr<const extensions::Extension> extension =
+      AddExtensionWithHostPermission("Extension", "*://example.com/*");
+  extensions::ScriptingPermissionsModifier modifier(profile(), extension);
+  modifier.SetWithholdHostPermissions(true);
+
+  // Navigate to a site the extension requested access to.
+  const GURL urlA =
+      embedded_test_server()->GetURL("example.com", "/simple.html");
+  ASSERT_TRUE(NavigateToURL(GetActiveWebContents(), urlA));
+  content::WebContents* web_contents = GetActiveWebContents();
+  auto originA = web_contents->GetPrimaryMainFrame()->GetLastCommittedOrigin();
+
+  // Verify site interaction and site access are withheld.
+  EXPECT_EQ(permissions_helper()->GetSiteInteraction(*extension, web_contents),
+            SitePermissionsHelper::SiteInteraction::kWithheld);
+  EXPECT_EQ(permissions_manager()->GetUserSiteAccess(
+                *extension, web_contents->GetLastCommittedURL()),
+            PermissionsManager::UserSiteAccess::kOnClick);
+
+  // Simulate navigation to another site before user clicks.
+  const GURL urlB = embedded_test_server()->GetURL("other.com", "/simple.html");
+  ASSERT_TRUE(NavigateToURL(GetActiveWebContents(), urlB));
+
+  // Try to update site access using the previous origin.
+  menu_model()->UpdateSiteAccess(extension->id(), originA,
+                                 PermissionsManager::UserSiteAccess::kOnSite);
+
+  // Verify that site access was NOT granted because the origin changed.
+  EXPECT_EQ(permissions_helper()->GetSiteInteraction(*extension, web_contents),
+            SitePermissionsHelper::SiteInteraction::kNone);
+
+  // And site access for example.com should still be kOnClick (withheld).
+  EXPECT_EQ(permissions_manager()->GetUserSiteAccess(*extension, urlA),
+            PermissionsManager::UserSiteAccess::kOnClick);
+}
+
 // Tests that the extensions menu view model correctly revokes site access to an
 // extension that requests hosts permissions and access is currently granted.
 IN_PROC_BROWSER_TEST_F(ExtensionsMenuViewModelBrowserTest,
@@ -471,7 +515,7 @@ IN_PROC_BROWSER_TEST_F(ExtensionsMenuViewModelBrowserTest,
   extensions::ExtensionActionRunner* action_runner =
       extensions::ExtensionActionRunner::GetForWebContents(web_contents);
   ASSERT_TRUE(action_runner);
-  action_runner->GrantTabPermissions({extension.get()});
+  action_runner->GrantTabPermissions({extension.get()}, base::DoNothing());
   EXPECT_EQ(permissions_helper()->GetSiteInteraction(*extension, web_contents),
             SitePermissionsHelper::SiteInteraction::kGranted);
   EXPECT_EQ(permissions_manager()->GetUserSiteAccess(
@@ -1791,4 +1835,115 @@ IN_PROC_BROWSER_TEST_F(ExtensionsMenuViewModelBrowserTest,
           ->GetExtensionSitePermissionsState(extension->id(), gfx::Size(20, 20))
           .origin,
       custom_contents->GetPrimaryMainFrame()->GetLastCommittedOrigin());
+}
+
+// Tests that calling GrantSiteAccess when site access is already granted (e.g.
+// due to UI/model desynchronization while async permission updates are in
+// flight) is a safe no-op rather than crashing.
+IN_PROC_BROWSER_TEST_F(ExtensionsMenuViewModelBrowserTest,
+                       GrantSiteAccess_AlreadyGrantedDoesNotCrash) {
+  auto all_sites_ext =
+      AddExtensionWithHostPermission("All Sites Extension", "<all_urls>");
+  auto on_site_ext =
+      AddExtensionWithHostPermission("On Site Extension", "*://example.com/*");
+  auto active_tab_ext = AddActiveTabExtension("ActiveTab Extension");
+
+  NavigateTo("example.com");
+  content::WebContents* web_contents = GetActiveWebContents();
+  const GURL& url = web_contents->GetLastCommittedURL();
+  const url::Origin origin =
+      web_contents->GetPrimaryMainFrame()->GetLastCommittedOrigin();
+
+  // Grant one-time tab permissions to `active_tab_ext`.
+  auto* action_runner =
+      extensions::ExtensionActionRunner::GetForWebContents(web_contents);
+  ASSERT_TRUE(action_runner);
+  action_runner->GrantTabPermissions({active_tab_ext.get()}, base::DoNothing());
+
+  ASSERT_EQ(permissions_manager()->GetUserSiteAccess(*all_sites_ext, url),
+            PermissionsManager::UserSiteAccess::kOnAllSites);
+  ASSERT_EQ(permissions_manager()->GetUserSiteAccess(*on_site_ext, url),
+            PermissionsManager::UserSiteAccess::kOnSite);
+  ASSERT_EQ(
+      permissions_helper()->GetSiteInteraction(*active_tab_ext, web_contents),
+      SitePermissionsHelper::SiteInteraction::kGranted);
+
+  // Calling GrantSiteAccess when access is already granted must not crash or
+  // downgrade existing permissions.
+  menu_model()->GrantSiteAccess(all_sites_ext->id(), origin);
+  menu_model()->GrantSiteAccess(on_site_ext->id(), origin);
+  menu_model()->GrantSiteAccess(active_tab_ext->id(), origin);
+
+  EXPECT_EQ(permissions_manager()->GetUserSiteAccess(*all_sites_ext, url),
+            PermissionsManager::UserSiteAccess::kOnAllSites);
+  EXPECT_EQ(permissions_manager()->GetUserSiteAccess(*on_site_ext, url),
+            PermissionsManager::UserSiteAccess::kOnSite);
+  EXPECT_EQ(
+      permissions_helper()->GetSiteInteraction(*active_tab_ext, web_contents),
+      SitePermissionsHelper::SiteInteraction::kGranted);
+}
+
+// Tests that calling RevokeSiteAccess when site access is already revoked (e.g.
+// due to UI/model desynchronization) is a safe no-op rather than crashing.
+IN_PROC_BROWSER_TEST_F(ExtensionsMenuViewModelBrowserTest,
+                       RevokeSiteAccess_AlreadyRevokedDoesNotCrash) {
+  auto withheld_ext =
+      AddExtensionWithHostPermission("Withheld Extension", "<all_urls>");
+  extensions::ScriptingPermissionsModifier(profile(), withheld_ext)
+      .SetWithholdHostPermissions(true);
+  auto active_tab_ext = AddActiveTabExtension("ActiveTab Extension");
+
+  NavigateTo("example.com");
+  content::WebContents* web_contents = GetActiveWebContents();
+  const GURL& url = web_contents->GetLastCommittedURL();
+  const url::Origin origin =
+      web_contents->GetPrimaryMainFrame()->GetLastCommittedOrigin();
+
+  ASSERT_EQ(permissions_manager()->GetUserSiteAccess(*withheld_ext, url),
+            PermissionsManager::UserSiteAccess::kOnClick);
+  ASSERT_EQ(
+      permissions_helper()->GetSiteInteraction(*active_tab_ext, web_contents),
+      SitePermissionsHelper::SiteInteraction::kActiveTab);
+
+  menu_model()->RevokeSiteAccess(withheld_ext->id(), origin);
+  menu_model()->RevokeSiteAccess(active_tab_ext->id(), origin);
+
+  EXPECT_EQ(permissions_manager()->GetUserSiteAccess(*withheld_ext, url),
+            PermissionsManager::UserSiteAccess::kOnClick);
+  EXPECT_EQ(
+      permissions_helper()->GetSiteInteraction(*active_tab_ext, web_contents),
+      SitePermissionsHelper::SiteInteraction::kActiveTab);
+}
+
+// Tests that an extension with `activeTab` and a withheld broad eTLD host
+// permission (where `HasPreviousBroadSiteAccess` is false) grants one-time tab
+// access on an unrelated site without crashing.
+IN_PROC_BROWSER_TEST_F(
+    ExtensionsMenuViewModelBrowserTest,
+    GrantSiteAccess_WithheldBroadEtldWithActiveTabOnUnrelatedSite) {
+  auto extension = AddExtension("eTLD ActiveTab Extension",
+                                /*permissions=*/{"activeTab"},
+                                /*host_permissions=*/{"*://*.co.uk/*"});
+  extensions::ScriptingPermissionsModifier(profile(), extension)
+      .SetWithholdHostPermissions(true);
+
+  NavigateTo("example.com");
+  content::WebContents* web_contents = GetActiveWebContents();
+  const GURL& url = web_contents->GetLastCommittedURL();
+  const url::Origin origin =
+      web_contents->GetPrimaryMainFrame()->GetLastCommittedOrigin();
+
+  ASSERT_FALSE(
+      permissions_manager()->HasPreviousBroadSiteAccess(extension->id()));
+  ASSERT_EQ(permissions_manager()->GetUserSiteAccess(*extension, url),
+            PermissionsManager::UserSiteAccess::kOnClick);
+  ASSERT_EQ(permissions_helper()->GetSiteInteraction(*extension, web_contents),
+            SitePermissionsHelper::SiteInteraction::kActiveTab);
+
+  menu_model()->GrantSiteAccess(extension->id(), origin);
+
+  EXPECT_EQ(permissions_helper()->GetSiteInteraction(*extension, web_contents),
+            SitePermissionsHelper::SiteInteraction::kGranted);
+  EXPECT_EQ(permissions_manager()->GetUserSiteAccess(*extension, url),
+            PermissionsManager::UserSiteAccess::kOnClick);
 }

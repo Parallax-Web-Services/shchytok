@@ -20,6 +20,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/raw_ptr_exclusion.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/thread_annotations.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/unguessable_token.h"
@@ -215,12 +216,14 @@ class OutputController : public media::AudioOutputStream::AudioSourceCallback,
   // Elements in this enum should not be deleted or rearranged; the only
   // permitted operation is to add new elements before kMaxValue and update
   // kMaxValue.
+  // LINT.IfChange(StreamCreationResult)
   enum class StreamCreationResult {
     kOk = 0,
     kCreateFailed = 1,
     kOpenFailed = 2,
     kMaxValue = kOpenFailed,
   };
+  // LINT.ThenChange(//tools/metrics/histograms/metadata/media/enums.xml:AudioOutputStreamCreationResult)
 
   // Used to store various stats about a stream. The lifetime of this object is
   // from play until pause. The underlying physical stream may be changed when
@@ -285,9 +288,6 @@ class OutputController : public media::AudioOutputStream::AudioSourceCallback,
   // counts will not be incremented.
   void RecreateStream(RecreateReason reason);
 
-  // Notifies the EventHandler that an error has occurred.
-  void ReportError();
-
   // Helper method that starts the physical stream. Must only be called in state
   // kCreated or kPaused.
   void StartStream();
@@ -350,7 +350,7 @@ class OutputController : public media::AudioOutputStream::AudioSourceCallback,
   // The snoopers examining or grabbing a copy of the audio data from the
   // OnMoreData() calls.
   base::Lock snooper_lock_;
-  std::vector<raw_ptr<Snooper>> snoopers_;
+  std::vector<raw_ptr<Snooper>> snoopers_ GUARDED_BY(snooper_lock_);
 
   // The current volume of the audio stream.
   double volume_;
@@ -362,6 +362,12 @@ class OutputController : public media::AudioOutputStream::AudioSourceCallback,
 
   // Scans audio samples from OnMoreData() as input to compute power levels.
   media::AudioPowerMonitor power_monitor_;
+
+  // Timestamp of the last `power_monitor_.Scan()` call in `OnMoreData()`. Used
+  // to avoid returning stale power readings when `OnMoreData()` stops being
+  // called (e.g. a wedged/suspended platform stream) or continuously times out.
+  base::Lock power_lock_;
+  base::TimeTicks last_power_monitor_scan_time_ GUARDED_BY(power_lock_);
 
   // Updated each time a power measurement is logged.
   base::TimeTicks last_audio_level_log_time_;

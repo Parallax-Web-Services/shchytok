@@ -11,12 +11,13 @@
 #include <string_view>
 #include <utility>
 
-#include "base/files/file_util.h"
+#include "base/containers/span.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/values.h"
+#include "components/search_provider_logos/logo_cache_dir.h"
 
 namespace search_provider_logos {
 
@@ -79,10 +80,25 @@ const char kDarkMuralCoreContentHeightPx[] =
 const char kDarkMuralCoreContentLeftPx[] = "dark_mural_core_content_left_px";
 const char kDarkMuralCoreContentTopPx[] = "dark_mural_core_content_top_px";
 
+const char kSuperGUrlKey[] = "super_g_url";
+const char kDarkSuperGUrlKey[] = "dark_super_g_url";
+const char kSmallUrlKey[] = "small_url";
+const char kSmallWidthPxKey[] = "small_width_px";
+const char kSmallHeightPxKey[] = "small_height_px";
+const char kDarkSmallUrlKey[] = "dark_small_url";
+const char kDarkSmallWidthPxKey[] = "dark_small_width_px";
+const char kDarkSmallHeightPxKey[] = "dark_small_height_px";
+
 const char kLogoType[] = "LOGO";
 const char kSimpleType[] = "SIMPLE";
 const char kAnimatedType[] = "ANIMATED";
 const char kInteractiveType[] = "INTERACTIVE";
+
+constexpr base::FilePath::CharType kLogoFileName[] = FILE_PATH_LITERAL("logo");
+constexpr base::FilePath::CharType kDarkLogoFileName[] =
+    FILE_PATH_LITERAL("dark_logo");
+constexpr base::FilePath::CharType kMetadataFileName[] =
+    FILE_PATH_LITERAL("metadata");
 
 bool GetTimeValue(const base::DictValue& dict,
                   const std::string& key,
@@ -134,10 +150,16 @@ std::string LogoTypeToString(LogoType type) {
   NOTREACHED();
 }
 
+void DeleteLogoAndMetadataInDir(LogoCacheDir& dir) {
+  dir.RemoveFile(kLogoFileName);
+  dir.RemoveFile(kDarkLogoFileName);
+  dir.RemoveFile(kMetadataFileName);
+}
+
 }  // namespace
 
 LogoCache::LogoCache(const base::FilePath& cache_directory)
-    : cache_directory_(cache_directory),
+    : cache_directory_(cache_directory.StripTrailingSeparators()),
       metadata_is_valid_(false) {
   // The LogoCache can be constructed on any thread, as long as it's used
   // on a single sequence after construction.
@@ -188,20 +210,25 @@ std::unique_ptr<EncodedLogo> LogoCache::GetCachedLogo() {
   if (!metadata_)
     return nullptr;
 
-  base::FilePath logo_path = GetLogoPath();
-  base::FilePath dark_logo_path = GetDarkLogoPath();
+  LogoCacheDir dir =
+      LogoCacheDir::Open(cache_directory_, /*create_if_missing=*/false);
+  if (!dir.IsValid()) {
+    UpdateMetadata(nullptr);
+    return nullptr;
+  }
+
   scoped_refptr<base::RefCountedString> encoded_image;
   if (logo_num_bytes_ != 0) {
     encoded_image = new base::RefCountedString();
 
-    if (!base::ReadFileToString(logo_path, &encoded_image->as_string())) {
+    if (!dir.ReadFile(kLogoFileName, &encoded_image->as_string())) {
       UpdateMetadata(nullptr);
       return nullptr;
     }
 
     if (encoded_image->size() != static_cast<size_t>(logo_num_bytes_)) {
       // Delete corrupt metadata and logo.
-      DeleteLogoAndMetadata();
+      DeleteLogoAndMetadataInDir(dir);
       UpdateMetadata(nullptr);
       return nullptr;
     }
@@ -211,8 +238,7 @@ std::unique_ptr<EncodedLogo> LogoCache::GetCachedLogo() {
   if (dark_logo_num_bytes_ != 0) {
     dark_encoded_image = new base::RefCountedString();
 
-    if (!base::ReadFileToString(dark_logo_path,
-                                &dark_encoded_image->as_string())) {
+    if (!dir.ReadFile(kDarkLogoFileName, &dark_encoded_image->as_string())) {
       UpdateMetadata(nullptr);
       return nullptr;
     }
@@ -220,7 +246,7 @@ std::unique_ptr<EncodedLogo> LogoCache::GetCachedLogo() {
     if (dark_encoded_image->size() !=
         static_cast<size_t>(dark_logo_num_bytes_)) {
       // Delete corrupt metadata and logo.
-      DeleteLogoAndMetadata();
+      DeleteLogoAndMetadataInDir(dir);
       UpdateMetadata(nullptr);
       return nullptr;
     }
@@ -290,6 +316,10 @@ std::unique_ptr<LogoMetadata> LogoCache::LogoMetadataFromString(
   std::string short_link;
   std::string mural_url;
   std::string dark_mural_url;
+  std::string super_g_url;
+  std::string dark_super_g_url;
+  std::string small_url;
+  std::string dark_small_url;
   if (!get_string(kSourceUrlKey, &source_url) ||
       !get_string(kFingerprintKey, &metadata->fingerprint) ||
       !get_string(kTypeKey, &type) ||
@@ -349,6 +379,14 @@ std::unique_ptr<LogoMetadata> LogoCache::LogoMetadataFromString(
                    &metadata->dark_mural_metadata.core_content_area.left_px) ||
       !get_integer(kDarkMuralCoreContentTopPx,
                    &metadata->dark_mural_metadata.core_content_area.top_px) ||
+      !get_string(kSuperGUrlKey, &super_g_url) ||
+      !get_string(kDarkSuperGUrlKey, &dark_super_g_url) ||
+      !get_string(kSmallUrlKey, &small_url) ||
+      !get_integer(kSmallWidthPxKey, &metadata->small_width_px) ||
+      !get_integer(kSmallHeightPxKey, &metadata->small_height_px) ||
+      !get_string(kDarkSmallUrlKey, &dark_small_url) ||
+      !get_integer(kDarkSmallWidthPxKey, &metadata->dark_small_width_px) ||
+      !get_integer(kDarkSmallHeightPxKey, &metadata->dark_small_height_px) ||
       !get_integer(kWidthPx, &metadata->width_px) ||
       !get_integer(kHeightPx, &metadata->height_px) ||
       !get_integer(kDarkWidthPx, &metadata->dark_width_px) ||
@@ -372,6 +410,10 @@ std::unique_ptr<LogoMetadata> LogoCache::LogoMetadataFromString(
   metadata->short_link = GURL(short_link);
   metadata->mural_metadata.mural_url = GURL(mural_url);
   metadata->dark_mural_metadata.mural_url = GURL(dark_mural_url);
+  metadata->super_g_url = GURL(super_g_url);
+  metadata->dark_super_g_url = GURL(dark_super_g_url);
+  metadata->small_url = GURL(small_url);
+  metadata->dark_small_url = GURL(dark_small_url);
 
   return metadata;
 }
@@ -442,20 +484,28 @@ void LogoCache::LogoMetadataToString(const LogoMetadata& metadata,
            metadata.dark_mural_metadata.core_content_area.left_px);
   dict.Set(kDarkMuralCoreContentTopPx,
            metadata.dark_mural_metadata.core_content_area.top_px);
+  dict.Set(kSuperGUrlKey, metadata.super_g_url.spec());
+  dict.Set(kDarkSuperGUrlKey, metadata.dark_super_g_url.spec());
+  dict.Set(kSmallUrlKey, metadata.small_url.spec());
+  dict.Set(kSmallWidthPxKey, metadata.small_width_px);
+  dict.Set(kSmallHeightPxKey, metadata.small_height_px);
+  dict.Set(kDarkSmallUrlKey, metadata.dark_small_url.spec());
+  dict.Set(kDarkSmallWidthPxKey, metadata.dark_small_width_px);
+  dict.Set(kDarkSmallHeightPxKey, metadata.dark_small_height_px);
   SetTimeValue(dict, kExpirationTimeKey, metadata.expiration_time);
   *str = base::WriteJson(dict).value_or("");
 }
 
 base::FilePath LogoCache::GetLogoPath() {
-  return cache_directory_.Append(FILE_PATH_LITERAL("logo"));
+  return cache_directory_.Append(kLogoFileName);
 }
 
 base::FilePath LogoCache::GetDarkLogoPath() {
-  return cache_directory_.Append(FILE_PATH_LITERAL("dark_logo"));
+  return cache_directory_.Append(kDarkLogoFileName);
 }
 
 base::FilePath LogoCache::GetMetadataPath() {
-  return cache_directory_.Append(FILE_PATH_LITERAL("metadata"));
+  return cache_directory_.Append(kMetadataFileName);
 }
 
 void LogoCache::UpdateMetadata(std::unique_ptr<LogoMetadata> metadata) {
@@ -468,14 +518,15 @@ void LogoCache::ReadMetadataIfNeeded() {
     return;
 
   std::unique_ptr<LogoMetadata> metadata;
-  base::FilePath metadata_path = GetMetadataPath();
+  LogoCacheDir dir =
+      LogoCacheDir::Open(cache_directory_, /*create_if_missing=*/false);
   std::string str;
-  if (base::ReadFileToString(metadata_path, &str)) {
+  if (dir.IsValid() && dir.ReadFile(kMetadataFileName, &str)) {
     metadata =
         LogoMetadataFromString(str, &logo_num_bytes_, &dark_logo_num_bytes_);
     if (!metadata) {
       // Delete corrupt metadata and logo.
-      DeleteLogoAndMetadata();
+      DeleteLogoAndMetadataInDir(dir);
     }
   }
 
@@ -483,59 +534,60 @@ void LogoCache::ReadMetadataIfNeeded() {
 }
 
 void LogoCache::WriteMetadata() {
-  if (!EnsureCacheDirectoryExists())
+  LogoCacheDir dir =
+      LogoCacheDir::Open(cache_directory_, /*create_if_missing=*/true);
+  if (!dir.IsValid()) {
     return;
+  }
 
   std::string str;
   LogoMetadataToString(*metadata_, logo_num_bytes_, dark_logo_num_bytes_, &str);
-  base::WriteFile(GetMetadataPath(), str);
+  dir.WriteFile(kMetadataFileName, base::as_byte_span(str));
 }
 
 void LogoCache::WriteLogo(
     scoped_refptr<base::RefCountedMemory> encoded_image,
     scoped_refptr<base::RefCountedMemory> dark_encoded_image) {
-  if (!EnsureCacheDirectoryExists())
-    return;
-
   if (!metadata_) {
     DeleteLogoAndMetadata();
+    return;
+  }
+
+  LogoCacheDir dir =
+      LogoCacheDir::Open(cache_directory_, /*create_if_missing=*/true);
+  if (!dir.IsValid()) {
     return;
   }
 
   // To minimize the chances of ending up in an undetectably broken state:
   // First, delete the metadata file, then update the logo file, then update the
   // metadata file.
-  base::FilePath logo_path = GetLogoPath();
-  base::FilePath dark_logo_path = GetDarkLogoPath();
-  base::FilePath metadata_path = GetMetadataPath();
-
-  if (!base::DeleteFile(metadata_path))
+  if (!dir.RemoveFile(kMetadataFileName)) {
     return;
+  }
 
-  if (encoded_image && !base::WriteFile(logo_path, *encoded_image)) {
-    base::DeleteFile(logo_path);
+  if (encoded_image && !dir.WriteFile(kLogoFileName, *encoded_image)) {
     return;
   }
   if (dark_encoded_image &&
-      !base::WriteFile(dark_logo_path, *dark_encoded_image)) {
-    base::DeleteFile(logo_path);
-    base::DeleteFile(dark_logo_path);
+      !dir.WriteFile(kDarkLogoFileName, *dark_encoded_image)) {
+    if (encoded_image) {
+      dir.RemoveFile(kLogoFileName);
+    }
     return;
   }
 
-  WriteMetadata();
+  std::string str;
+  LogoMetadataToString(*metadata_, logo_num_bytes_, dark_logo_num_bytes_, &str);
+  dir.WriteFile(kMetadataFileName, base::as_byte_span(str));
 }
 
 void LogoCache::DeleteLogoAndMetadata() {
-  base::DeleteFile(GetLogoPath());
-  base::DeleteFile(GetDarkLogoPath());
-  base::DeleteFile(GetMetadataPath());
-}
-
-bool LogoCache::EnsureCacheDirectoryExists() {
-  if (base::DirectoryExists(cache_directory_))
-    return true;
-  return base::CreateDirectory(cache_directory_);
+  LogoCacheDir dir =
+      LogoCacheDir::Open(cache_directory_, /*create_if_missing=*/false);
+  if (dir.IsValid()) {
+    DeleteLogoAndMetadataInDir(dir);
+  }
 }
 
 }  // namespace search_provider_logos

@@ -19,6 +19,8 @@
 #include "base/task/single_thread_task_runner.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "ui/aura/client/drag_drop_delegate.h"
+#include "ui/aura/env.h"
+#include "ui/aura/test/test_window_delegate.h"
 #include "ui/aura/window.h"
 #include "ui/aura/window_tree_host.h"
 #include "ui/base/cursor/platform_cursor.h"
@@ -27,6 +29,8 @@
 #include "ui/base/dragdrop/drag_drop_types.h"
 #include "ui/base/dragdrop/mojom/drag_drop_types.mojom.h"
 #include "ui/base/dragdrop/os_exchange_data.h"
+#include "ui/compositor/layer_type.h"
+#include "ui/events/test/event_generator.h"
 #include "ui/platform_window/platform_window.h"
 #include "ui/platform_window/wm/wm_drag_handler.h"
 #include "ui/platform_window/wm/wm_drop_handler.h"
@@ -291,6 +295,15 @@ class DesktopDragDropClientOzoneTest : public ViewsTestBase {
     client_.reset();
   }
 
+  // Destroys the drag-drop client along with the widget that hosts the drag
+  // source, emulating the teardown of a DesktopNativeWidgetAura.
+  void DestroyDragSource() {
+    ResetClient();
+    widget_.reset();
+  }
+
+  Widget* widget() { return widget_.get(); }
+
   base::WeakPtr<DesktopDragDropClientOzoneTest> GetWeakPtr() {
     return weak_factory_.GetWeakPtr();
   }
@@ -372,6 +385,28 @@ TEST_F(DesktopDragDropClientOzoneTest, StartDrag) {
   EXPECT_EQ(0, dragdrop_delegate_->num_exits());
 
   EXPECT_EQ(ui::EF_NONE, dragdrop_delegate_->last_event_flags());
+}
+
+// The platform's drag loop may consume the button release that ends the drag
+// (e.g. X11), so aura::Env must not keep reporting the button as pressed once
+// the drag is over.  See https://crbug.com/375959961.
+TEST_F(DesktopDragDropClientOzoneTest, MouseButtonReleasedAfterDrag) {
+  aura::Env* env = aura::Env::GetInstance();
+  ui::test::EventGenerator generator(
+      widget()->GetNativeWindow()->GetRootWindow());
+  generator.MoveMouseTo(widget()->GetWindowBoundsInScreen().CenterPoint());
+  generator.PressLeftButton();
+  ASSERT_TRUE(env->IsMouseButtonDown());
+  ASSERT_TRUE(widget()->IsMouseButtonDown());
+
+  // The fake platform drag loop does not dispatch the release, emulating the
+  // X11 drag loop.
+  dragdrop_delegate_->SetOperation(DragOperation::kCopy);
+  EXPECT_EQ(DragOperation::kCopy,
+            StartDragAndDrop(ui::DragDropTypes::DRAG_COPY));
+
+  EXPECT_FALSE(env->IsMouseButtonDown());
+  EXPECT_FALSE(widget()->IsMouseButtonDown());
 }
 
 TEST_F(DesktopDragDropClientOzoneTest, StartDragCtrlPressed) {
@@ -621,6 +656,35 @@ TEST_F(DesktopDragDropClientOzoneTest, RejectDragDuringWindowMove) {
   EXPECT_EQ(DragOperation::kNone, operation);
 }
 
+// Overlapping suppression scopes (e.g. a caption click-hold and a move loop)
+// may be released in any order. Drags must stay suppressed until all scopes are
+// gone, and must not remain suppressed afterwards.
+TEST_F(DesktopDragDropClientOzoneTest, OverlappingWindowMoveSuppression) {
+  EXPECT_FALSE(
+      DesktopDragDropClientOzone::IsDragInProgressOrSuppressedForTesting());
+
+  auto first = DesktopDragDropClientOzone::ScopedSuppressForWindowMove();
+  auto second = DesktopDragDropClientOzone::ScopedSuppressForWindowMove();
+  EXPECT_TRUE(
+      DesktopDragDropClientOzone::IsDragInProgressOrSuppressedForTesting());
+
+  // Release the outer scope first.
+  first.RunAndReset();
+  EXPECT_TRUE(
+      DesktopDragDropClientOzone::IsDragInProgressOrSuppressedForTesting());
+  EXPECT_EQ(DragOperation::kNone,
+            StartDragAndDrop(ui::DragDropTypes::DRAG_COPY));
+
+  second.RunAndReset();
+  EXPECT_FALSE(
+      DesktopDragDropClientOzone::IsDragInProgressOrSuppressedForTesting());
+
+  // Drags work again once all scopes are released.
+  dragdrop_delegate_->SetOperation(DragOperation::kCopy);
+  EXPECT_EQ(DragOperation::kCopy,
+            StartDragAndDrop(ui::DragDropTypes::DRAG_COPY));
+}
+
 TEST_F(DesktopDragDropClientOzoneTest, DestroyClientDuringDrop) {
   dragdrop_delegate_->SetOperation(DragOperation::kMove);
   dragdrop_delegate_->set_on_drop_callback(base::BindRepeating(
@@ -642,6 +706,59 @@ TEST_F(DesktopDragDropClientOzoneTest, DestroyClientDuringDrop) {
   EXPECT_EQ(1, dragdrop_delegate_->num_enters());
   EXPECT_EQ(1, dragdrop_delegate_->num_updates());
   EXPECT_EQ(1, dragdrop_delegate_->num_drops());
+}
+
+namespace {
+
+// A window delegate that runs a closure when the window loses capture.
+class CaptureLostDelegate : public aura::test::TestWindowDelegate {
+ public:
+  explicit CaptureLostDelegate(base::OnceClosure on_capture_lost)
+      : on_capture_lost_(std::move(on_capture_lost)) {}
+
+  CaptureLostDelegate(const CaptureLostDelegate&) = delete;
+  CaptureLostDelegate& operator=(const CaptureLostDelegate&) = delete;
+
+  ~CaptureLostDelegate() override = default;
+
+  // aura::test::TestWindowDelegate:
+  void OnCaptureLost() override {
+    if (on_capture_lost_) {
+      std::move(on_capture_lost_).Run();
+    }
+  }
+
+ private:
+  base::OnceClosure on_capture_lost_;
+};
+
+}  // namespace
+
+// Starting a drag releases the capture, which synchronously dispatches a
+// capture-changed event.  A handler of that event may tear down the UI that
+// owns the drag source, including this client.  Verify that the drag is
+// rejected instead of using the freed objects.
+TEST_F(DesktopDragDropClientOzoneTest, CaptureReleaseDestroysDragSource) {
+  // Create a second top-level widget that holds the capture, the way an open
+  // menu or a tab drag does.
+  auto capture_widget = std::make_unique<Widget>();
+  Widget::InitParams params(Widget::InitParams::CLIENT_OWNS_WIDGET,
+                            Widget::InitParams::TYPE_WINDOW);
+  params.bounds = gfx::Rect(100, 100);
+  capture_widget->Init(std::move(params));
+  capture_widget->Show();
+
+  CaptureLostDelegate capture_lost_delegate(base::BindOnce(
+      &DesktopDragDropClientOzoneTest::DestroyDragSource, GetWeakPtr()));
+  aura::Window capture_window(&capture_lost_delegate);
+  capture_window.Init(ui::LAYER_NOT_DRAWN);
+  capture_widget->GetNativeWindow()->AddChild(&capture_window);
+  capture_window.Show();
+  capture_window.SetCapture();
+  ASSERT_TRUE(capture_window.HasCapture());
+
+  EXPECT_EQ(DragOperation::kNone,
+            StartDragAndDrop(ui::DragDropTypes::DRAG_COPY));
 }
 
 }  // namespace views

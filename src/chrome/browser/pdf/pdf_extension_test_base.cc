@@ -32,7 +32,7 @@
 #include "pdf/pdf_features.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/input/web_mouse_event.h"
-#include "ui/base/window_open_disposition.h"
+#include "ui/base/mojom/window_open_disposition.mojom.h"
 #include "ui/gfx/geometry/point.h"
 
 using ::content::WebContents;
@@ -116,17 +116,18 @@ testing::AssertionResult PDFExtensionTestBase::LoadPdf(const GURL& url) {
 testing::AssertionResult PDFExtensionTestBase::LoadPdfInNewTab(
     const GURL& url) {
   EXPECT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url, WindowOpenDisposition::NEW_FOREGROUND_TAB,
+      browser(), url, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
       ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
   return EnsureFullPagePDFHasLoadedWithValidFrameTree(
       GetActiveWebContents(), /*allow_multiple_frames=*/false);
 }
 
 testing::AssertionResult PDFExtensionTestBase::LoadPdfInFirstChild(
-    const GURL& url) {
+    const GURL& url,
+    const pdf_extension_test_util::EnsurePDFHasLoadedOptions& options) {
   EXPECT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
   return EnsurePDFHasLoadedInFirstChildWithValidFrameTree(
-      GetActiveWebContents());
+      GetActiveWebContents(), options);
 }
 
 testing::AssertionResult PDFExtensionTestBase::LoadPdfAllowMultipleFrames(
@@ -191,9 +192,17 @@ void PDFExtensionTestBase::TestGetSelectedTextReply(
   )";
 
   // Reach into the extension host and hook into it such that it posts back a
-  // 'flush' message after every getSelectedTextReply message sent.
-  ASSERT_TRUE(content::ExecJs(extension_host,
-                              "viewer.overrideSendScriptingMessageForTest();"));
+  // 'flush' message after any getSelectedTextReply message sent (or after
+  // getSelectedText is rejected before querying the plugin).
+  ASSERT_TRUE(content::ExecJs(extension_host, R"(
+    window.addEventListener('message', async function onMessage(event) {
+      if (event.data?.type === 'getSelectedText') {
+        window.removeEventListener('message', onMessage);
+        await viewer.currentController.getSelectedText();
+        event.source.postMessage('flush', '*');
+      }
+    });
+  )"));
 
   // Add an event listener for flush messages and request the selected text.
   // If there's a flush message received but not a getSelectedText message, then
@@ -296,11 +305,13 @@ PDFExtensionTestBase::EnsureFullPagePDFHasLoadedWithValidFrameTree(
 
 testing::AssertionResult
 PDFExtensionTestBase::EnsurePDFHasLoadedInFirstChildWithValidFrameTree(
-    content::WebContents* contents) {
+    content::WebContents* contents,
+    const pdf_extension_test_util::EnsurePDFHasLoadedOptions& options) {
   testing::AssertionResult result =
       UseOopif() ? GetTestMimeHandlerStreamManager(contents)
-                       ->WaitUntilPdfLoadedInFirstChild()
-                 : pdf_extension_test_util::EnsurePDFHasLoaded(contents);
+                       ->WaitUntilPdfLoadedInFirstChild(options)
+                 : pdf_extension_test_util::EnsurePDFHasLoadedWithOptions(
+                       contents, options);
 
   ValidateFrameTree(contents);
 

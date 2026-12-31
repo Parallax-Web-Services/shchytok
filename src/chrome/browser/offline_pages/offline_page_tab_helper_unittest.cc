@@ -5,25 +5,41 @@
 #include "chrome/browser/offline_pages/offline_page_tab_helper.h"
 
 #include <memory>
+#include <optional>
+#include <string_view>
 
 #include "base/functional/bind.h"
 #include "base/memory/raw_ptr.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/test/metrics/histogram_tester.h"
+#include "base/test/test_future.h"
 #include "build/build_config.h"
+#include "chrome/browser/offline_pages/offline_page_model_factory.h"
+#include "chrome/browser/offline_pages/test_offline_page_model_builder.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/profiles/profile_key.h"
 #include "chrome/test/base/testing_profile.h"
 #include "components/back_forward_cache/back_forward_cache_disable.h"
 #include "components/keyed_service/core/simple_key_map.h"
+#include "components/offline_pages/core/client_namespace_constants.h"
 #include "components/offline_pages/core/model/offline_page_model_utils.h"
 #include "components/offline_pages/core/offline_page_item.h"
+#include "components/offline_pages/core/offline_page_model.h"
+#include "components/offline_pages/core/request_header/offline_page_header.h"
+#include "components/tabs/public/mock_tab_interface.h"
+#include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_entry.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/test/back_forward_cache_util.h"
+#include "content/public/test/mock_navigation_handle.h"
 #include "content/public/test/navigation_simulator.h"
 #include "content/public/test/test_renderer_host.h"
 #include "content/public/test/web_contents_tester.h"
+#include "net/http/http_request_headers.h"
+#include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
-#include "third_party/blink/public/common/features.h"
 #include "ui/base/page_transition_types.h"
 
 namespace {
@@ -59,28 +75,30 @@ class OfflinePageTabHelperTest : public content::RenderViewHostTestHarness {
                                base::Time mhtml_creation_time,
                                MHTMLLoadResult load_result);
 
-  OfflinePageTabHelper* tab_helper() const { return tab_helper_; }
+  OfflinePageTabHelper* tab_helper() const { return tab_helper_.get(); }
   content::NavigationSimulator* navigation_simulator() {
     return navigation_simulator_.get();
   }
 
  private:
-  raw_ptr<OfflinePageTabHelper> tab_helper_;  // Owned by WebContents.
+  tabs::MockTabInterface mock_tab_;
+  std::unique_ptr<OfflinePageTabHelper> tab_helper_;
   std::unique_ptr<content::NavigationSimulator> navigation_simulator_;
 
   base::WeakPtrFactory<OfflinePageTabHelperTest> weak_ptr_factory_{this};
 };
 
-OfflinePageTabHelperTest::OfflinePageTabHelperTest() : tab_helper_(nullptr) {}
+OfflinePageTabHelperTest::OfflinePageTabHelperTest() = default;
 
 void OfflinePageTabHelperTest::SetUp() {
   content::RenderViewHostTestHarness::SetUp();
 
-  OfflinePageTabHelper::CreateForWebContents(web_contents());
-  tab_helper_ = OfflinePageTabHelper::FromWebContents(web_contents());
+  tab_helper_ =
+      std::make_unique<OfflinePageTabHelper>(mock_tab_, web_contents());
 }
 
 void OfflinePageTabHelperTest::TearDown() {
+  tab_helper_.reset();
   content::RenderViewHostTestHarness::TearDown();
 }
 
@@ -337,60 +355,118 @@ TEST_F(OfflinePageTabHelperTest, OfflinePageIsNotStoredInBackForwardCache) {
           back_forward_cache::DisabledReasonId::kOfflinePage)));
 }
 
-class OfflinePageTabHelperFencedFrameTest : public OfflinePageTabHelperTest {
- public:
-  OfflinePageTabHelperFencedFrameTest() {
-    scoped_feature_list_.InitAndEnableFeatureWithParameters(
-        blink::features::kFencedFrames, {{"implementation_type", "mparch"}});
-  }
-  ~OfflinePageTabHelperFencedFrameTest() override = default;
+TEST_F(OfflinePageTabHelperTest, RemoveOfflineHeaderOnRedirect) {
+  testing::NiceMock<content::MockNavigationHandle> main_frame_handle(
+      GURL("https://example.com/redirected"),
+      web_contents()->GetPrimaryMainFrame());
+  main_frame_handle.set_is_in_primary_main_frame(true);
+  EXPECT_CALL(main_frame_handle,
+              RemoveRequestHeader(std::string_view(kOfflinePageHeader)))
+      .Times(1);
+  static_cast<content::WebContentsObserver*>(tab_helper())
+      ->DidRedirectNavigation(&main_frame_handle);
 
-  content::RenderFrameHost* CreateFencedFrame(
-      content::RenderFrameHost* parent) {
-    content::RenderFrameHost* fenced_frame =
-        content::RenderFrameHostTester::For(parent)->AppendFencedFrame();
-    return fenced_frame;
-  }
+  testing::NiceMock<content::MockNavigationHandle> subframe_handle(
+      GURL("https://example.com/subframe"),
+      web_contents()->GetPrimaryMainFrame());
+  subframe_handle.set_is_in_primary_main_frame(false);
+  EXPECT_CALL(subframe_handle, RemoveRequestHeader(testing::_)).Times(0);
+  static_cast<content::WebContentsObserver*>(tab_helper())
+      ->DidRedirectNavigation(&subframe_handle);
+}
 
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
-};
+TEST_F(OfflinePageTabHelperTest,
+       SelectPagesForURLDoneBindsOfflineIdAndCrossOriginHeaderRemoval) {
+  const GURL kSavedUrl("https://example.com/saved");
+  constexpr int64_t kOfflineId = 987654;
+  OfflinePageItem saved_item(kSavedUrl, kOfflineId,
+                             ClientId(kLastNNamespace, "1234"),
+                             base::FilePath(), 100);
+  tab_helper()->SelectPagesForURLDoneForTesting({saved_item});
+  content::NavigationEntry* pending_entry =
+      web_contents()->GetController().GetPendingEntry();
+  ASSERT_NE(nullptr, pending_entry);
+  EXPECT_TRUE(pending_entry->GetRemoveExtraHeadersOnCrossOriginRedirect());
 
-TEST_F(OfflinePageTabHelperFencedFrameTest, DoNotRecordMetricsInFencedFrame) {
-  const GURL kTestUrl("http://mystery.site/foo.html");
-  CreateNavigationSimulator(kTestUrl);
-  navigation_simulator()->Start();
+  net::HttpRequestHeaders headers;
+  headers.AddHeadersFromString(pending_entry->GetExtraHeaders());
+  std::optional<std::string> header_value =
+      headers.GetHeader(kOfflinePageHeader);
+  ASSERT_TRUE(header_value.has_value());
+  OfflinePageHeader parsed(*header_value);
+  EXPECT_EQ(OfflinePageHeader::Reason::NET_ERROR, parsed.reason);
+  EXPECT_EQ(base::NumberToString(kOfflineId), parsed.id);
+  web_contents()->GetController().DiscardNonCommittedEntries();
+}
 
-  // Simulate offline interceptor loading an offline page instead.
-  OfflinePageItem offlinePage(kTestUrl, 0, ClientId(), base::FilePath(), 0);
-  OfflinePageHeader offlineHeader;
-  tab_helper()->SetOfflinePage(
-      offlinePage, offlineHeader,
-      OfflinePageTrustedState::TRUSTED_AS_IN_INTERNAL_DIR,
-      true /* is_offline_preview */);
-  navigation_simulator()->SetContentsMimeType("multipart/related");
-  navigation_simulator()->Commit();
+TEST_F(OfflinePageTabHelperTest, NetErrorReloadFailureDoesNotLoop) {
+  constexpr int kTabId = 42;
+  constexpr int64_t kOfflineId = 987654;
+  const GURL kSavedUrl("https://example.com/saved");
 
-  // Ensure that the offline page exists via an offline preview item.
-  const OfflinePageItem* offline_page_item =
-      tab_helper()->GetOfflinePreviewItem();
-  EXPECT_NE(offline_page_item, nullptr);
+  Profile* profile = Profile::FromBrowserContext(browser_context());
+  OfflinePageModel* model = static_cast<OfflinePageModel*>(
+      OfflinePageModelFactory::GetInstance()->SetTestingFactoryAndUse(
+          profile->GetProfileKey(),
+          base::BindRepeating(&BuildTestOfflinePageModel)));
+  tab_helper()->SetTabIdGetterForTesting(
+      base::BindRepeating([](content::WebContents*, int* tab_id) {
+        *tab_id = kTabId;
+        return true;
+      }));
 
-  // Create a fenced frame.
-  content::RenderFrameHostTester::For(main_rfh())
-      ->InitializeRenderFrameIfNeeded();
-  content::RenderFrameHost* fenced_frame_rfh = CreateFencedFrame(main_rfh());
-  GURL kFencedFrameUrl("https://fencedframe.com");
-  std::unique_ptr<content::NavigationSimulator> navigation_simulator =
-      content::NavigationSimulator::CreateRendererInitiated(kFencedFrameUrl,
-                                                            fenced_frame_rfh);
-  navigation_simulator->Commit();
-  EXPECT_TRUE(
-      navigation_simulator->GetFinalRenderFrameHost()->IsFencedFrameRoot());
+  OfflinePageItem saved_item(
+      kSavedUrl, kOfflineId,
+      ClientId(kLastNNamespace, base::NumberToString(kTabId)), base::FilePath(),
+      100);
+  base::test::TestFuture<AddPageResult, int64_t> add_future;
+  model->AddPage(saved_item, add_future.GetCallback());
+  ASSERT_EQ(AddPageResult::SUCCESS, add_future.Get<0>());
 
-  // The offline preview item should not be cleared by the fenced frame's
-  // navigation and should be same as |offline_page_item|.
-  EXPECT_EQ(tab_helper()->GetOfflinePreviewItem(), offline_page_item);
+  // Initial navigation fails with ERR_INTERNET_DISCONNECTED -> triggers a
+  // single NET_ERROR reload carrying `id=kOfflineId`.
+  auto initial_nav = content::NavigationSimulator::CreateBrowserInitiated(
+      kSavedUrl, web_contents());
+  initial_nav->Fail(net::ERR_INTERNET_DISCONNECTED);
+  initial_nav->CommitErrorPage();
+  task_environment()->RunUntilIdle();
+
+  content::NavigationEntry* reload_entry =
+      web_contents()->GetController().GetPendingEntry();
+  ASSERT_NE(nullptr, reload_entry);
+  EXPECT_EQ(kSavedUrl, reload_entry->GetURL());
+
+  // When that NET_ERROR reload itself fails (e.g. evicted last_n archive file)
+  // and commits an error page, DidFinishNavigation must NOT schedule a second
+  // reload, even though the last_n metadata row remains in the store.
+  auto failed_reload = content::NavigationSimulator::CreateFromPending(
+      web_contents()->GetController());
+  failed_reload->Fail(net::ERR_INTERNET_DISCONNECTED);
+  failed_reload->CommitErrorPage();
+  task_environment()->RunUntilIdle();
+  EXPECT_EQ(nullptr, web_contents()->GetController().GetPendingEntry());
+
+  // A subsequent user-initiated navigation that fails offline still gets a
+  // fresh single reload attempt (and aborting that reload resets the guard).
+  auto retry_nav = content::NavigationSimulator::CreateBrowserInitiated(
+      kSavedUrl, web_contents());
+  retry_nav->Fail(net::ERR_INTERNET_DISCONNECTED);
+  retry_nav->CommitErrorPage();
+  task_environment()->RunUntilIdle();
+  ASSERT_NE(nullptr, web_contents()->GetController().GetPendingEntry());
+
+  auto aborted_reload = content::NavigationSimulator::CreateFromPending(
+      web_contents()->GetController());
+  aborted_reload->AbortCommit();
+  task_environment()->RunUntilIdle();
+
+  auto after_abort_nav = content::NavigationSimulator::CreateBrowserInitiated(
+      kSavedUrl, web_contents());
+  after_abort_nav->Fail(net::ERR_INTERNET_DISCONNECTED);
+  after_abort_nav->CommitErrorPage();
+  task_environment()->RunUntilIdle();
+  EXPECT_NE(nullptr, web_contents()->GetController().GetPendingEntry());
+  web_contents()->GetController().DiscardNonCommittedEntries();
 }
 
 }  // namespace

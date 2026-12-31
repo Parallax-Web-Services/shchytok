@@ -43,6 +43,7 @@ source_set("webapk_sources") {
     "//components/webapps/common",
     "//content/public/browser",
     "//services/metrics/public/cpp:ukm_builders",
+    "//third_party/blink/public/common",
     "//third_party/smhasher:murmurhash2",
     "//ui/android",
   ]
@@ -56,6 +57,7 @@ source_set("android_browsertests") {
   sources = [
     "webapk_icons_hasher_browsertest.cc",
     "webapk_installer_browsertest.cc",
+    "webapk_post_share_target_navigator_browsertest.cc",
     "webapk_restore_task_browsertest.cc",
   ]
   deps = [
@@ -70,10 +72,12 @@ source_set("android_browsertests") {
     "//components/ukm:test_support",
     "//components/webapk:proto",
     "//components/webapps/browser",
+    "//content/public/browser",
     "//content/test:test_support",
     "//net:test_support",
     "//services/network:test_support",
     "//skia",
+    "//testing/gmock",
     "//testing/gtest",
     "//ui/gfx:test_support",
     "//url",
@@ -92,6 +96,7 @@ source_set("unit_tests") {
     "//base/test:test_support",
     "//chrome/browser/android",
     "//chrome/test:test_support",
+    "//chrome/test/base:testing_browser_process",
     "//components/webapps/common",
     "//content/test:test_support",
     "//testing/gmock",

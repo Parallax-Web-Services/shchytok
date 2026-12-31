@@ -6,14 +6,12 @@
 #import <XCTest/XCTest.h>
 
 #import "base/json/json_reader.h"
-#import "base/strings/strcat.h"
 #import "base/strings/stringprintf.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/strings/utf_string_conversions.h"
 #import "base/system/sys_info.h"
 #import "base/test/ios/wait_util.h"
 #import "base/version_info/version_info.h"
-#import "components/enterprise/browser/enterprise_switches.h"
 #import "components/grit/policy_resources.h"
 #import "components/grit/policy_resources_map.h"
 #import "components/policy/core/common/features.h"
@@ -39,6 +37,8 @@
 #import "ios/testing/earl_grey/earl_grey_test.h"
 #import "ios/web/public/test/element_selector.h"
 #import "ui/base/l10n/l10n_util.h"
+
+// TODO(crbug.com/561971708): Enable kAssertOnJavaScriptErrors for these tests.
 
 namespace {
 // Ids of elements in chrome://policy
@@ -203,7 +203,11 @@ id<GREYMatcher> DownloadButton() {
 @interface PolicyUITestCaseBase : ChromeTestCase
 @end
 
-@implementation PolicyUITestCaseBase
+@implementation PolicyUITestCaseBase {
+  // Fake DM server used by CBCM tests so that the app never contacts the
+  // production DM server, whose latency would otherwise delay app startup.
+  std::unique_ptr<policy::EmbeddedPolicyTestServer> _policyServer;
+}
 
 // Prevents this base class from being executed directly by the XCTest runner.
 - (void)invokeTest {
@@ -291,16 +295,14 @@ id<GREYMatcher> DownloadButton() {
 
 // Tests the chrome://policy page when there are machine level policies.
 - (void)testPolicyPageManagedWithCBCM {
+  _policyServer = std::make_unique<policy::EmbeddedPolicyTestServer>();
+  GREYAssertTrue(_policyServer->Start(), @"Policy server did not start.");
+
   // Fake browser enrollment with an enrollment token that will start chrome
   // browser cloud management without making network calls.
   AppLaunchConfiguration config = [self appConfigurationForTestCase];
-  config.additional_args.push_back(
-      base::StrCat({"--", switches::kEnableChromeBrowserCloudManagement}));
-  config.additional_args.push_back("-com.apple.configuration.managed");
-
-  config.additional_args.push_back(
-      base::StrCat({"<dict><key>CloudManagementEnrollmentToken</key><string>",
-                    policy::kInvalidEnrollmentToken, "</string></dict>"}));
+  policy_test_utils::AddCBCMEnrollmentArguments(
+      config, policy::kInvalidEnrollmentToken, _policyServer->GetServiceURL());
   [[AppLaunchManager sharedManager] ensureAppLaunchedWithConfiguration:config];
 
   // Open the policy page and check that the enrollment token is shown.
@@ -315,7 +317,7 @@ id<GREYMatcher> DownloadButton() {
 // Tests the chrome://policy page when there are policies set.
 - (void)testPoliciesShowOnPage {
   // Set policies
-  policy_test_utils::MergePolicy(false, "AutofillCreditCardEnabled");
+  policy_test_utils::MergePolicy(false, "DefaultSearchProviderEnabled");
   policy_test_utils::MergePolicy(1, "IncognitoModeAvailability");
 
   // Navigate to chrome://policy.
@@ -324,7 +326,7 @@ id<GREYMatcher> DownloadButton() {
   // Verify that the policy set is shown on the page.
   std::vector<std::vector<std::string>> expected_policies;
   expected_policies.push_back(
-      PopulateExpectedPolicy("AutofillCreditCardEnabled", "false"));
+      PopulateExpectedPolicy("DefaultSearchProviderEnabled", "false"));
   expected_policies.push_back(
       PopulateExpectedRestartPolicy("IncognitoModeAvailability", "1"));
   VerifyPolicies(expected_policies);
@@ -378,6 +380,58 @@ id<GREYMatcher> DownloadButton() {
       performAction:chrome_test_util::TapWebElement(ViewLogsButton())];
   // Verify that the logs page is opened.
   [ChromeEarlGrey waitForWebStateContainingElement:RefreshLogsButton()];
+}
+
+// Tests that status is updated when policies are updated.
+- (void)testStatusUpdatedOnPolicyUpdate {
+  [ChromeEarlGrey loadURL:GURL(kChromeUIPolicyURL)];
+  [ChromeEarlGrey waitForWebStateContainingElement:ReloadPoliciesButton()];
+
+  NSString* script =
+      @"(async () => {"
+       "  const {BrowserProxy} = await import('./browser_proxy.js');"
+       "  window.statusUpdatedData = null;"
+       "  BrowserProxy.listenForStatusUpdated((status) => {"
+       "    window.statusUpdatedData = status;"
+       "  });"
+       "  window.listenerReady = true;"
+       "})();"
+       "void 0;";
+  [ChromeEarlGrey evaluateJavaScriptForSideEffect:script];
+
+  bool listenerReady = base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        base::Value res = [ChromeEarlGrey
+            evaluateJavaScript:@"window.listenerReady === true"];
+        return res.is_bool() && res.GetBool();
+      });
+  GREYAssertTrue(listenerReady, @"Failed to set up status updated listener.");
+
+  base::Value initialReceived =
+      [ChromeEarlGrey evaluateJavaScript:@"window.statusUpdatedData === null"];
+  GREYAssertTrue(initialReceived.is_bool() && initialReceived.GetBool(),
+                 @"Status update received prematurely.");
+
+  // Update a policy to trigger OnPolicyUpdated and SendStatus.
+  policy_test_utils::SetPolicy(false, "DefaultSearchProviderEnabled");
+
+  bool statusUpdated = base::test::ios::WaitUntilConditionOrTimeout(
+      base::test::ios::kWaitForPageLoadTimeout, ^{
+        base::Value res = [ChromeEarlGrey
+            evaluateJavaScript:@"window.statusUpdatedData !== null"];
+        return res.is_bool() && res.GetBool();
+      });
+  GREYAssertTrue(statusUpdated,
+                 @"BrowserProxy failed to receive StatusUpdated event.");
+
+  // Verify that the received status is a valid dictionary/object.
+  base::Value verifyResult = [ChromeEarlGrey
+      evaluateJavaScript:@"typeof window.statusUpdatedData === 'object' && "
+                         @"window.statusUpdatedData !== null"];
+  GREYAssertTrue(verifyResult.is_bool() && verifyResult.GetBool(),
+                 @"Status updated event did not provide a valid object.");
+
+  policy_test_utils::ClearPolicies();
 }
 
 // -----------------------------------------------------------------------------
@@ -470,9 +524,6 @@ id<GREYMatcher> DownloadButton() {
   -(void)testPolicyPageUnmanaged {                 \
     [super testPolicyPageUnmanaged];               \
   }                                                \
-  -(void)testPolicyPageManagedWithCBCM {           \
-    [super testPolicyPageManagedWithCBCM];         \
-  }                                                \
   -(void)testPoliciesShowOnPage {                  \
     [super testPoliciesShowOnPage];                \
   }                                                \
@@ -499,6 +550,9 @@ id<GREYMatcher> DownloadButton() {
   }                                                \
   -(void)testPolicyLogsRefresh {                   \
     [super testPolicyLogsRefresh];                 \
+  }                                                \
+  -(void)testStatusUpdatedOnPolicyUpdate {         \
+    [super testStatusUpdatedOnPolicyUpdate];       \
   }
 
 @interface PolicyUIMojoDisabledTestCase : PolicyUITestCaseBase

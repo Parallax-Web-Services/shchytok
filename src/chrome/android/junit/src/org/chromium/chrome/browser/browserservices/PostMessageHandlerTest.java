@@ -491,6 +491,16 @@ public class PostMessageHandlerTest {
     }
 
     @Test
+    public void testMessageCallbackWithOpaqueMainFrameOriginSendsNullBundle() {
+        when(mMainFrame.getLastCommittedOrigin()).thenReturn(createOpaqueOrigin());
+        MessageCallback callback = initializeAndCaptureMessageCallback(/* targetUri= */ null);
+
+        callback.onMessage(new MessagePayload("test_message"), null);
+
+        verify(mPostMessageBackend).onPostMessage("test_message", null);
+    }
+
+    @Test
     public void testMessageCallbackDiscardsWhenChannelTransferred() {
         MessageCallback callback = initializeAndCaptureMessageCallback();
         when(mFirstLocalPort.isTransferred()).thenReturn(true);

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <memory>
 
+#include "base/android/device_info.h"
 #include "base/android/jni_android.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
@@ -28,6 +29,7 @@
 #include "chrome/grit/branded_strings.h"
 #include "chrome/grit/generated_resources.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
+#include "components/affiliations/core/browser/match_type.h"
 #include "components/browser_ui/device_lock/android/device_lock_bridge.h"
 #include "components/messages/android/mock_message_dispatcher_bridge.h"
 #include "components/password_manager/core/browser/features/password_features.h"
@@ -296,6 +298,11 @@ void SaveUpdatePasswordMessageDelegateTest::SetUp() {
   ON_CALL(password_manager_client_, GetSyncService())
       .WillByDefault(Return(&sync_service_));
 
+  base::android::device_info::set_gms_version_code_for_test(
+      base::NumberToString(
+          password_manager::features::
+              kPasswordSaveInContextErrorResolutionMinGmsVersion.Get()));
+
   std::unique_ptr<TestDeviceLockBridge> device_lock_bridge =
       std::make_unique<TestDeviceLockBridge>();
   test_device_lock_bridge_ = device_lock_bridge.get();
@@ -315,6 +322,9 @@ void SaveUpdatePasswordMessageDelegateTest::SetUp() {
 }
 
 void SaveUpdatePasswordMessageDelegateTest::TearDown() {
+  base::android::device_info::set_gms_version_code_for_test(
+      base::NumberToString(
+          password_manager::features::kMinGmsVersionForInFlowZuulRecovery));
   if (delegate_) {
     delegate_->DismissAllActiveUI();
   }
@@ -384,7 +394,7 @@ PasswordForm SaveUpdatePasswordMessageDelegateTest::CreatePasswordForm(
   PasswordForm password_form;
   password_form.username_value = std::move(username);
   password_form.password_value = PasswordString(std::move(password));
-  password_form.match_type = PasswordForm::MatchType::kExact;
+  password_form.match_type = affiliations::MatchType::kExact;
   password_form.in_store =
       is_account_store ? password_manager::PasswordForm::Store::kAccountStore
                        : password_manager::PasswordForm::Store::kProfileStore;
@@ -747,6 +757,43 @@ TEST_F(SaveUpdatePasswordMessageDelegateTest,
   histogram_tester.ExpectUniqueSample(
       kSaveUIDismissalReasonHistogramName,
       password_manager::metrics_util::CLICKED_ACCEPT, 1);
+}
+
+// Tests that trusted vault error recovery flow is not started when GMS Core
+// version is below the minimum required version.
+TEST_F(SaveUpdatePasswordMessageDelegateTest,
+       TrustedVaultRecoveryNotStartedWhenGmsVersionTooLow) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(
+      password_manager::features::kPasswordSaveInContextErrorResolution);
+  base::android::device_info::set_gms_version_code_for_test(
+      base::NumberToString(
+          password_manager::features::
+              kPasswordSaveInContextErrorResolutionMinGmsVersion.Get() - 1));
+
+  std::unique_ptr<password_manager::FakePasswordStoreBackend>
+      fake_account_backend =
+          std::make_unique<password_manager::FakePasswordStoreBackend>();
+  fake_account_backend->ReturnErrorOnRequest(
+      password_manager::PasswordStoreBackendError(
+          password_manager::PasswordStoreBackendErrorType::
+              kKeyRetrievalRequired));
+  scoped_refptr<password_manager::PasswordStore> account_store =
+      base::MakeRefCounted<password_manager::PasswordStore>(
+          std::move(fake_account_backend));
+  account_store->Init();
+  ON_CALL(*GetClient(), GetAccountPasswordStore())
+      .WillByDefault(Return(account_store.get()));
+
+  std::unique_ptr<MockPasswordFormManagerForUI> form_manager =
+      CreateFormManager(GURL(kDefaultUrl), empty_best_matches());
+  EnqueueMessage(std::move(form_manager), /*user_signed_in=*/false,
+                 /*update_password=*/false);
+  EXPECT_NE(nullptr, GetMessageWrapper());
+  EXPECT_CALL(*helper_bridge(), StartTrustedVaultKeyRetrievalFlow).Times(0);
+  TriggerActionClick();
+  EXPECT_EQ(nullptr, GetMessageWrapper());
+  EXPECT_TRUE(is_password_saved());
 }
 
 // Tests that the save password message is reprompted when the trusted vault

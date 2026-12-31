@@ -300,11 +300,12 @@ class CONTENT_EXPORT MediaStreamManager
                   OpenDeviceCallback open_device_callback,
                   DeviceStoppedCallback device_stopped_callback);
 
-  // Find |device_id| in the list of |requests_|, and returns its session id,
-  // or an empty base::UnguessableToken if not found. Must be called on the IO
-  // thread.
+  // Find `device_id` in the list of `requests_` for `render_frame_host_id`,
+  // and returns its session id, or an empty base::UnguessableToken if not
+  // found. Must be called on the IO thread.
   base::UnguessableToken VideoDeviceIdToSessionId(
-      const std::string& device_id) const;
+      const std::string& device_id,
+      GlobalRenderFrameHostId render_frame_host_id) const;
 
   // Called by UI to make sure the device monitor is started so that UI receive
   // notifications about device changes.
@@ -383,6 +384,16 @@ class CONTENT_EXPORT MediaStreamManager
   // capture device is plugged in or unplugged.
   void NotifyDevicesChanged(blink::mojom::MediaDeviceType stream_type,
                             const blink::WebMediaDeviceInfoArray& devices);
+
+  // Updates the audio or video input devices cached by MediaCaptureDevicesImpl.
+  // NotifyDevicesChanged() calls this before notifying observers of a
+  // device-list change.
+  // MediaDevicesManager also invokes it through a callback when a
+  // `kDevicesWithCapabilities` enumeration changes only camera control
+  // support for the existing devices.
+  void UpdateMediaCaptureDevicesCache(
+      blink::mojom::MediaDeviceType device_type,
+      const blink::WebMediaDeviceInfoArray& devices);
 
   // This method is called when an audio or video device is removed. It makes
   // sure all MediaStreams that use a removed device are stopped and that the
@@ -481,9 +492,6 @@ class CONTENT_EXPORT MediaStreamManager
       std::unique_ptr<media::mojom::VideoCaptureHost> host,
       mojo::PendingReceiver<media::mojom::VideoCaptureHost> receiver);
   size_t num_video_capture_hosts() const { return video_capture_hosts_.size(); }
-
-  std::optional<url::Origin> GetOriginByVideoSessionId(
-      const base::UnguessableToken& session_id);
 
   bool IsSessionAllowedOnLockScreen(const base::UnguessableToken& session_id);
 

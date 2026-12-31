@@ -167,6 +167,9 @@ class PLATFORM_EXPORT DOMWrapperWorld final
   static void SetNonMainWorldHumanReadableName(int32_t world_id, const String&);
   String NonMainWorldHumanReadableName() const;
 
+  static void SetNonMainWorldEmbedderWorldId(int32_t world_id, const String&);
+  String NonMainWorldEmbedderWorldId() const;
+
   // Associates an isolated world (see above for description) with a security
   // origin. XMLHttpRequest instances used in that world will be considered
   // to come from that origin, not the frame's.
@@ -182,6 +185,19 @@ class PLATFORM_EXPORT DOMWrapperWorld final
       const base::UnguessableToken& cluster_id);
   scoped_refptr<const SecurityOrigin> IsolatedWorldSecurityOrigin(
       const base::UnguessableToken& cluster_id) const;
+
+  // Marks an isolated world as restricted. Script in a restricted world can't
+  // add inline event handlers (which would run in the main world) or access
+  // cookies. Once restricted, a world stays restricted, except that tests can
+  // lift the restriction to reuse the world. See
+  // WebIsolatedWorldInfo::is_restricted.
+  static void RestrictIsolatedWorld(int32_t world_id);
+  static void ClearIsolatedWorldRestrictionForTesting(int32_t world_id);
+  bool IsRestrictedIsolatedWorld() const;
+
+  // Whether the current world is a restricted isolated world, i.e. whether
+  // script in one is running. This is cheap if no world is restricted.
+  static bool IsInRestrictedIsolatedWorld(v8::Isolate* isolate);
 
   bool IsMainWorld() const { return world_type_ == WorldType::kMain; }
   bool IsWorkerOrWorkletWorld() const {

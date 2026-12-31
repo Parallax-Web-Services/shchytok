@@ -7,13 +7,11 @@ package org.chromium.chrome.browser.quick_delete;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.anyLong;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-
-import androidx.test.filters.SmallTest;
 
 import org.junit.Before;
 import org.junit.Rule;
@@ -66,7 +64,6 @@ public class QuickDeleteMediatorTest {
     }
 
     @Test
-    @SmallTest
     public void testQuickDeleteMediatorInit_InvokesChanges() {
         setSignedInStatus(true);
 
@@ -89,11 +86,10 @@ public class QuickDeleteMediatorTest {
         assertTrue(mPropertyModel.get(QuickDeleteProperties.IS_DOMAIN_VISITED_DATA_PENDING));
         assertFalse(mPropertyModel.get(QuickDeleteProperties.IS_SYNCING_HISTORY));
         verify(mQuickDeleteBridgeNatives)
-                .restartCounterForTimePeriod(anyLong(), eq(TimePeriod.LAST_15_MINUTES));
+                .restartCounterForTimePeriod(any(), eq(TimePeriod.LAST_15_MINUTES));
     }
 
     @Test
-    @SmallTest
     public void testQuickDeleteMediatorInit_InvokesChanges_NonNullArchivedTabs() {
         setSignedInStatus(true);
 
@@ -125,6 +121,6 @@ public class QuickDeleteMediatorTest {
         assertTrue(mPropertyModel.get(QuickDeleteProperties.IS_DOMAIN_VISITED_DATA_PENDING));
         assertFalse(mPropertyModel.get(QuickDeleteProperties.IS_SYNCING_HISTORY));
         verify(mQuickDeleteBridgeNatives)
-                .restartCounterForTimePeriod(anyLong(), eq(TimePeriod.LAST_15_MINUTES));
+                .restartCounterForTimePeriod(any(), eq(TimePeriod.LAST_15_MINUTES));
     }
 }

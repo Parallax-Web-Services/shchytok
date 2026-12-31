@@ -157,6 +157,7 @@ class PressureServiceForDedicatedWorkerTest
         network::GetTestNetworkRestrictionsId(),
         mojo::PendingReceiver<blink::mojom::DedicatedWorkerHost>(),
         net::StorageAccessApiStatus::kNone);
+    worker_host_->MarkScriptLoadStartedForTesting();
     mojo::Receiver<blink::mojom::BrowserInterfaceBroker>& bib =
         worker_host_->browser_interface_broker_receiver_for_testing();
     blink::mojom::BrowserInterfaceBroker* broker = bib.internal_state()->impl();
@@ -287,7 +288,8 @@ class PressureServiceForSharedWorkerTest
         rfh->GetStorageKey().IsFirstPartyContext()
             ? blink::mojom::SharedWorkerSameSiteCookies::kAll
             : blink::mojom::SharedWorkerSameSiteCookies::kNone,
-        /*extended_lifetime=*/false);
+        /*extended_lifetime=*/false,
+        network::PermissionsPolicyFeaturesBitset());
     worker_service_ = std::make_unique<SharedWorkerServiceImpl>(
         rfh->GetStoragePartition(), nullptr /* service_worker_context */);
     worker_host_ = std::make_unique<SharedWorkerHost>(

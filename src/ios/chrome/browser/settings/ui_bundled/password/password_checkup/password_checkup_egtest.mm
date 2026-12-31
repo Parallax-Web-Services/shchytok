@@ -23,8 +23,8 @@
 #import "ios/testing/earl_grey/earl_grey_test.h"
 #import "ui/base/l10n/l10n_util.h"
 
+using chrome_test_util::AutofillAndPasswordsTableViewMatcher;
 using chrome_test_util::ButtonWithAccessibilityLabel;
-using chrome_test_util::SettingsCollectionView;
 using password_manager_test_utils::DeleteCredential;
 using password_manager_test_utils::GetInteractionForPasswordIssueEntry;
 using password_manager_test_utils::kDefaultPassword;
@@ -200,37 +200,40 @@ void OpenPasswordCheckupHomepage(PasswordCheckUIState result_state,
       assertWithMatcher:grey_sufficientlyVisible()];
 }
 
+// Verifies that a password issues page with the given navigation bar `title`
+// is correctly presented.
+void VerifyPasswordIssuesPageIsVisible(id<GREYMatcher> title) {
+  // The title is matched by presence in the navigation bar rather than with
+  // `grey_sufficientlyVisible()`, because EarlGrey's pixel-based visibility
+  // check intermittently reports the navigation bar title as not visible on
+  // iOS 26 even when it is rendered on screen. The ancestor constraint avoids
+  // matching the Password Checkup Homepage item that has the same label.
+  id<GREYMatcher> navigation_bar_title = grey_allOf(
+      title, grey_ancestor(grey_kindOfClass([UINavigationBar class])), nil);
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:navigation_bar_title];
+  [ChromeEarlGrey
+      waitForSufficientlyVisibleElementWithMatcher:PasswordIssuesTableView()];
+}
+
 // Verify that the compromised issues page is correctly presented.
 void VerifyCompromisedPasswordIssuesPageIsVisible(int issue_count) {
-  [ChromeEarlGrey waitForSufficientlyVisibleElementWithMatcher:
-                      CompromisedPasswordIssuesPageTitle(issue_count)];
-  [[EarlGrey selectElementWithMatcher:PasswordIssuesTableView()]
-      assertWithMatcher:grey_sufficientlyVisible()];
+  VerifyPasswordIssuesPageIsVisible(
+      CompromisedPasswordIssuesPageTitle(issue_count));
 }
 
 // Verify that the dismissed warnings page is correctly presented.
 void VerifyDismissedWarningsPageIsVisible() {
-  [ChromeEarlGrey waitForSufficientlyVisibleElementWithMatcher:
-                      DismissedWarningsPageTitle()];
-  [[EarlGrey selectElementWithMatcher:PasswordIssuesTableView()]
-      assertWithMatcher:grey_sufficientlyVisible()];
+  VerifyPasswordIssuesPageIsVisible(DismissedWarningsPageTitle());
 }
 
 // Verify that the reused issues page is correctly presented.
 void VerifyReusedPasswordIssuesPageIsVisible(int issue_count) {
-  [ChromeEarlGrey waitForSufficientlyVisibleElementWithMatcher:
-                      ReusedPasswordIssuesPageTitle(issue_count)];
-  [[EarlGrey selectElementWithMatcher:PasswordIssuesTableView()]
-      assertWithMatcher:grey_sufficientlyVisible()];
+  VerifyPasswordIssuesPageIsVisible(ReusedPasswordIssuesPageTitle(issue_count));
 }
 
 // Verify that the weak issues page is correctly presented.
 void VerifyWeakPasswordIssuesPageIsVisible(int issue_count) {
-  [ChromeEarlGrey
-      waitForSufficientlyVisibleElementWithMatcher:WeakPasswordIssuesPageTitle(
-                                                       issue_count)];
-  [[EarlGrey selectElementWithMatcher:PasswordIssuesTableView()]
-      assertWithMatcher:grey_sufficientlyVisible()];
+  VerifyPasswordIssuesPageIsVisible(WeakPasswordIssuesPageTitle(issue_count));
 }
 
 // Taps the "Back" button of the navigation bar.
@@ -352,13 +355,14 @@ NSString* LeakedPasswordDescription() {
 
   [ReauthenticationAppInterface mockReauthenticationModuleReturnMockedResult];
 
-  // Password Manager UI should be dismissed leaving the Settings UI Visible.
+  // Password Manager UI should be dismissed leaving the Autofill and Passwords
+  // UI visible.
   [ChromeEarlGrey
       waitForUIElementToDisappearWithMatcher:ReauthenticationController()];
   [[EarlGrey selectElementWithMatcher:PasswordCheckupTableView()]
       assertWithMatcher:grey_notVisible()];
 
-  [[EarlGrey selectElementWithMatcher:SettingsCollectionView()]
+  [[EarlGrey selectElementWithMatcher:AutofillAndPasswordsTableViewMatcher()]
       assertWithMatcher:grey_sufficientlyVisible()];
 }
 
@@ -717,8 +721,7 @@ NSString* LeakedPasswordDescription() {
 
 // Tests resolving the last reused passwords issue by editing a password through
 // Password Checkup.
-// TODO(crbug.com/511159692): Mark it as flaky and re-enable it once fixed.
-- (void)FLAKY_testResolveLastIssueByEditingPassword {
+- (void)testResolveLastIssueByEditingPassword {
   SaveReusedPasswordFormsToProfileStore();
 
   OpenPasswordCheckupHomepage(
@@ -791,8 +794,7 @@ NSString* LeakedPasswordDescription() {
 
 // Tests resolving the last compromised passwords issue by deleting a password
 // through Password Checkup.
-// TODO(crbug.com/493968696): Test is flaky.
-- (void)FLAKY_testChangeCompromisedPasswordToSafePassword {
+- (void)testChangeCompromisedPasswordToSafePassword {
   SaveCompromisedPasswordFormToProfileStore();
 
   OpenPasswordCheckupHomepage(
@@ -828,15 +830,7 @@ NSString* LeakedPasswordDescription() {
 
 // Tests changing the password of a muted compromised password to a weak
 // password.
-// TODO(crbug.com/452549992): Test is flaky on simulator.
-#if TARGET_OS_SIMULATOR
-#define MAYBE_testChangeMutedPasswordToWeakPassword \
-  FLAKY_testChangeMutedPasswordToWeakPassword
-#else
-#define MAYBE_testChangeMutedPasswordToWeakPassword \
-  testChangeMutedPasswordToWeakPassword
-#endif
-- (void)MAYBE_testChangeMutedPasswordToWeakPassword {
+- (void)testChangeMutedPasswordToWeakPassword {
   SaveMutedCompromisedPasswordFormToProfileStore();
 
   OpenPasswordCheckupHomepage(
@@ -997,14 +991,15 @@ NSString* LeakedPasswordDescription() {
 
   [ReauthenticationAppInterface mockReauthenticationModuleReturnMockedResult];
 
-  // Password Manager UI should have been dismissed leaving Settings visible.
+  // Password Manager UI should have been dismissed leaving Autofill and
+  // Passwords visible.
   [ChromeEarlGrey
       waitForUIElementToDisappearWithMatcher:ReauthenticationController()];
   [[EarlGrey
       selectElementWithMatcher:WeakPasswordIssuesPageTitle(/*issue_count=*/1)]
       assertWithMatcher:grey_notVisible()];
 
-  [[EarlGrey selectElementWithMatcher:SettingsCollectionView()]
+  [[EarlGrey selectElementWithMatcher:AutofillAndPasswordsTableViewMatcher()]
       assertWithMatcher:grey_sufficientlyVisible()];
 }
 

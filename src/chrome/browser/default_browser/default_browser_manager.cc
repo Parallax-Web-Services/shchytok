@@ -31,6 +31,7 @@
 
 #if BUILDFLAG(IS_WIN)
 #include "base/win/registry.h"
+#include "chrome/browser/default_browser/setters/default_browser_annotated_shell_integration_setter.h"
 #endif  // BUILDFLAG(IS_WIN)
 
 namespace default_browser {
@@ -202,6 +203,12 @@ DefaultBrowserManager::CreateControllerFor(
       setter = std::make_unique<DefaultBrowserVisualGuidedSetter>(
           DefaultBrowserManager::From(g_browser_process)->GetProfile());
       break;
+#if BUILDFLAG(IS_WIN)
+    case DefaultBrowserSetterType::kAnnotatedShellIntegration:
+      setter =
+          std::make_unique<DefaultBrowserAnnotatedShellIntegrationSetter>();
+      break;
+#endif  // BUILDFLAG(IS_WIN)
     default:
       NOTREACHED();
   }
@@ -218,7 +225,7 @@ void DefaultBrowserManager::GetDefaultBrowserState(
     DefaultBrowserCheckCompletionCallback callback) {
   shell_delegate_->StartCheckIsDefault(
       base::BindOnce(&DefaultBrowserManager::OnDefaultBrowserCheckResult,
-                     base::Unretained(this), std::move(callback)));
+                     weak_ptr_factory_.GetWeakPtr(), std::move(callback)));
 }
 
 void DefaultBrowserManager::OnDefaultBrowserCheckResult(
@@ -226,7 +233,7 @@ void DefaultBrowserManager::OnDefaultBrowserCheckResult(
     DefaultBrowserState default_state) {
   if (default_state == shell_integration::IS_DEFAULT ||
       default_state == shell_integration::NOT_DEFAULT) {
-    if (base::FeatureList::IsEnabled(kPerformDefaultBrowserCheckValidations)) {
+    if (IsPerformDefaultBrowserCheckValidationsEnabled()) {
       PerformDefaultBrowserCheckValidations(default_state);
     }
   }
@@ -267,7 +274,7 @@ DefaultBrowserManager::RegisterDefaultBrowserChanged(
 
 void DefaultBrowserManager::OnMonitorDetectedChange() {
   GetDefaultBrowserState(base::BindOnce(&DefaultBrowserManager::NotifyObservers,
-                                        base::Unretained(this)));
+                                        weak_ptr_factory_.GetWeakPtr()));
 }
 
 void DefaultBrowserManager::NotifyObservers(DefaultBrowserState state) {
@@ -283,11 +290,11 @@ void DefaultBrowserManager::TrackTimeAfterSetterFailure(
 
   tracker_subscription_ = RegisterDefaultBrowserChanged(base::BindRepeating(
       &DefaultBrowserManager::OnDefaultBrowserStateChangedForTracker,
-      base::Unretained(this)));
+      weak_ptr_factory_.GetWeakPtr()));
 
   GetDefaultBrowserState(base::BindOnce(
       &DefaultBrowserManager::OnDefaultBrowserStateChangedForTracker,
-      base::Unretained(this)));
+      weak_ptr_factory_.GetWeakPtr()));
 }
 
 void DefaultBrowserManager::OnDefaultBrowserStateChangedForTracker(

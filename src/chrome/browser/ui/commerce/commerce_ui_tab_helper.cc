@@ -25,8 +25,6 @@
 #include "chrome/browser/ui/side_panel/side_panel_entry_key.h"
 #include "chrome/browser/ui/side_panel/side_panel_registry.h"
 #include "chrome/browser/ui/side_panel/side_panel_ui.h"
-#include "chrome/browser/ui/tabs/public/tab_features.h"
-#include "chrome/browser/ui/tabs/tab_model.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/views/chrome_layout_provider.h"
 #include "chrome/browser/ui/views/commerce/discounts_bubble_dialog_view.h"
@@ -50,6 +48,7 @@
 #include "components/feature_engagement/public/feature_constants.h"
 #include "components/image_fetcher/core/image_fetcher.h"
 #include "components/strings/grit/components_strings.h"
+#include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/navigation_details.h"
@@ -76,8 +75,8 @@ namespace commerce {
 DEFINE_USER_DATA(CommerceUiTabHelper);
 
 // static
-CommerceUiTabHelper* CommerceUiTabHelper::From(tabs::TabModel* tab) {
-  return Get(tab->GetUnownedUserDataHost());
+CommerceUiTabHelper* CommerceUiTabHelper::From(tabs::TabInterface* tab) {
+  return tab ? Get(tab->GetUnownedUserDataHost()) : nullptr;
 }
 
 CommerceUiTabHelper::CommerceUiTabHelper(
@@ -161,7 +160,11 @@ void CommerceUiTabHelper::DidFinishNavigation(
   icon_use_recorded_for_page_.clear();
   price_insights_label_type_ = PriceInsightsIconLabelType::kNone;
 
+  base::WeakPtr<CommerceUiTabHelper> weak_this = weak_ptr_factory_.GetWeakPtr();
   MakeShoppingInsightsSidePanelUnavailable();
+  if (!weak_this) {
+    return;
+  }
 
   if (!shopping_service_) {
     return;
@@ -178,6 +181,9 @@ void CommerceUiTabHelper::DidFinishNavigation(
       commerce::IsPriceInsightsEligible(shopping_service_->GetAccountChecker());
   if (is_price_insights_eligible) {
     UpdatePriceInsightsIconView();
+    if (!weak_this) {
+      return;
+    }
   }
 
   if (is_price_insights_eligible) {
@@ -354,7 +360,7 @@ void CommerceUiTabHelper::SetPriceTrackingState(
         shopping_service_.get(), bookmark_model_.get(), node, enable,
         std::move(wrapped_callback), enable && is_new_bookmark);
   } else {
-    DCHECK(!enable);
+    CHECK(!enable, base::NotFatalUntil::M162);
     std::optional<commerce::ProductInfo> info =
         shopping_service_->GetAvailableProductInfoForUrl(
             web_contents()->GetLastCommittedURL());
@@ -369,16 +375,23 @@ void CommerceUiTabHelper::SetPriceTrackingState(
 
 void CommerceUiTabHelper::OnPriceInsightsIconClicked() {
   auto* side_panel_ui = GetSidePanelUI();
-  DCHECK(side_panel_ui);
+  CHECK(side_panel_ui, base::NotFatalUntil::M162);
   SidePanelEntry* const entry = side_panel_registry_->GetEntryForKey(
       SidePanelEntryKey(SidePanelEntry::Id::kShoppingInsights));
-  DCHECK(entry);
+  CHECK(entry, base::NotFatalUntil::M162);
 
+  base::WeakPtr<CommerceUiTabHelper> weak_this = weak_ptr_factory_.GetWeakPtr();
   if (side_panel_ui->IsSidePanelEntryShowing(
           SidePanelEntryKey(SidePanelEntryId::kShoppingInsights))) {
     side_panel_ui->Close();
+    if (!weak_this) {
+      return;
+    }
   } else {
     side_panel_ui->Show(SidePanelEntryId::kShoppingInsights);
+    if (!weak_this) {
+      return;
+    }
     if (price_insights_info_.has_value()) {
       base::UmaHistogramEnumeration("Commerce.PriceInsights.OmniboxIconClicked",
                                     price_insights_label_type_);
@@ -414,11 +427,15 @@ void CommerceUiTabHelper::MakeShoppingInsightsSidePanelUnavailable() {
     return;
   }
 
+  base::WeakPtr<CommerceUiTabHelper> weak_this = weak_ptr_factory_.GetWeakPtr();
   auto* side_panel_ui = GetSidePanelUI();
   if (side_panel_ui && side_panel_ui->IsSidePanelEntryShowing(entry->key())) {
     side_panel_ui->Close();
     base::RecordAction(base::UserMetricsAction(
         "Commerce.PriceInsights.NavigationClosedSidePanel"));
+    if (!weak_this) {
+      return;
+    }
   }
 
   side_panel_registry_->Deregister(entry->key());

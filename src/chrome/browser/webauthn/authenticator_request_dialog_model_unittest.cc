@@ -32,6 +32,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/bind.h"
 #include "base/test/run_until.h"
+#include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
 #include "base/time/time.h"
@@ -40,12 +41,15 @@
 #include "chrome/app/vector_icons/vector_icons.h"
 #include "chrome/browser/password_manager/chrome_webauthn_credentials_delegate.h"
 #include "chrome/browser/password_manager/chrome_webauthn_credentials_delegate_factory.h"
+#include "chrome/browser/ui/passwords/ui_utils.h"
+#include "chrome/browser/ui/webauthn/webauthn_ui_helpers.h"
 #include "chrome/browser/webauthn/authenticator_reference.h"
 #include "chrome/browser/webauthn/authenticator_request_dialog_controller.h"
 #include "chrome/browser/webauthn/authenticator_transport.h"
 #include "chrome/browser/webauthn/webauthn_pref_names.h"
 #include "chrome/grit/generated_resources.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
+#include "components/affiliations/core/browser/match_type.h"
 #include "components/password_manager/core/browser/passkey_credential.h"
 #include "components/password_manager/core/browser/password_form.h"
 #include "components/prefs/pref_service.h"
@@ -58,6 +62,7 @@
 #include "device/fido/cable/v2_constants.h"
 #include "device/fido/discoverable_credential_metadata.h"
 #include "device/fido/fido_request_handler_base.h"
+#include "device/fido/public/features.h"
 #include "device/fido/public/fido_constants.h"
 #include "device/fido/public/fido_transport_protocol.h"
 #include "device/fido/public/fido_types.h"
@@ -315,7 +320,8 @@ const device::DiscoverableCredentialMetadata kEnclaveCred1(
 AuthenticatorRequestDialogModel::Mechanism::CredentialInfo CredentialInfoFrom(
     const device::DiscoverableCredentialMetadata& metadata) {
   return AuthenticatorRequestDialogModel::Mechanism::CredentialInfo(
-      metadata.source, metadata.user.id, metadata.last_used_time);
+      metadata.source, metadata.user.id, metadata.last_used_time,
+      metadata.is_apple_passwords);
 }
 
 template <class Value, class ArgumentType = Value>
@@ -325,9 +331,7 @@ class RepeatingValueCallbackReceiver {
     return future_.template GetRepeatingCallback<ArgumentType>();
   }
 
-  Value WaitForResult() {
-    return future_.Take();
-  }
+  Value WaitForResult() { return future_.Take(); }
 
  private:
   base::test::TestFuture<Value> future_{base::test::TestFutureMode::kQueue};
@@ -2142,33 +2146,33 @@ TEST_F(AuthenticatorRequestDialogControllerTest, BluetoothPermissionPrompt) {
   // QR code.
   for (const BleStatus ble_status :
        {BleStatus::kOn, BleStatus::kPermissionDenied}) {
-      SCOPED_TRACE(::testing::Message()
-                   << "ble_status=" << static_cast<int>(ble_status));
+    SCOPED_TRACE(::testing::Message()
+                 << "ble_status=" << static_cast<int>(ble_status));
 
-      auto model =
-          base::MakeRefCounted<AuthenticatorRequestDialogModel>(main_rfh());
-      AuthenticatorRequestDialogController controller(model.get(), main_rfh());
-      controller.set_cable_transport_info("fido:/1234");
-      TransportAvailabilityInfo transports_info;
-      transports_info.ble_status = ble_status;
-      transports_info.request_type = device::FidoRequestType::kGetAssertion;
-      transports_info.available_transports = {
-          AuthenticatorTransport::kHybrid,
-          AuthenticatorTransport::kUsbHumanInterfaceDevice};
-      UpdateModelBeforeStartFlow(model.get(), transports_info,
-                                 /*is_off_the_record=*/false);
-      controller.StartFlow(std::move(transports_info), {});
+    auto model =
+        base::MakeRefCounted<AuthenticatorRequestDialogModel>(main_rfh());
+    AuthenticatorRequestDialogController controller(model.get(), main_rfh());
+    controller.set_cable_transport_info("fido:/1234");
+    TransportAvailabilityInfo transports_info;
+    transports_info.ble_status = ble_status;
+    transports_info.request_type = device::FidoRequestType::kGetAssertion;
+    transports_info.available_transports = {
+        AuthenticatorTransport::kHybrid,
+        AuthenticatorTransport::kUsbHumanInterfaceDevice};
+    UpdateModelBeforeStartFlow(model.get(), transports_info,
+                               /*is_off_the_record=*/false);
+    controller.StartFlow(std::move(transports_info), {});
 
-      std::ranges::find_if(model->mechanisms, [](const auto& m) -> bool {
-        return std::holds_alternative<
-            AuthenticatorRequestDialogModel::Mechanism::Hybrid>(m.type);
-      })->callback.Run();
+    std::ranges::find_if(model->mechanisms, [](const auto& m) -> bool {
+      return std::holds_alternative<
+          AuthenticatorRequestDialogModel::Mechanism::Hybrid>(m.type);
+    })->callback.Run();
 
-      if (ble_status == BleStatus::kPermissionDenied) {
-        EXPECT_EQ(model->step(), Step::kBlePermissionMac);
-      } else {
-        EXPECT_EQ(model->step(), Step::kCableV2QRCode);
-      }
+    if (ble_status == BleStatus::kPermissionDenied) {
+      EXPECT_EQ(model->step(), Step::kBlePermissionMac);
+    } else {
+      EXPECT_EQ(model->step(), Step::kCableV2QRCode);
+    }
   }
 }
 #endif
@@ -2932,7 +2936,7 @@ TEST_F(AuthenticatorRequestDialogControllerTest, PopulatePasswordsWithOrigin) {
   exact_match->username_value = u"user_exact";
   exact_match->url = GURL("https://example.com/login");
   exact_match->signon_realm = "https://example.com/";
-  exact_match->match_type = password_manager::PasswordForm::MatchType::kExact;
+  exact_match->match_type = affiliations::MatchType::kExact;
   passwords.push_back(std::move(exact_match));
 
   // 2. PSL Match
@@ -2940,7 +2944,7 @@ TEST_F(AuthenticatorRequestDialogControllerTest, PopulatePasswordsWithOrigin) {
   psl_match->username_value = u"user_psl";
   psl_match->url = GURL("https://sub.example.com/login");
   psl_match->signon_realm = "https://sub.example.com/";
-  psl_match->match_type = password_manager::PasswordForm::MatchType::kPSL;
+  psl_match->match_type = affiliations::MatchType::kPSL;
   passwords.push_back(std::move(psl_match));
 
   // Start Flow
@@ -2983,4 +2987,157 @@ TEST_F(AuthenticatorRequestDialogControllerTest, PopulatePasswordsWithOrigin) {
   auto origin_psl = get_origin(mech_psl);
   EXPECT_TRUE(origin_psl.has_value());
   EXPECT_EQ(origin_psl.value(), u"sub.example.com");
+}
+
+TEST(WebAuthnUiHelpersTest, GetProviderIcon) {
+  using CredentialInfo =
+      AuthenticatorRequestDialogModel::Mechanism::CredentialInfo;
+  using device::AuthenticatorType;
+
+  auto credential_info = [](AuthenticatorType source,
+                            bool is_apple_passwords = false) {
+    return CredentialInfo(source, /*user_id_in=*/{},
+                          /*last_used_time_in=*/std::nullopt,
+                          is_apple_passwords);
+  };
+
+  EXPECT_EQ(webauthn_ui_helpers::GetProviderIcon(
+                credential_info(AuthenticatorType::kEnclave)),
+            &GooglePasswordManagerVectorIcon());
+  EXPECT_EQ(webauthn_ui_helpers::GetProviderIcon(
+                credential_info(AuthenticatorType::kICloudKeychain,
+                                /*is_apple_passwords=*/true)),
+            &kApplePasswordsColorCustomIcon);
+  EXPECT_EQ(webauthn_ui_helpers::GetProviderIcon(
+                credential_info(AuthenticatorType::kICloudKeychain,
+                                /*is_apple_passwords=*/false)),
+            nullptr);
+  EXPECT_EQ(webauthn_ui_helpers::GetProviderIcon(
+                credential_info(AuthenticatorType::kWinNative)),
+            &kWindowsHelloColorCustomIcon);
+  EXPECT_EQ(webauthn_ui_helpers::GetProviderIcon(
+                credential_info(AuthenticatorType::kTouchID)),
+            &vector_icons::kProductRefreshIcon);
+
+  // Other sources have no provider icon.
+  EXPECT_EQ(webauthn_ui_helpers::GetProviderIcon(
+                credential_info(AuthenticatorType::kPhone)),
+            nullptr);
+  EXPECT_EQ(webauthn_ui_helpers::GetProviderIcon(
+                credential_info(AuthenticatorType::kOther)),
+            nullptr);
+}
+
+// Verifies that `kApplePasswordsColorCustomIcon` is only shown for macOS 15+
+// credentials confirmed to belong to Apple's built-in Passwords app
+// (`is_apple_passwords == true`), while third-party credential provider
+// extensions (e.g., Bitwarden, 1Password) and pre-macOS 15 ("iCloud Keychain")
+// fall back to the generic passkey icon across both modal presentations.
+// Regression test for crbug.com/578112294.
+TEST_F(AuthenticatorRequestDialogControllerTest,
+       ModalProviderIconsForApplePasswordsAndThirdPartyProviders) {
+  device::DiscoverableCredentialMetadata apple_passwords_cred(
+      device::AuthenticatorType::kICloudKeychain, "rp.com", {10},
+      device::PublicKeyCredentialUserEntity({1}, "apple_user", std::nullopt),
+      "Passwords");
+  apple_passwords_cred.is_apple_passwords = true;
+
+  device::DiscoverableCredentialMetadata third_party_cred(
+      device::AuthenticatorType::kICloudKeychain, "rp.com", {11},
+      device::PublicKeyCredentialUserEntity({2}, "bitwarden_user",
+                                            std::nullopt),
+      "Bitwarden");
+  third_party_cred.is_apple_passwords = false;
+
+  device::DiscoverableCredentialMetadata legacy_ickc_cred(
+      device::AuthenticatorType::kICloudKeychain, "rp.com", {12},
+      device::PublicKeyCredentialUserEntity({3}, "legacy_user", std::nullopt),
+      "iCloud Keychain");
+  legacy_ickc_cred.is_apple_passwords = false;
+
+  const gfx::VectorIcon& generic_passkey_icon =
+      features::IsRoundedIconsEnabled() ? vector_icons::kPasskeyIcon
+                                        : vector_icons::kPasskeyOldIcon;
+
+  for (const UIPresentation presentation :
+       {UIPresentation::kModal, UIPresentation::kModalImmediate}) {
+    SCOPED_TRACE(static_cast<int>(presentation));
+    base::test::ScopedFeatureList feature_list{
+        device::kWebAuthnModalProviderIcons};
+
+    auto model =
+        base::MakeRefCounted<AuthenticatorRequestDialogModel>(main_rfh());
+    AuthenticatorRequestDialogController controller(model.get(), main_rfh());
+    controller.set_allow_icloud_keychain(true);
+    controller.SetUIPresentation(presentation);
+
+    TransportAvailabilityInfo tai;
+    tai.request_type = device::FidoRequestType::kGetAssertion;
+    tai.has_empty_allow_list = true;
+    tai.available_transports = {AuthenticatorTransport::kInternal};
+    tai.has_icloud_keychain = true;
+    tai.has_icloud_keychain_credential = device::FidoRequestHandlerBase::
+        RecognizedCredential::kHasRecognizedCredential;
+    tai.recognized_credentials = {apple_passwords_cred, third_party_cred,
+                                  legacy_ickc_cred};
+
+    UpdateModelBeforeStartFlow(model.get(), tai, /*is_off_the_record=*/false);
+    controller.StartFlow(std::move(tai), {});
+    EXPECT_EQ(model->step(), Step::kMechanismSelection);
+
+    auto find_mechanism = [&](std::u16string_view username)
+        -> const AuthenticatorRequestDialogModel::Mechanism* {
+      auto it =
+          std::ranges::find(model->mechanisms, username,
+                            &AuthenticatorRequestDialogModel::Mechanism::name);
+      return it != model->mechanisms.end() ? &*it : nullptr;
+    };
+
+    const auto* apple_mech = find_mechanism(u"apple_user");
+    ASSERT_TRUE(apple_mech);
+    EXPECT_EQ(&*apple_mech->icon, &kApplePasswordsColorCustomIcon);
+
+    const auto* third_party_mech = find_mechanism(u"bitwarden_user");
+    ASSERT_TRUE(third_party_mech);
+    EXPECT_EQ(&*third_party_mech->icon, &generic_passkey_icon);
+
+    const auto* legacy_mech = find_mechanism(u"legacy_user");
+    ASSERT_TRUE(legacy_mech);
+    EXPECT_EQ(&*legacy_mech->icon, &generic_passkey_icon);
+  }
+
+  // When `kWebAuthnModalProviderIcons` is disabled, standard `kModal` should
+  // use the generic passkey icon even for `is_apple_passwords == true`.
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndDisableFeature(device::kWebAuthnModalProviderIcons);
+
+    auto model =
+        base::MakeRefCounted<AuthenticatorRequestDialogModel>(main_rfh());
+    AuthenticatorRequestDialogController controller(model.get(), main_rfh());
+    controller.set_allow_icloud_keychain(true);
+    controller.SetUIPresentation(UIPresentation::kModal);
+
+    TransportAvailabilityInfo tai;
+    tai.request_type = device::FidoRequestType::kGetAssertion;
+    tai.has_empty_allow_list = true;
+    tai.available_transports = {AuthenticatorTransport::kInternal};
+    tai.has_icloud_keychain = true;
+    tai.has_icloud_keychain_credential = device::FidoRequestHandlerBase::
+        RecognizedCredential::kHasRecognizedCredential;
+    tai.recognized_credentials = {apple_passwords_cred, third_party_cred};
+
+    UpdateModelBeforeStartFlow(model.get(), tai, /*is_off_the_record=*/false);
+    controller.StartFlow(std::move(tai), {});
+    EXPECT_EQ(model->step(), Step::kMechanismSelection);
+
+    ASSERT_GE(model->mechanisms.size(), 2u);
+    for (const auto& mech : model->mechanisms) {
+      if (std::holds_alternative<
+              AuthenticatorRequestDialogModel::Mechanism::Credential>(
+              mech.type)) {
+        EXPECT_EQ(&*mech.icon, &generic_passkey_icon);
+      }
+    }
+  }
 }

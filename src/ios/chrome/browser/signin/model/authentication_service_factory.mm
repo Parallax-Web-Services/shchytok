@@ -8,81 +8,64 @@
 #import <utility>
 
 #import "base/check.h"
-#import "base/functional/callback.h"
-#import "base/functional/callback_helpers.h"
-#import "base/no_destructor.h"
+#import "base/feature_list.h"
+#import "components/signin/public/base/signin_switches.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
-#import "ios/chrome/browser/signin/model/authentication_service_delegate.h"
 #import "ios/chrome/browser/signin/model/chrome_account_manager_service_factory.h"
 #import "ios/chrome/browser/signin/model/identity_manager_factory.h"
 #import "ios/chrome/browser/sync/model/sync_service_factory.h"
 
 namespace {
 
-std::unique_ptr<KeyedService> BuildAuthenticationService(
-    std::unique_ptr<AuthenticationServiceDelegate> delegate,
-    ProfileIOS* profile) {
+std::unique_ptr<KeyedService> BuildAuthenticationService(ProfileIOS& profile) {
   auto service = std::make_unique<AuthenticationService>(
-      profile, profile->GetPrefs(),
+      &profile, profile.GetPrefs(),
       ChromeAccountManagerServiceFactory::GetForProfile(profile),
       IdentityManagerFactory::GetForProfile(profile),
       SyncServiceFactory::GetForProfile(profile));
-  service->Initialize(std::move(delegate));
+  service->Initialize();
   DCHECK(service->initialized());
   return service;
+}
+
+std::unique_ptr<KeyedService> BuildAuthenticationServiceForTesting(
+    ProfileIOS& profile) {
+  signin::IdentityManager* identity_manager =
+      IdentityManagerFactory::GetForProfile(profile);
+  // In production OnNetworkInitialized is called by
+  // ProfileManagerIOSImpl::DoFinalInitForServices, explicitly call it in
+  // tests that utilize AuthenticationService.
+  if (base::FeatureList::IsEnabled(switches::kUseAccountInfoFetcherIos)) {
+    identity_manager->OnNetworkInitialized();
+  }
+
+  return BuildAuthenticationService(profile);
 }
 
 }  // namespace
 
 // static
-AuthenticationService* AuthenticationServiceFactory::GetForProfile(
-    ProfileIOS* profile) {
-  return GetInstance()->GetServiceForProfileAs<AuthenticationService>(
-      profile, /*create=*/true);
-}
-
-// static
-AuthenticationServiceFactory* AuthenticationServiceFactory::GetInstance() {
-  static base::NoDestructor<AuthenticationServiceFactory> instance;
-  return instance.get();
-}
-
-// static
 AuthenticationServiceFactory::TestingFactory
 AuthenticationServiceFactory::GetDefaultFactory() {
-  return base::BindOnce(&BuildAuthenticationService, nullptr);
+  return base::BindOnce(&BuildAuthenticationServiceForTesting);
 }
 
-// static
-AuthenticationServiceFactory::TestingFactory
-AuthenticationServiceFactory::GetFactoryWithDelegate(
-    std::unique_ptr<AuthenticationServiceDelegate> delegate) {
-  return GetFactoryWithDelegateForTesting(std::move(delegate));
-}
-
-// static
-AuthenticationServiceFactory::TestingFactory
-AuthenticationServiceFactory::GetFactoryWithDelegateForTesting(
-    std::unique_ptr<AuthenticationServiceDelegate> delegate) {
-  return base::BindOnce(&BuildAuthenticationService, std::move(delegate));
-}
-
-AuthenticationServiceFactory::AuthenticationServiceFactory()
-    : ProfileKeyedServiceFactoryIOS("AuthenticationService",
-                                    ProfileSelection::kNoInstanceInIncognito,
-                                    TestingCreation::kNoServiceForTests) {
+AuthenticationServiceFactory::AuthenticationServiceFactory(PassKey key)
+    : TypedProfileKeyedServiceFactoryIOS(
+          std::move(key),
+          "AuthenticationService",
+          ProfileSelection::kNoInstanceInIncognito,
+          TestingCreation::kNoServiceForTests) {
   DependsOn(ChromeAccountManagerServiceFactory::GetInstance());
   DependsOn(IdentityManagerFactory::GetInstance());
   DependsOn(SyncServiceFactory::GetInstance());
 }
 
-AuthenticationServiceFactory::~AuthenticationServiceFactory() {}
-
 std::unique_ptr<KeyedService>
 AuthenticationServiceFactory::BuildServiceInstanceFor(
-    ProfileIOS* profile) const {
-  return BuildAuthenticationService(nullptr, profile);
+    ProfileIOS& profile) const {
+  return BuildAuthenticationService(profile);
 }
 
 void AuthenticationServiceFactory::RegisterProfilePrefs(

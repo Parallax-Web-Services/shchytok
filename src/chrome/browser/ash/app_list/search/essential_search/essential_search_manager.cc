@@ -9,7 +9,6 @@
 #include "base/metrics/histogram_functions.h"
 #include "base/time/time.h"
 #include "chrome/browser/ash/app_list/search/essential_search/socs_cookie_fetcher.h"
-#include "chrome/browser/ash/profiles/profile_helper.h"
 #include "chrome/browser/profiles/profile.h"
 #include "components/prefs/pref_service.h"
 #include "components/session_manager/core/session_manager.h"
@@ -50,7 +49,7 @@ const net::BackoffEntry::Policy
 EssentialSearchManager::EssentialSearchManager(Profile* primary_profile)
     : primary_profile_(primary_profile),
       retry_backoff_(&kFetchSocsCookieRetryBackoffPolicy) {
-  DCHECK(primary_profile_);
+  CHECK(primary_profile_, base::NotFatalUntil::M160);
   auto* session_controller = ash::SessionController::Get();
   if (!session_controller) {
     CHECK_IS_TEST();

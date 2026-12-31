@@ -7,7 +7,10 @@ package org.chromium.chrome.browser.download;
 import android.app.Activity;
 
 import org.jni_zero.CalledByNative;
+import org.jni_zero.JniPtr;
+import org.jni_zero.JniRawPtr;
 import org.jni_zero.JniType;
+import org.jni_zero.JniTypeToken;
 import org.jni_zero.NativeMethods;
 
 import org.chromium.base.ActivityState;
@@ -25,15 +28,16 @@ import org.chromium.ui.modaldialog.ModalDialogManagerHolder;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
-import java.util.Set;
 
 /** Glues download dialogs UI code and handles the communication to download native backend. */
 @NullMarked
 public class DangerousDownloadDialogBridge {
+    @JniType("::DangerousDownloadDialogBridge")
+    interface NativeDangerousDownloadDialogBridge extends JniTypeToken {}
+
     private static class PendingDialog {
-        final WindowAndroid mWindowAndroid;
+        final @Nullable WindowAndroid mWindowAndroid;
         final String mGuid;
         final String mFileName;
         final long mTotalBytes;
@@ -42,7 +46,7 @@ public class DangerousDownloadDialogBridge {
         final boolean mIsDangerous;
 
         PendingDialog(
-                WindowAndroid windowAndroid,
+                @Nullable WindowAndroid windowAndroid,
                 String guid,
                 String fileName,
                 long totalBytes,
@@ -59,9 +63,10 @@ public class DangerousDownloadDialogBridge {
         }
     }
 
-    private long mNativeDangerousDownloadDialogBridge;
+    private @Nullable JniRawPtr<NativeDangerousDownloadDialogBridge>
+            mNativeDangerousDownloadDialogBridge;
     private final Map<String, PendingDialog> mPendingDialogs = new HashMap<>();
-    private final Set<String> mShowingDialogGuids = new HashSet<>();
+    private final Map<String, DangerousDownloadDialog> mShowingDialogs = new HashMap<>();
     private @Nullable ActivityStateListener mActivityStateListener;
 
     /**
@@ -69,19 +74,21 @@ public class DangerousDownloadDialogBridge {
      *
      * @param nativeDangerousDownloadDialogBridge Pointer to the native object.
      */
-    public DangerousDownloadDialogBridge(long nativeDangerousDownloadDialogBridge) {
+    public DangerousDownloadDialogBridge(
+            JniRawPtr<NativeDangerousDownloadDialogBridge> nativeDangerousDownloadDialogBridge) {
         mNativeDangerousDownloadDialogBridge = nativeDangerousDownloadDialogBridge;
     }
 
     @CalledByNative
-    public static DangerousDownloadDialogBridge create(long nativeDialog) {
+    public static DangerousDownloadDialogBridge create(
+            JniRawPtr<NativeDangerousDownloadDialogBridge> nativeDialog) {
         return new DangerousDownloadDialogBridge(nativeDialog);
     }
 
     /**
      * Called to show a warning dialog for download.
      *
-     * @param windowAndroid Window to show the dialog.
+     * @param windowAndroid Window to show the dialog, or null if no window is currently available.
      * @param guid GUID of the download.
      * @param fileName Name of the download file.
      * @param totalBytes Total bytes of the file.
@@ -91,39 +98,49 @@ public class DangerousDownloadDialogBridge {
      */
     @CalledByNative
     public void showDialog(
-            WindowAndroid windowAndroid,
+            @Nullable WindowAndroid windowAndroid,
             @JniType("std::string") String guid,
             @JniType("std::u16string") String fileName,
             long totalBytes,
             @JniType("std::u16string") String downloadDomain,
             int iconId,
             boolean isDangerous) {
-        if (!ChromeFeatureList.sMaliciousApkDownloadCheck.isEnabled()) {
+        if (!ChromeFeatureList.isEnabled(ChromeFeatureList.MALICIOUS_APK_DOWNLOAD_CHECK)) {
             Activity activity =
-                    windowAndroid.getActivity() != null ? windowAndroid.getActivity().get() : null;
+                    (windowAndroid != null && windowAndroid.getActivity() != null)
+                            ? windowAndroid.getActivity().get()
+                            : null;
             if (!(activity instanceof ModalDialogManagerHolder)) {
                 onCancel(guid, windowAndroid);
                 return;
             }
 
-            new DangerousDownloadDialog()
-                    .show(
-                            activity,
-                            ((ModalDialogManagerHolder) activity).getModalDialogManager(),
-                            fileName,
-                            totalBytes,
-                            downloadDomain,
-                            iconId,
-                            (result) -> {
-                                if (result
-                                        == DangerousDownloadDialogEvent
-                                                .DANGEROUS_DOWNLOAD_DIALOG_CONFIRM) {
-                                    onAccepted(guid);
-                                } else {
-                                    onCancel(guid, windowAndroid);
-                                }
-                            },
-                            isDangerous);
+            ModalDialogManager dialogManager =
+                    ((ModalDialogManagerHolder) activity).getModalDialogManager();
+            if (dialogManager == null) {
+                onCancel(guid, windowAndroid);
+                return;
+            }
+
+            DangerousDownloadDialog dialog = new DangerousDownloadDialog();
+            mShowingDialogs.put(guid, dialog);
+            dialog.show(
+                    activity,
+                    dialogManager,
+                    fileName,
+                    totalBytes,
+                    downloadDomain,
+                    iconId,
+                    (result) -> {
+                        mShowingDialogs.remove(guid);
+                        if (result
+                                == DangerousDownloadDialogEvent.DANGEROUS_DOWNLOAD_DIALOG_CONFIRM) {
+                            onAccepted(guid);
+                        } else {
+                            onCancel(guid, windowAndroid);
+                        }
+                    },
+                    isDangerous);
             return;
         }
 
@@ -193,7 +210,7 @@ public class DangerousDownloadDialogBridge {
 
     private void showAllPendingDialogs(Activity activity) {
         for (PendingDialog pending : new ArrayList<>(mPendingDialogs.values())) {
-            if (!mShowingDialogGuids.contains(pending.mGuid)) {
+            if (!mShowingDialogs.containsKey(pending.mGuid)) {
                 showDialogInternal(pending, activity);
             }
         }
@@ -204,41 +221,38 @@ public class DangerousDownloadDialogBridge {
                 ((ModalDialogManagerHolder) activity).getModalDialogManager();
         if (dialogManager == null) return;
 
-        mShowingDialogGuids.add(pending.mGuid);
-        new DangerousDownloadDialog()
-                .show(
-                        activity,
-                        dialogManager,
-                        pending.mFileName,
-                        pending.mTotalBytes,
-                        pending.mDownloadDomain,
-                        pending.mIconId,
-                        (result) -> {
-                            mShowingDialogGuids.remove(pending.mGuid);
-                            if (result
-                                    == DangerousDownloadDialogEvent
-                                            .DANGEROUS_DOWNLOAD_DIALOG_CONFIRM) {
-                                mPendingDialogs.remove(pending.mGuid);
-                                cleanUpListenerIfEmpty();
-                                onAccepted(pending.mGuid);
-                            } else if (result
-                                            == DangerousDownloadDialogEvent
-                                                    .DANGEROUS_DOWNLOAD_DIALOG_CANCEL
-                                    || !ChromeFeatureList.sMaliciousApkDownloadCheck.isEnabled()) {
-                                mPendingDialogs.remove(pending.mGuid);
-                                cleanUpListenerIfEmpty();
-                                onCancel(pending.mGuid, pending.mWindowAndroid);
-                            } else {
-                                Activity nextActivity =
-                                        getValidResumedActivity(pending.mWindowAndroid);
-                                if (nextActivity != null && nextActivity != activity) {
-                                    showDialogInternal(pending, nextActivity);
-                                } else {
-                                    ensureActivityStateListener();
-                                }
-                            }
-                        },
-                        pending.mIsDangerous);
+        DangerousDownloadDialog dialog = new DangerousDownloadDialog();
+        mShowingDialogs.put(pending.mGuid, dialog);
+        dialog.show(
+                activity,
+                dialogManager,
+                pending.mFileName,
+                pending.mTotalBytes,
+                pending.mDownloadDomain,
+                pending.mIconId,
+                (result) -> {
+                    mShowingDialogs.remove(pending.mGuid);
+                    if (result == DangerousDownloadDialogEvent.DANGEROUS_DOWNLOAD_DIALOG_CONFIRM) {
+                        mPendingDialogs.remove(pending.mGuid);
+                        cleanUpListenerIfEmpty();
+                        onAccepted(pending.mGuid);
+                    } else if (result
+                                    == DangerousDownloadDialogEvent.DANGEROUS_DOWNLOAD_DIALOG_CANCEL
+                            || !ChromeFeatureList.isEnabled(
+                                    ChromeFeatureList.MALICIOUS_APK_DOWNLOAD_CHECK)) {
+                        mPendingDialogs.remove(pending.mGuid);
+                        cleanUpListenerIfEmpty();
+                        onCancel(pending.mGuid, pending.mWindowAndroid);
+                    } else {
+                        Activity nextActivity = getValidResumedActivity(pending.mWindowAndroid);
+                        if (nextActivity != null && nextActivity != activity) {
+                            showDialogInternal(pending, nextActivity);
+                        } else {
+                            ensureActivityStateListener();
+                        }
+                    }
+                },
+                pending.mIsDangerous);
     }
 
     private void cleanUpListenerIfEmpty() {
@@ -249,25 +263,41 @@ public class DangerousDownloadDialogBridge {
     }
 
     @CalledByNative
+    public void dismissDialog(@JniType("std::string") String guid) {
+        mPendingDialogs.remove(guid);
+        DangerousDownloadDialog dialog = mShowingDialogs.remove(guid);
+        if (dialog != null) {
+            dialog.dismiss();
+        }
+        cleanUpListenerIfEmpty();
+    }
+
+    @CalledByNative
     private void destroy() {
-        mNativeDangerousDownloadDialogBridge = 0;
+        if (mNativeDangerousDownloadDialogBridge != null) {
+            mNativeDangerousDownloadDialogBridge.release();
+            mNativeDangerousDownloadDialogBridge = null;
+        }
         if (mActivityStateListener != null) {
             ApplicationStatus.unregisterActivityStateListener(mActivityStateListener);
             mActivityStateListener = null;
         }
         mPendingDialogs.clear();
-        mShowingDialogGuids.clear();
+        for (DangerousDownloadDialog dialog : new ArrayList<>(mShowingDialogs.values())) {
+            dialog.dismiss();
+        }
+        mShowingDialogs.clear();
     }
 
     private void onAccepted(String guid) {
-        if (mNativeDangerousDownloadDialogBridge != 0) {
+        if (mNativeDangerousDownloadDialogBridge != null) {
             DangerousDownloadDialogBridgeJni.get()
                     .accepted(mNativeDangerousDownloadDialogBridge, guid);
         }
     }
 
     private void onCancel(String guid, @Nullable WindowAndroid windowAndroid) {
-        if (mNativeDangerousDownloadDialogBridge != 0) {
+        if (mNativeDangerousDownloadDialogBridge != null) {
             DangerousDownloadDialogBridgeJni.get()
                     .cancelled(mNativeDangerousDownloadDialogBridge, guid);
         }
@@ -279,9 +309,11 @@ public class DangerousDownloadDialogBridge {
     @NativeMethods
     interface Natives {
         void accepted(
-                long nativeDangerousDownloadDialogBridge, @JniType("std::string") String guid);
+                JniPtr<NativeDangerousDownloadDialogBridge> self,
+                @JniType("std::string") String guid);
 
         void cancelled(
-                long nativeDangerousDownloadDialogBridge, @JniType("std::string") String guid);
+                JniPtr<NativeDangerousDownloadDialogBridge> self,
+                @JniType("std::string") String guid);
     }
 }

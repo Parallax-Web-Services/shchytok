@@ -63,6 +63,11 @@ void ExtensionsBrowserClient::AddAPIProvider(
 
 void ExtensionsBrowserClient::StartTearDown() {}
 
+bool ExtensionsBrowserClient::IsolatedModeReplacesIncognito(
+    content::BrowserContext* context) const {
+  return false;
+}
+
 scoped_refptr<update_client::UpdateClient>
 ExtensionsBrowserClient::CreateUpdateClient(
     scoped_refptr<update_client::Configurator> configurator) {
@@ -414,6 +419,20 @@ ExtensionsBrowserClient::CreateInstallPromptForNativeWindow(
 gfx::NativeWindow ExtensionsBrowserClient::GetNativeWindowForFunction(
     ExtensionFunction& function) {
   return gfx::NativeWindow();
+}
+
+bool ExtensionsBrowserClient::IsLazyKeyedServiceInstantiationEnabled() const {
+  return false;
+}
+
+bool ExtensionsBrowserClient::
+    IsLazySocketAndUsbKeyedServiceInstantiationEnabled() const {
+  return false;
+}
+
+bool ExtensionsBrowserClient::
+    IsLazyChromeOSResourceKeyedServiceInstantiationEnabled() const {
+  return false;
 }
 
 }  // namespace extensions

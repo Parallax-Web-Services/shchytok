@@ -7,9 +7,11 @@
 #include "base/memory/raw_ptr.h"
 #include "base/strings/stringprintf.h"
 #include "base/test/bind.h"
+#include "base/test/test_future.h"
 #include "build/build_config.h"
-#include "chrome/browser/extensions/api/cookies/cookies_api.h"
 #include "chrome/browser/extensions/extension_apitest.h"
+#include "chrome/browser/extensions/extension_management_test_util.h"
+#include "chrome/browser/extensions/extension_with_management_policy_apitest.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_destroyer.h"
 #include "components/content_settings/core/common/content_settings.h"
@@ -19,6 +21,8 @@
 #include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
+#include "extensions/browser/api/cookies/cookies_api.h"
+#include "extensions/browser/api/extensions_api_client.h"
 #include "extensions/browser/api_test_utils.h"
 #include "extensions/browser/extension_api_frame_id_map.h"
 #include "extensions/browser/extension_registry_observer.h"
@@ -27,6 +31,8 @@
 #include "extensions/test/extension_test_message_listener.h"
 #include "extensions/test/test_extension_dir.h"
 #include "mojo/public/cpp/bindings/remote.h"
+#include "net/cookies/canonical_cookie.h"
+#include "net/cookies/cookie_options.h"
 #include "net/dns/mock_host_resolver.h"
 #include "net/test/embedded_test_server/default_handlers.h"
 #include "services/network/public/mojom/cookie_manager.mojom.h"
@@ -337,11 +343,22 @@ IN_PROC_BROWSER_TEST_P(CookiesApiTest, TestGetPartitionKeyContextIsolation) {
 }
 
 IN_PROC_BROWSER_TEST_F(ExtensionApiTest, OTRReceiverMojoConnectionError) {
-  // Test that simulates a mojo connection error with an existing OTR profile.
-  // This test verifies that the fix for crbug.com/472076020 works correctly:
-  // when MaybeStartListening() is called after a connection error, it should
-  // not try to add an observation for the OTR profile again because
-  // OnOffTheRecordProfileCreated() already added it.
+  // This test replays the scenario from crbug.com/472076020: an OTR profile
+  // already exists when a mojo connection error triggers
+  // MaybeStartListening(). The original bug was that MaybeStartListening()
+  // would try to add an observation for the OTR profile again, even though
+  // OnOffTheRecordProfileCreated() had already added it.
+  //
+  // Since the OTR-profile observation moved out of CookiesEventRouter into
+  // ChromeBrowserContextLifetimeTracker (reached via
+  // ExtensionsBrowserClient::GetBrowserContextLifetimeTracker()),
+  // MaybeStartListening() no longer touches that observation at all on
+  // reconnect, so this test can't exercise a double-add of it directly.
+  // That invariant is instead guarded by the DCHECK in
+  // ChromeBrowserContextLifetimeTracker::StartObserving(), which would catch
+  // a future regression that reintroduces a call from the reconnect path
+  // back into StartObserving(). This test's own assertions below only cover
+  // that the mojo receiver itself recovers from the connection error.
 
   // First, install an extension with cookie permissions to trigger
   // CookiesEventRouter creation.
@@ -381,23 +398,20 @@ IN_PROC_BROWSER_TEST_F(ExtensionApiTest, OTRReceiverMojoConnectionError) {
       cookies_api->GetCookiesEventRouterForTesting();
   ASSERT_TRUE(event_router);
 
-  // Create an OTR profile. This should trigger OnOffTheRecordProfileCreated()
-  // which starts observing the OTR profile and binds the OTR mojo receiver.
+  // Create an OTR profile. This should trigger the tracker's
+  // OnRelatedOffTheRecordBrowserContextCreated() notification, which starts
+  // observing the OTR profile and binds the OTR mojo receiver.
   Profile* otr_profile =
       profile()->GetPrimaryOTRProfile(/*create_if_needed=*/true);
   mojo::Receiver<network::mojom::CookieChangeListener>& otr_receiver =
       event_router->otr_receiver_;
-  const base::ScopedObservation<Profile, ProfileObserver>&
-      otr_profile_observation = event_router->otr_profile_observation_;
   ASSERT_TRUE(otr_profile);
-  EXPECT_TRUE(otr_profile_observation.IsObservingSource(otr_profile));
   EXPECT_TRUE(otr_receiver.is_bound());
 
   // Simulate a mojo connection error and verify that the OTR receiver is
-  // re-bound and the observation is still active.
+  // re-bound.
   event_router->OnConnectionError(&otr_receiver);
   EXPECT_TRUE(otr_receiver.is_bound());
-  EXPECT_TRUE(otr_profile_observation.IsObservingSource(otr_profile));
 }
 
 class CookiesCrashApiTest : public ExtensionApiTest {
@@ -513,6 +527,70 @@ IN_PROC_BROWSER_TEST_F(CookiesCrashApiTest, CookiesRemoveNetworkServiceCrash) {
       chrome.test.sendMessage('api_called');
     });
   )");
+}
+
+using CookiesPolicyApiTest = ExtensionApiTestWithManagementPolicy;
+
+// Tests that cookies.onChanged is not dispatched for hosts blocked by the
+// ExtensionSettings `runtime_blocked_hosts` policy. The cookies API functions
+// already reject such hosts. Regression test for https://crbug.com/517094892.
+IN_PROC_BROWSER_TEST_F(CookiesPolicyApiTest,
+                       OnChangedRespectsPolicyBlockedHosts) {
+  {
+    ExtensionManagementPolicyUpdater pref(&policy_provider_);
+    pref.AddPolicyBlockedHost("*", "*://blocked.example");
+  }
+
+  static constexpr char kManifest[] = R"({
+    "name": "Cookies policy test",
+    "version": "1.0",
+    "manifest_version": 3,
+    "permissions": ["cookies"],
+    "host_permissions": ["<all_urls>"],
+    "background": {"service_worker": "background.js"}
+  })";
+  static constexpr char kBackgroundJs[] = R"(
+    chrome.cookies.onChanged.addListener((changeInfo) => {
+      chrome.test.sendMessage('changed:' + changeInfo.cookie.domain);
+    });
+    chrome.test.sendMessage('ready');
+  )";
+
+  TestExtensionDir test_dir;
+  test_dir.WriteManifest(kManifest);
+  test_dir.WriteFile(FILE_PATH_LITERAL("background.js"), kBackgroundJs);
+
+  ExtensionTestMessageListener ready_listener("ready");
+  ASSERT_TRUE(LoadExtension(test_dir.UnpackedPath()));
+  ASSERT_TRUE(ready_listener.WaitUntilSatisfied());
+
+  ExtensionTestMessageListener blocked_listener("changed:blocked.example");
+  ExtensionTestMessageListener allowed_listener("changed:allowed.example");
+
+  auto set_cookie = [this](const GURL& url) {
+    std::unique_ptr<net::CanonicalCookie> cookie = net::CanonicalCookie::Create(
+        url, "sid=secret; Path=/; HttpOnly", base::Time::Now(),
+        /*server_time=*/std::nullopt, /*cookie_partition_key=*/std::nullopt,
+        net::CookieSourceType::kOther, /*status=*/nullptr);
+    ASSERT_TRUE(cookie);
+    base::test::TestFuture<net::CookieAccessResult> future;
+    profile()
+        ->GetDefaultStoragePartition()
+        ->GetCookieManagerForBrowserProcess()
+        ->SetCanonicalCookie(*cookie, url,
+                             net::CookieOptions::MakeAllInclusive(),
+                             future.GetCallback());
+    EXPECT_TRUE(future.Take().status.IsInclude());
+  };
+
+  // Cookie changes reach the extension in the order they happen, so once the
+  // event for the allowed host has arrived, the event for the blocked host
+  // would have arrived too if it had leaked.
+  set_cookie(GURL("http://blocked.example/"));
+  set_cookie(GURL("http://allowed.example/"));
+
+  EXPECT_TRUE(allowed_listener.WaitUntilSatisfied());
+  EXPECT_FALSE(blocked_listener.was_satisfied());
 }
 
 }  // namespace extensions

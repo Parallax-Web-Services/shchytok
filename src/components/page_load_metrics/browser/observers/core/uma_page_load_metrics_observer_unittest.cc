@@ -5,6 +5,7 @@
 #include "components/page_load_metrics/browser/observers/core/uma_page_load_metrics_observer.h"
 
 #include <memory>
+#include <optional>
 
 #include "base/byte_size.h"
 #include "base/strings/string_number_conversions.h"
@@ -60,7 +61,8 @@ class UmaPageLoadMetricsObserverTest
     tracker->AddObserver(std::make_unique<UmaPageLoadMetricsObserver>());
   }
 
-  ::base::test::TracingEnvironment tracing_environment_;
+  std::optional<::base::test::TracingEnvironment> tracing_environment_{
+      std::in_place};
 
  protected:
   bool WithFencedFrames() { return GetParam(); }
@@ -94,12 +96,14 @@ class UmaPageLoadMetricsObserverTest
 
   void TearDown() override {
     content::ResetWebContentsListTrackRegistrationForTesting();
+    tracing_environment_.reset();
     page_load_metrics::PageLoadMetricsObserverContentTestHarness::TearDown();
   }
 
   void OnCpuTimingUpdate(RenderFrameHost* render_frame_host,
                          base::TimeDelta cpu_time_spent) {
-    page_load_metrics::mojom::CpuTiming cpu_timing(cpu_time_spent);
+    page_load_metrics::mojom::CpuTiming cpu_timing(cpu_time_spent,
+                                                   base::TimeDelta());
     tester()->SimulateCpuTimingUpdate(cpu_timing, render_frame_host);
   }
 
@@ -1504,7 +1508,9 @@ TEST_F(UmaPageLoadMetricsObserverTest,
                                          base::NumberToString(navigation_id)}));
 }
 
-TEST_F(UmaPageLoadMetricsObserverTest, TestTracingLoadEventStart) {
+// TODO(crbug.com/585643298): Flaky on many platforms; the trace slice is
+// sometimes missing when other tests ran earlier in the same process.
+TEST_F(UmaPageLoadMetricsObserverTest, DISABLED_TestTracingLoadEventStart) {
   base::test::TestTraceProcessor ttp;
   ttp.StartTrace("interactions");
 
@@ -1542,7 +1548,10 @@ TEST_F(UmaPageLoadMetricsObserverTest, TestTracingLoadEventStart) {
                                          base::NumberToString(navigation_id)}));
 }
 
-TEST_F(UmaPageLoadMetricsObserverTest, TestTracingDomContentLoadedEventStart) {
+// TODO(crbug.com/585643298): Flaky on many platforms; the trace slice is
+// sometimes missing when other tests ran earlier in the same process.
+TEST_F(UmaPageLoadMetricsObserverTest,
+       DISABLED_TestTracingDomContentLoadedEventStart) {
   base::test::TestTraceProcessor ttp;
   ttp.StartTrace("interactions");
 

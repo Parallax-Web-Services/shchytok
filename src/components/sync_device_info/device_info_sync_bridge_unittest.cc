@@ -10,6 +10,8 @@
 #include <set>
 #include <utility>
 
+#include "base/check.h"
+#include "base/containers/flat_set.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/logging.h"
@@ -59,11 +61,13 @@ using base::test::EqualsProto;
 using sync_pb::DataTypeState;
 using sync_pb::DeviceInfoSpecifics;
 using sync_pb::EntitySpecifics;
+using sync_pb::FeatureSpecificFields;
 using testing::_;
 using testing::AllOf;
 using testing::Contains;
+using testing::ElementsAre;
+using testing::ExplainMatchResult;
 using testing::Field;
-using testing::InvokeWithoutArgs;
 using testing::IsEmpty;
 using testing::IsNull;
 using testing::Matcher;
@@ -153,9 +157,6 @@ MATCHER_P(ModelEqualsSpecifics, expected_specifics, "") {
              arg.signin_scoped_device_id() &&
          expected_specifics.model() == arg.model_name() &&
          expected_specifics.manufacturer() == arg.manufacturer_name() &&
-         expected_specifics.feature_fields()
-                 .send_tab_to_self_receiving_enabled() ==
-             arg.send_tab_to_self_receiving_enabled() &&
          ToDeviceInfoSendTabReceivingType(
              expected_specifics.feature_fields()
                  .send_tab_to_self_receiving_type()) ==
@@ -178,6 +179,13 @@ MATCHER_P(ModelEqualsSpecifics, expected_specifics, "") {
           expected_specifics.feature_fields()
                   .glic_experimental_triggering_version() ==
               *arg.glic_experimental_triggering_version()) &&
+         base::flat_set<std::string>(
+             expected_specifics.feature_fields()
+                 .glic_experimental_triggering_capabilities()
+                 .begin(),
+             expected_specifics.feature_fields()
+                 .glic_experimental_triggering_capabilities()
+                 .end()) == arg.glic_experimental_triggering_capabilities() &&
          expected_specifics.has_android_os_build_fingerprint_prefix() ==
              arg.android_os_build_fingerprint_prefix().has_value() &&
          (!arg.android_os_build_fingerprint_prefix().has_value() ||
@@ -191,12 +199,15 @@ MATCHER_P(ModelEqualsSpecifics, expected_specifics, "") {
          expected_specifics.personal_context_fields()
                  .serialized_tink_keyset() ==
              (arg.personal_context_info().has_value()
-                  ? std::string(
-                        arg.personal_context_info()
-                            ->serialized_tink_keyset.begin(),
-                        arg.personal_context_info()
-                            ->serialized_tink_keyset.end())
-                  : "");
+                  ? std::string(arg.personal_context_info()
+                                    ->serialized_tink_keyset.begin(),
+                                arg.personal_context_info()
+                                    ->serialized_tink_keyset.end())
+                  : "") &&
+         expected_specifics.personal_context_fields().eligible_for_spii() ==
+             (arg.personal_context_info().has_value()
+                  ? arg.personal_context_info()->eligible_for_spii
+                  : false);
 }
 
 Matcher<std::unique_ptr<EntityData>> HasSpecifics(
@@ -242,6 +253,18 @@ MATCHER(HasAnyInterestedDataTypes, "") {
     return false;
   }
   return true;
+}
+
+MATCHER_P(HasSendTabToSelfReceivingEnabled, expected_enabled, "") {
+  const FeatureSpecificFields& feature_fields =
+      arg.device_info().feature_fields();
+  if (!feature_fields.has_send_tab_to_self_receiving_enabled()) {
+    *result_listener << "which does not set send_tab_to_self_receiving_enabled";
+    return false;
+  }
+  return ExplainMatchResult(expected_enabled,
+                            feature_fields.send_tab_to_self_receiving_enabled(),
+                            result_listener);
 }
 
 std::string CacheGuidForSuffix(int suffix) {
@@ -468,12 +491,10 @@ class TestLocalDeviceInfoProvider : public MutableLocalDeviceInfoProvider {
             SharingEnabledFeaturesForSuffix(kLocalSuffix))};
     local_device_info_ = std::make_unique<DeviceInfo>(
         cache_guid, session_name, ChromeVersionForSuffix(kLocalSuffix),
-        SyncUserAgentForSuffix(kLocalSuffix), kLocalDeviceType, kLocalDeviceOS,
+        sync_user_agent_, kLocalDeviceType, kLocalDeviceOS,
         kLocalDeviceFormFactor, SigninScopedDeviceIdForSuffix(kLocalSuffix),
         manufacturer_name, model_name, server_determined_model_name,
         full_hardware_class, base::Time(), DeviceInfoUtil::GetPulseInterval(),
-        /*send_tab_to_self_receiving_enabled=*/
-        true,
         /*send_tab_to_self_receiving_type=*/
         DeviceInfo::SendTabReceivingType::kChromeOrUnspecified,
         DeviceInfo::SharingInfo(
@@ -492,7 +513,8 @@ class TestLocalDeviceInfoProvider : public MutableLocalDeviceInfoProvider {
         glic_experimental_triggering_state,
         /*glic_experimental_triggering_version=*/
         glic_experimental_triggering_version,
-        android_os_build_fingerprint_prefix,
+        /*glic_experimental_triggering_capabilities=*/
+        base::flat_set<std::string>(), android_os_build_fingerprint_prefix,
         personal_context_info_);
   }
 
@@ -567,8 +589,14 @@ class TestLocalDeviceInfoProvider : public MutableLocalDeviceInfoProvider {
     personal_context_info_ = personal_context_info;
   }
 
+  void set_sync_user_agent(std::string sync_user_agent) {
+    CHECK(!local_device_info_);
+    sync_user_agent_ = std::move(sync_user_agent);
+  }
+
  private:
   std::unique_ptr<DeviceInfo> local_device_info_;
+  std::string sync_user_agent_ = SyncUserAgentForSuffix(kLocalSuffix);
   std::optional<std::string> fcm_registration_token_;
   std::optional<DataTypeSet> interested_data_types_;
   std::optional<DeviceInfo::PhoneAsASecurityKeyInfo> paask_info_;
@@ -645,8 +673,9 @@ class DeviceInfoSyncBridgeTest : public testing::Test,
   void WaitForReadyToSync() {
     ON_CALL(*processor(), IsTrackingMetadata).WillByDefault(Return(true));
     base::RunLoop run_loop;
-    EXPECT_CALL(*processor(), ModelReadyToSync)
-        .WillOnce(InvokeWithoutArgs([&run_loop]() { run_loop.Quit(); }));
+    EXPECT_CALL(*processor(), ModelReadyToSync).WillOnce([&run_loop]() {
+      run_loop.Quit();
+    });
     run_loop.Run();
   }
 
@@ -860,7 +889,7 @@ TEST_F(DeviceInfoSyncBridgeTest, TestWithLocalDataAndMetadata) {
   InitializeAndPump();
 
   EXPECT_EQ(1u, bridge()->GetAllDeviceInfo().size());
-  EXPECT_THAT(*bridge()->GetDeviceInfo(local_specifics.cache_guid()),
+  EXPECT_THAT(*bridge()->GetChromeDeviceInfo(local_specifics.cache_guid()),
               ModelEqualsSpecifics(local_specifics));
   EXPECT_TRUE(bridge()->IsPulseTimerRunningForTest());
 }
@@ -877,9 +906,9 @@ TEST_F(DeviceInfoSyncBridgeTest, TestWithMultipleLocalDataAndMetadata) {
   InitializeAndPump();
 
   EXPECT_EQ(2u, bridge()->GetAllDeviceInfo().size());
-  EXPECT_THAT(*bridge()->GetDeviceInfo(local_specifics.cache_guid()),
+  EXPECT_THAT(*bridge()->GetChromeDeviceInfo(local_specifics.cache_guid()),
               ModelEqualsSpecifics(local_specifics));
-  EXPECT_THAT(*bridge()->GetDeviceInfo(remote_specifics.cache_guid()),
+  EXPECT_THAT(*bridge()->GetChromeDeviceInfo(remote_specifics.cache_guid()),
               ModelEqualsSpecifics(remote_specifics));
 }
 
@@ -994,7 +1023,8 @@ TEST_F(DeviceInfoSyncBridgeTest, ApplyIncrementalSyncChangesInMemory) {
       bridge()->CreateMetadataChangeList(), EntityAddList({specifics}));
 
   EXPECT_FALSE(error_on_add);
-  const DeviceInfo* info = bridge()->GetDeviceInfo(specifics.cache_guid());
+  const DeviceInfo* info =
+      bridge()->GetChromeDeviceInfo(specifics.cache_guid());
   ASSERT_TRUE(info);
   EXPECT_THAT(*info, ModelEqualsSpecifics(specifics));
   EXPECT_EQ(2, change_count());
@@ -1006,7 +1036,7 @@ TEST_F(DeviceInfoSyncBridgeTest, ApplyIncrementalSyncChangesInMemory) {
       bridge()->CreateMetadataChangeList(), std::move(entity_change_list));
 
   EXPECT_FALSE(error_on_delete);
-  EXPECT_FALSE(bridge()->GetDeviceInfo(specifics.cache_guid()));
+  EXPECT_FALSE(bridge()->GetChromeDeviceInfo(specifics.cache_guid()));
   EXPECT_EQ(3, change_count());
 }
 
@@ -1030,7 +1060,8 @@ TEST_F(DeviceInfoSyncBridgeTest, ApplyIncrementalSyncChangesStore) {
                                 /*entities=*/IsEmpty())));
   RestartBridge();
 
-  const DeviceInfo* info = bridge()->GetDeviceInfo(specifics.cache_guid());
+  const DeviceInfo* info =
+      bridge()->GetChromeDeviceInfo(specifics.cache_guid());
   ASSERT_TRUE(info);
   EXPECT_THAT(*info, ModelEqualsSpecifics(specifics));
 }
@@ -1039,8 +1070,8 @@ TEST_F(DeviceInfoSyncBridgeTest, ApplyIncrementalSyncChangesWithLocalGuid) {
   InitializeAndMergeInitialData(SyncMode::kFull);
   ASSERT_EQ(1, change_count());
 
-  ASSERT_TRUE(
-      bridge()->GetDeviceInfo(local_device()->GetLocalDeviceInfo()->guid()));
+  ASSERT_TRUE(bridge()->GetChromeDeviceInfo(
+      local_device()->GetLocalDeviceInfo()->guid()));
   ASSERT_EQ(1, change_count());
 
   // The bridge should ignore updates using this specifics because its guid will
@@ -1324,7 +1355,7 @@ TEST_F(DeviceInfoSyncBridgeTest,
   ASSERT_THAT(bridge()->GetAllDeviceInfo(), SizeIs(2));
   ASSERT_EQ(DeviceCountMap({{kLocalDeviceFormFactor, 2}}),
             bridge()->CountActiveDevicesByType());
-  ASSERT_THAT(bridge()->GetDeviceInfo(CacheGuidForSuffix(1)), NotNull());
+  ASSERT_THAT(bridge()->GetChromeDeviceInfo(CacheGuidForSuffix(1)), NotNull());
 
   // If the Chrome version is not present, it should not be exposed as Chrome
   // device.
@@ -1339,7 +1370,7 @@ TEST_F(DeviceInfoSyncBridgeTest,
               Not(Contains(Pointee(HasCacheGuid(CacheGuidForSuffix(2))))));
   EXPECT_EQ(DeviceCountMap({{kLocalDeviceFormFactor, 2}}),
             bridge()->CountActiveDevicesByType());
-  EXPECT_THAT(bridge()->GetDeviceInfo(CacheGuidForSuffix(2)), IsNull());
+  EXPECT_THAT(bridge()->GetChromeDeviceInfo(CacheGuidForSuffix(2)), IsNull());
 
   // If only the non-legacy field is present, the device should still be exposed
   // in DeviceInfoTracker.
@@ -1353,7 +1384,7 @@ TEST_F(DeviceInfoSyncBridgeTest,
   EXPECT_THAT(bridge()->GetAllChromeDeviceInfo(), SizeIs(3));
   EXPECT_EQ(DeviceCountMap({{kLocalDeviceFormFactor, 3}}),
             bridge()->CountActiveDevicesByType());
-  EXPECT_THAT(bridge()->GetDeviceInfo(CacheGuidForSuffix(3)), NotNull());
+  EXPECT_THAT(bridge()->GetChromeDeviceInfo(CacheGuidForSuffix(3)), NotNull());
 }
 
 // Tests that local device info is pulsed when requested in full sync mode.
@@ -1828,11 +1859,13 @@ TEST_F(DeviceInfoSyncBridgeTest, ShouldDeriveOsFromDeviceType) {
   InitializeAndPump();
 
   // Test LINUX desktop device info.
-  EXPECT_EQ(bridge()->GetDeviceInfo(local_specifics.cache_guid())->os_type(),
-            kLocalDeviceOS);
-  EXPECT_THAT(
-      bridge()->GetDeviceInfo(local_specifics.cache_guid())->form_factor(),
-      kLocalDeviceFormFactor);
+  EXPECT_EQ(
+      bridge()->GetChromeDeviceInfo(local_specifics.cache_guid())->os_type(),
+      kLocalDeviceOS);
+  EXPECT_THAT(bridge()
+                  ->GetChromeDeviceInfo(local_specifics.cache_guid())
+                  ->form_factor(),
+              kLocalDeviceFormFactor);
 
   // Test Android phone device info.
   {
@@ -1841,11 +1874,12 @@ TEST_F(DeviceInfoSyncBridgeTest, ShouldDeriveOsFromDeviceType) {
     bridge()->ApplyIncrementalSyncChanges(bridge()->CreateMetadataChangeList(),
                                           EntityAddList({remote_specifics}));
     EXPECT_THAT(
-        bridge()->GetDeviceInfo(remote_specifics.cache_guid())->os_type(),
+        bridge()->GetChromeDeviceInfo(remote_specifics.cache_guid())->os_type(),
         DeviceInfo::OsType::kAndroid);
-    EXPECT_THAT(
-        bridge()->GetDeviceInfo(remote_specifics.cache_guid())->form_factor(),
-        DeviceInfo::FormFactor::kPhone);
+    EXPECT_THAT(bridge()
+                    ->GetChromeDeviceInfo(remote_specifics.cache_guid())
+                    ->form_factor(),
+                DeviceInfo::FormFactor::kPhone);
   }
 
   // Test IOS phone device info specifying the manufacturer.
@@ -1856,11 +1890,12 @@ TEST_F(DeviceInfoSyncBridgeTest, ShouldDeriveOsFromDeviceType) {
     bridge()->ApplyIncrementalSyncChanges(bridge()->CreateMetadataChangeList(),
                                           EntityAddList({remote_specifics}));
     EXPECT_THAT(
-        bridge()->GetDeviceInfo(remote_specifics.cache_guid())->os_type(),
+        bridge()->GetChromeDeviceInfo(remote_specifics.cache_guid())->os_type(),
         DeviceInfo::OsType::kIOS);
-    EXPECT_THAT(
-        bridge()->GetDeviceInfo(remote_specifics.cache_guid())->form_factor(),
-        DeviceInfo::FormFactor::kPhone);
+    EXPECT_THAT(bridge()
+                    ->GetChromeDeviceInfo(remote_specifics.cache_guid())
+                    ->form_factor(),
+                DeviceInfo::FormFactor::kPhone);
   }
 }
 
@@ -1878,6 +1913,9 @@ TEST_F(DeviceInfoSyncBridgeTest, SendLocalDataTransportOnly) {
   EXPECT_EQ(2, change_count());
 }
 
+// Tests that on Android, the local device's build fingerprint prefix is derived
+// and persisted to `DeviceInfoSpecifics`, whereas on other platforms it remains
+// unset.
 TEST_F(DeviceInfoSyncBridgeTest, ShouldDeriveAndroidBuildFingerprintPrefix) {
   InitializeAndMergeInitialData(SyncMode::kFull);
 
@@ -1890,9 +1928,14 @@ TEST_F(DeviceInfoSyncBridgeTest, ShouldDeriveAndroidBuildFingerprintPrefix) {
       DeriveAndroidBuildFingerprintPrefixForTesting(real_fingerprint);
   EXPECT_EQ(local_device_info->android_os_build_fingerprint_prefix(),
             expected_prefix);
+  EXPECT_EQ(ReadAllFromStore()[local_device_info->guid()]
+                .android_os_build_fingerprint_prefix(),
+            expected_prefix);
 #else
   EXPECT_EQ(local_device_info->android_os_build_fingerprint_prefix(),
             std::nullopt);
+  EXPECT_FALSE(ReadAllFromStore()[local_device_info->guid()]
+                   .has_android_os_build_fingerprint_prefix());
 #endif
 }
 
@@ -1920,7 +1963,8 @@ TEST_F(DeviceInfoSyncBridgeTest,
       bridge()->CreateMetadataChangeList(), EntityAddList({specifics}));
 
   EXPECT_FALSE(error_on_add);
-  const DeviceInfo* info = bridge()->GetDeviceInfo(specifics.cache_guid());
+  const DeviceInfo* info =
+      bridge()->GetChromeDeviceInfo(specifics.cache_guid());
   ASSERT_TRUE(info);
   EXPECT_THAT(*info, ModelEqualsSpecifics(specifics));
   EXPECT_EQ(kServerDeterminedModelName,
@@ -1935,18 +1979,21 @@ TEST_F(DeviceInfoSyncBridgeTest,
   const std::vector<uint8_t> kSerializedKeyset = {1, 2, 3, 4, 5};
   specifics.mutable_personal_context_fields()->set_serialized_tink_keyset(
       kSerializedKeyset.data(), kSerializedKeyset.size());
+  specifics.mutable_personal_context_fields()->set_eligible_for_spii(true);
 
   std::optional<ModelError> error_on_add =
       bridge()->ApplyIncrementalSyncChanges(
           bridge()->CreateMetadataChangeList(), EntityAddList({specifics}));
 
   ASSERT_FALSE(error_on_add);
-  const DeviceInfo* info = bridge()->GetDeviceInfo(specifics.cache_guid());
+  const DeviceInfo* info =
+      bridge()->GetChromeDeviceInfo(specifics.cache_guid());
   ASSERT_TRUE(info);
   EXPECT_THAT(*info, ModelEqualsSpecifics(specifics));
   ASSERT_TRUE(info->personal_context_info().has_value());
   EXPECT_EQ(info->personal_context_info()->serialized_tink_keyset,
             kSerializedKeyset);
+  EXPECT_TRUE(info->personal_context_info()->eligible_for_spii);
 }
 
 TEST_F(DeviceInfoSyncBridgeTest, CommitLocalPersonalContextInfo) {
@@ -1954,22 +2001,22 @@ TEST_F(DeviceInfoSyncBridgeTest, CommitLocalPersonalContextInfo) {
   const std::vector<uint8_t> kSerializedKeyset = {1, 2, 3, 4, 5};
 
   InitializeAndPump();
-  local_device()->UpdatePersonalContextInfo(
-      DeviceInfo::PersonalContextInfo{
-          .serialized_tink_keyset = kSerializedKeyset});
+  local_device()->UpdatePersonalContextInfo(DeviceInfo::PersonalContextInfo{
+      .serialized_tink_keyset = kSerializedKeyset, .eligible_for_spii = true});
 
   EXPECT_CALL(
       *processor(),
       Put(kLocalGuid,
           HasSpecifics(Property(
               &sync_pb::EntitySpecifics::device_info,
-              Property(
-                  &DeviceInfoSpecifics::personal_context_fields,
-                  Property(
-                      &sync_pb::PersonalContextSpecificFields::
-                          serialized_tink_keyset,
-                      std::string(kSerializedKeyset.begin(),
-                                  kSerializedKeyset.end()))))),
+              Property(&DeviceInfoSpecifics::personal_context_fields,
+                       AllOf(Property(&sync_pb::PersonalContextSpecificFields::
+                                          serialized_tink_keyset,
+                                      std::string(kSerializedKeyset.begin(),
+                                                  kSerializedKeyset.end())),
+                             Property(&sync_pb::PersonalContextSpecificFields::
+                                          eligible_for_spii,
+                                      true))))),
           _));
 
   EnableSyncAndMergeInitialData(SyncMode::kFull);
@@ -1983,6 +2030,10 @@ TEST_F(DeviceInfoSyncBridgeTest, CommitLocalPersonalContextInfo) {
                 ->personal_context_info()
                 ->serialized_tink_keyset,
             kSerializedKeyset);
+  EXPECT_TRUE(local_device()
+                  ->GetLocalDeviceInfo()
+                  ->personal_context_info()
+                  ->eligible_for_spii);
 }
 
 TEST_F(DeviceInfoSyncBridgeTest, GetDataForCommitWithPersonalContextFields) {
@@ -1999,6 +2050,194 @@ TEST_F(DeviceInfoSyncBridgeTest, GetDataForCommitWithPersonalContextFields) {
   EXPECT_THAT(GetDataForCommit({specifics.cache_guid()}),
               UnorderedElementsAre(
                   Pair(specifics.cache_guid(), HasDeviceInfo(specifics))));
+}
+
+// Verifies that `iGSA` (`//ios/web_view`) entities are excluded from
+// `GetAllChromeDeviceInfo()`, `GetChromeDeviceInfo()`, and
+// `CountActiveDevicesByType()` regardless of which `chrome_version` fields are
+// populated, while remaining in `GetAllDeviceInfo()` and keeping non-prefix or
+// lowercase user agents as Chrome clients.
+TEST_F(DeviceInfoSyncBridgeTest, ExcludesIgsaClientsFromChromeDeviceTracker) {
+  InitializeAndMergeInitialData(SyncMode::kFull);
+
+  // Use overlapping entity timestamps so active Chrome devices are not
+  // deduplicated as the same physical device in `CountActiveDevicesByType()`.
+  ON_CALL(*processor(), GetEntityCreationTime)
+      .WillByDefault(Return(base::Time::Now() - base::Minutes(1)));
+  ON_CALL(*processor(), GetEntityModificationTime)
+      .WillByDefault(Return(base::Time::Now()));
+
+  // Case 1: `iGSA` iPhone with legacy `chrome_version` only.
+  DeviceInfoSpecifics igsa_legacy_phone = CreateSpecifics(1);
+  igsa_legacy_phone.clear_chrome_version_info();
+  igsa_legacy_phone.set_chrome_version("158.0.8127.86");
+  igsa_legacy_phone.set_os_type(sync_pb::SyncEnums::OS_TYPE_IOS);
+  igsa_legacy_phone.set_device_form_factor(
+      sync_pb::SyncEnums::DEVICE_FORM_FACTOR_PHONE);
+  igsa_legacy_phone.set_sync_user_agent(
+      "iGSA IOS-PHONE 158.0.8127.86 (0000000000000000-stable)");
+
+  // Case 2: `iGSA` iPad with `chrome_version_info` only.
+  DeviceInfoSpecifics igsa_modern_tablet = CreateSpecifics(2);
+  igsa_modern_tablet.clear_chrome_version();
+  igsa_modern_tablet.mutable_chrome_version_info()->set_version_number(
+      "158.0.8127.86");
+  igsa_modern_tablet.set_os_type(sync_pb::SyncEnums::OS_TYPE_IOS);
+  igsa_modern_tablet.set_device_form_factor(
+      sync_pb::SyncEnums::DEVICE_FORM_FACTOR_TABLET);
+  igsa_modern_tablet.set_sync_user_agent(
+      "iGSA IOS-TABLET 158.0.8127.86 (0000000000000000-stable)");
+
+  // Case 3: `iGSA` iPhone with both `chrome_version` and `chrome_version_info`
+  // populated, matching `MakeLocalDeviceSpecifics()`.
+  DeviceInfoSpecifics igsa_both_versions = CreateSpecifics(3);
+  igsa_both_versions.set_chrome_version("158.0.8127.86");
+  igsa_both_versions.mutable_chrome_version_info()->set_version_number(
+      "158.0.8127.86");
+  igsa_both_versions.set_os_type(sync_pb::SyncEnums::OS_TYPE_IOS);
+  igsa_both_versions.set_device_form_factor(
+      sync_pb::SyncEnums::DEVICE_FORM_FACTOR_PHONE);
+  igsa_both_versions.set_sync_user_agent(
+      "iGSA IOS-PHONE 158.0.8127.86 (0000000000000000-stable)");
+
+  // Case 4: Real Chrome on iOS, plus user agents where `"iGSA"` is not a
+  // case-sensitive prefix, remain classified as Chrome clients.
+  DeviceInfoSpecifics ios_chrome_phone = CreateSpecifics(4);
+  ios_chrome_phone.set_os_type(sync_pb::SyncEnums::OS_TYPE_IOS);
+  ios_chrome_phone.set_device_form_factor(
+      sync_pb::SyncEnums::DEVICE_FORM_FACTOR_PHONE);
+  ios_chrome_phone.set_sync_user_agent(
+      "Chrome IOS-PHONE 158.0.8127.86 (0000000000000000-stable)");
+
+  DeviceInfoSpecifics non_prefix_igsa = CreateSpecifics(5);
+  non_prefix_igsa.set_sync_user_agent("Mozilla/5.0 iGSA");
+
+  DeviceInfoSpecifics lowercase_igsa = CreateSpecifics(6);
+  lowercase_igsa.set_sync_user_agent("igsa IOS-PHONE 158.0.8127.86");
+
+  bridge()->ApplyIncrementalSyncChanges(
+      bridge()->CreateMetadataChangeList(),
+      EntityAddList({igsa_legacy_phone, igsa_modern_tablet, igsa_both_versions,
+                     ios_chrome_phone, non_prefix_igsa, lowercase_igsa}));
+
+  // All 7 entities (local + 6 remote) remain in `GetAllDeviceInfo()`.
+  EXPECT_THAT(bridge()->GetAllDeviceInfo(), SizeIs(7));
+
+  // Only the local device and the 3 non-`iGSA`-prefixed remote clients are
+  // exposed as Chrome devices.
+  EXPECT_THAT(
+      bridge()->GetAllChromeDeviceInfo(),
+      UnorderedElementsAre(Pointee(HasCacheGuid(CacheGuidForSuffix(0))),
+                           Pointee(HasCacheGuid(CacheGuidForSuffix(4))),
+                           Pointee(HasCacheGuid(CacheGuidForSuffix(5))),
+                           Pointee(HasCacheGuid(CacheGuidForSuffix(6)))));
+  EXPECT_THAT(bridge()->GetChromeDeviceInfo(CacheGuidForSuffix(1)), IsNull());
+  EXPECT_THAT(bridge()->GetChromeDeviceInfo(CacheGuidForSuffix(2)), IsNull());
+  EXPECT_THAT(bridge()->GetChromeDeviceInfo(CacheGuidForSuffix(3)), IsNull());
+  EXPECT_THAT(bridge()->GetChromeDeviceInfo(CacheGuidForSuffix(4)), NotNull());
+  EXPECT_THAT(bridge()->GetChromeDeviceInfo(CacheGuidForSuffix(5)), NotNull());
+  EXPECT_THAT(bridge()->GetChromeDeviceInfo(CacheGuidForSuffix(6)), NotNull());
+
+  // `CountActiveDevicesByType()` excludes the `iGSA` phone and tablet entries.
+  EXPECT_EQ(DeviceCountMap({{kLocalDeviceFormFactor, 3},
+                            {DeviceInfo::FormFactor::kPhone, 1}}),
+            bridge()->CountActiveDevicesByType());
+}
+
+// Verifies that a local Chrome client commits
+// `send_tab_to_self_receiving_enabled` as `true` in `DeviceInfoSpecifics`.
+TEST_F(DeviceInfoSyncBridgeTest,
+       LocalChromeDeviceCommitsSendTabToSelfReceivingEnabledTrue) {
+  const std::string kLocalGuid = CacheGuidForSuffix(kLocalSuffix);
+
+  InitializeAndPump();
+  EXPECT_CALL(
+      *processor(),
+      Put(kLocalGuid, HasSpecifics(HasSendTabToSelfReceivingEnabled(true)), _));
+
+  EnableSyncAndMergeInitialData(SyncMode::kFull);
+
+  EXPECT_TRUE(ReadAllFromStore()[kLocalGuid]
+                  .feature_fields()
+                  .send_tab_to_self_receiving_enabled());
+}
+
+// Verifies that a local `iGSA` (`//ios/web_view`) client commits
+// `send_tab_to_self_receiving_enabled` as `false` so pre-M158 Chrome clients do
+// not list `iGSA` as a Send Tab to Self target, while keeping the local device
+// in `GetAllDeviceInfo()`.
+TEST_F(DeviceInfoSyncBridgeTest,
+       LocalIgsaDeviceCommitsSendTabToSelfReceivingEnabledFalse) {
+  const std::string kLocalGuid = CacheGuidForSuffix(kLocalSuffix);
+
+  InitializeAndPump();
+  local_device()->set_sync_user_agent(
+      "iGSA IOS-PHONE 158.0.8127.86 (0000000000000000-stable)");
+
+  EXPECT_CALL(*processor(),
+              Put(kLocalGuid,
+                  HasSpecifics(HasSendTabToSelfReceivingEnabled(false)), _));
+
+  EnableSyncAndMergeInitialData(SyncMode::kFull);
+
+  EXPECT_FALSE(ReadAllFromStore()[kLocalGuid]
+                   .feature_fields()
+                   .send_tab_to_self_receiving_enabled());
+  EXPECT_THAT(bridge()->GetAllDeviceInfo(),
+              ElementsAre(Pointee(HasCacheGuid(kLocalGuid))));
+  EXPECT_THAT(bridge()->GetAllChromeDeviceInfo(), IsEmpty());
+}
+
+// Verifies that if `DataTypeStore` holds a recent local `iGSA` entity whose
+// `send_tab_to_self_receiving_enabled` was previously persisted as `true`,
+// startup reconciliation immediately re-uploads it with `false`.
+TEST_F(DeviceInfoSyncBridgeTest,
+       ReuploadsLocalIgsaDeviceWhenStoredSendTabToSelfReceivingEnabledIsTrue) {
+  constexpr char kIgsaUserAgent[] =
+      "iGSA IOS-PHONE 158.0.8127.86 (0000000000000000-stable)";
+  DeviceInfoSpecifics stored_local_specifics = CreateLocalDeviceSpecifics();
+  stored_local_specifics.set_sync_user_agent(kIgsaUserAgent);
+  stored_local_specifics.mutable_feature_fields()
+      ->set_send_tab_to_self_receiving_enabled(true);
+  WriteToStoreWithMetadata({stored_local_specifics},
+                           StateWithEncryption("ekn"));
+
+  InitializeBridge();
+  local_device()->set_sync_user_agent(kIgsaUserAgent);
+
+  // Even though `last_updated_timestamp` is recent and `chrome_version` has not
+  // changed, the mismatch on `send_tab_to_self_receiving_enabled` triggers an
+  // immediate re-upload with `false`.
+  EXPECT_CALL(*processor(),
+              Put(stored_local_specifics.cache_guid(),
+                  HasSpecifics(HasSendTabToSelfReceivingEnabled(false)), _));
+
+  WaitForReadyToSync();
+  EXPECT_FALSE(ReadAllFromStore()[stored_local_specifics.cache_guid()]
+                   .feature_fields()
+                   .send_tab_to_self_receiving_enabled());
+}
+
+// Verifies that a recent local `iGSA` entity already persisted with
+// `send_tab_to_self_receiving_enabled` set to `false` does not trigger a
+// redundant commit upon startup.
+TEST_F(DeviceInfoSyncBridgeTest,
+       DoesNotUploadRecentLocalIgsaDeviceWhenStoredReceivingFlagAlreadyFalse) {
+  constexpr char kIgsaUserAgent[] =
+      "iGSA IOS-PHONE 158.0.8127.86 (0000000000000000-stable)";
+  DeviceInfoSpecifics stored_local_specifics = CreateLocalDeviceSpecifics();
+  stored_local_specifics.set_sync_user_agent(kIgsaUserAgent);
+  stored_local_specifics.mutable_feature_fields()
+      ->set_send_tab_to_self_receiving_enabled(false);
+  WriteToStoreWithMetadata({stored_local_specifics},
+                           StateWithEncryption("ekn"));
+
+  InitializeBridge();
+  local_device()->set_sync_user_agent(kIgsaUserAgent);
+
+  EXPECT_CALL(*processor(), Put).Times(0);
+
+  WaitForReadyToSync();
 }
 
 }  // namespace

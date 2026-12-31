@@ -22,6 +22,7 @@
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/null_task_runner.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/test_future.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
@@ -47,8 +48,11 @@
 #include "components/signin/public/identity_manager/account_info.h"
 #include "components/signin/public/identity_manager/identity_test_environment.h"
 #include "components/sync_preferences/testing_pref_service_syncable.h"
+#include "content/public/browser/back_forward_cache.h"
 #include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
+#include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/page.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_task_environment.h"
@@ -208,14 +212,6 @@ class TestPasswordProtectionService : public MockPasswordProtectionService {
       PasswordProtectionRequest* request,
       RequestOutcome outcome,
       std::unique_ptr<LoginReputationClientResponse> response) override {
-    if (request->HasOtpPhishingVerdictCallback()) {
-      bool is_phishing =
-          response && (response->verdict_type() ==
-                           LoginReputationClientResponse::PHISHING ||
-                       response->verdict_type() ==
-                           LoginReputationClientResponse::LOW_REPUTATION);
-      request->TakeOtpPhishingVerdictCallback().Run(is_phishing);
-    }
     latest_request_ = request;
     latest_response_ = std::move(response);
     run_loop_.Quit();
@@ -459,6 +455,11 @@ TEST_F(PasswordProtectionServiceTest, NoSendPingPrivateIpHostname) {
 
 TEST_F(PasswordProtectionServiceTest,
        MaybeStartPasswordFieldOnFocusRequest_TriggersCSD) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      kProactivePasswordProtection,
+      {{kCsdProactivePasswordProtectionSampleRate.name, "1.0"}});
+
   GURL main_frame_url(kTargetUrl);
   GURL password_form_action(kFormActionUrl);
   GURL password_form_frame_url(kPasswordFrameUrl);
@@ -486,6 +487,85 @@ TEST_F(PasswordProtectionServiceTest,
   password_protection_service_->MaybeStartPasswordFieldOnFocusRequest(
       web_contents_.get(), main_frame_url, password_form_action,
       password_form_frame_url);
+
+  EXPECT_EQ(0u, password_protection_service_->GetPendingRequestsCount());
+}
+
+TEST_F(PasswordProtectionServiceTest,
+       MaybeStartPasswordFieldOnFocusRequest_SampleRate) {
+  GURL main_frame_url(kTargetUrl);
+  GURL password_form_action(kFormActionUrl);
+  GURL password_form_frame_url(kPasswordFrameUrl);
+
+  {
+    // Sample rate 100%: should trigger CSD and not send a PhishGuard ping.
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndEnableFeatureWithParameters(
+        kProactivePasswordProtection,
+        {{kCsdProactivePasswordProtectionSampleRate.name, "1.0"}});
+
+    EXPECT_CALL(*password_protection_service_, IsPingingEnabled(_, _))
+        .WillRepeatedly(Return(true));
+
+    EXPECT_CALL(*password_protection_service_,
+                MaybeStartPasswordFieldOnFocusRequest(_, _, _, _))
+        .WillOnce([this](content::WebContents* web_contents,
+                         const GURL& main_frame_url,
+                         const GURL& password_form_action,
+                         const GURL& password_form_frame_url) {
+          password_protection_service_
+              ->PasswordProtectionService::
+                  MaybeStartPasswordFieldOnFocusRequest(
+                      web_contents, main_frame_url, password_form_action,
+                      password_form_frame_url);
+        });
+
+    EXPECT_CALL(*password_protection_service_,
+                MaybeTriggerClientSideDetectionScan(web_contents_.get()))
+        .Times(1);
+
+    password_protection_service_->MaybeStartPasswordFieldOnFocusRequest(
+        web_contents_.get(), main_frame_url, password_form_action,
+        password_form_frame_url);
+
+    EXPECT_EQ(0u, password_protection_service_->GetPendingRequestsCount());
+    testing::Mock::VerifyAndClearExpectations(
+        password_protection_service_.get());
+  }
+
+  {
+    // Sample rate 0%: should send a PhishGuard ping and not trigger CSD.
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndEnableFeatureWithParameters(
+        kProactivePasswordProtection,
+        {{kCsdProactivePasswordProtectionSampleRate.name, "0.0"}});
+
+    EXPECT_CALL(*password_protection_service_, IsPingingEnabled(_, _))
+        .WillRepeatedly(Return(true));
+
+    EXPECT_CALL(*password_protection_service_,
+                MaybeStartPasswordFieldOnFocusRequest(_, _, _, _))
+        .WillOnce([this](content::WebContents* web_contents,
+                         const GURL& main_frame_url,
+                         const GURL& password_form_action,
+                         const GURL& password_form_frame_url) {
+          password_protection_service_
+              ->PasswordProtectionService::
+                  MaybeStartPasswordFieldOnFocusRequest(
+                      web_contents, main_frame_url, password_form_action,
+                      password_form_frame_url);
+        });
+
+    EXPECT_CALL(*password_protection_service_,
+                MaybeTriggerClientSideDetectionScan(web_contents_.get()))
+        .Times(0);
+
+    password_protection_service_->MaybeStartPasswordFieldOnFocusRequest(
+        web_contents_.get(), main_frame_url, password_form_action,
+        password_form_frame_url);
+
+    EXPECT_EQ(1u, password_protection_service_->GetPendingRequestsCount());
+  }
 }
 
 class PasswordProtectionServiceBaseTest
@@ -1223,7 +1303,6 @@ TEST_P(PasswordProtectionServiceBaseTest,
 TEST_P(PasswordProtectionServiceBaseTest,
        TestPasswordOnFocusRequestNoEnhancedProtectionShouldNotHaveToken) {
   histograms_.ExpectTotalCount(kPasswordOnFocusRequestWithTokenHistogram, 0);
-  std::string access_token = "fake access token";
   test_url_loader_factory_.SetInterceptor(
       base::BindLambdaForTesting([&](const network::ResourceRequest& request) {
         EXPECT_EQ(
@@ -1384,6 +1463,23 @@ TEST_P(PasswordProtectionServiceBaseTest, TestOtpRequestCallbackIsCalled) {
           [&](bool verdict) { callback_called = true; }));
   password_protection_service_->WaitForResponse();
   EXPECT_TRUE(callback_called);
+}
+
+TEST_P(PasswordProtectionServiceBaseTest, OtpRequestAllowlistMatchIsSafe) {
+  std::unique_ptr<content::WebContents> web_contents = GetWebContents();
+  base::test::TestFuture<bool> verdict;
+  InitializeAndStartOtpRequest(
+      /*match_allowlist=*/true, /*timeout_in_ms=*/10000, web_contents.get(),
+      verdict.GetCallback());
+  EXPECT_FALSE(verdict.Get());
+}
+
+TEST_P(PasswordProtectionServiceBaseTest, OtpRequestCancelDoesNotRunCallback) {
+  std::unique_ptr<content::WebContents> web_contents = GetWebContents();
+  InitializeAndStartOtpRequest(
+      /*match_allowlist=*/false, /*timeout_in_ms=*/10000, web_contents.get(),
+      base::BindOnce([](bool) { ADD_FAILURE(); }));
+  request_->Cancel(/*timed_out=*/false);
 }
 
 TEST_P(PasswordProtectionServiceBaseTest, TestTearDownWithPendingRequests) {
@@ -1706,6 +1802,59 @@ TEST_P(PasswordProtectionServiceBaseTest, VerifyContentTypeIsPopulated) {
 
   EXPECT_EQ(
       "application/pdf",
+      password_protection_service_->GetLatestRequestProto()->content_type());
+}
+
+TEST_P(PasswordProtectionServiceBaseTest,
+       VerifyContentTypeRetainedAfterPrimaryPageNavigation) {
+  constexpr char kInitialMimeType[] = "application/xhtml+xml;charset=utf-8";
+  LoginReputationClientResponse response =
+      CreateVerdictProto(LoginReputationClientResponse::SAFE, base::Minutes(10),
+                         GURL(kTargetUrl).GetHost());
+  test_url_loader_factory_.AddResponse(url_.spec(),
+                                       response.SerializeAsString());
+
+  std::unique_ptr<content::WebContents> web_contents = GetWebContents();
+  web_contents->GetController().GetBackForwardCache().DisableForTesting(
+      content::BackForwardCache::TEST_REQUIRES_NO_CACHING);
+  auto* tester = content::WebContentsTester::For(web_contents.get());
+  tester->NavigateAndCommit(GURL(kTargetUrl));
+  tester->SetMainFrameMimeType(kInitialMimeType);
+  base::WeakPtr<content::Page> initial_page =
+      web_contents->GetPrimaryPage().GetWeakPtr();
+  ASSERT_TRUE(initial_page);
+
+  SafeBrowsingDatabaseManager::Client* allowlist_client = nullptr;
+  base::RunLoop allowlist_loop;
+  EXPECT_CALL(*database_manager_, CheckCsdAllowlistUrl(GURL(kTargetUrl), _))
+      .WillOnce([&](const GURL&, SafeBrowsingDatabaseManager::Client* client) {
+        allowlist_client = client;
+        allowlist_loop.Quit();
+        return AsyncMatch::ASYNC;
+      });
+
+  password_protection_service_->StartRequest(
+      web_contents.get(), GURL(kTargetUrl), GURL(kFormActionUrl),
+      GURL(kPasswordFrameUrl), kUserName, PasswordType::PASSWORD_TYPE_UNKNOWN,
+      std::vector<password_manager::MatchingReusedCredential>(),
+      LoginReputationClientRequest::UNFAMILIAR_LOGIN_PAGE,
+      /*password_field_exists=*/true);
+  allowlist_loop.Run();
+  ASSERT_NE(nullptr, allowlist_client);
+
+  // Navigating to a new primary page while BackForwardCache is disabled
+  // destroys the previous Page instance while the allowlist check is pending.
+  tester->NavigateAndCommit(GURL("https://other.example/"));
+  ASSERT_FALSE(initial_page);
+  tester->SetMainFrameMimeType("text/plain");
+  ASSERT_EQ("text/plain", web_contents->GetContentsMimeType());
+
+  allowlist_client->OnCheckAllowlistUrlResult(/*did_match_allowlist=*/false);
+  password_protection_service_->WaitForResponse();
+
+  ASSERT_NE(nullptr, password_protection_service_->GetLatestRequestProto());
+  EXPECT_EQ(
+      kInitialMimeType,
       password_protection_service_->GetLatestRequestProto()->content_type());
 }
 

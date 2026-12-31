@@ -62,9 +62,6 @@ const char kExceptionMessageInvalidTopK[] =
     "The topK value provided is invalid.";
 const char kExceptionMessageInvalidTemperature[] =
     "The temperature value provided is invalid.";
-const char kExceptionMessageSamplingModeAndParamsConflict[] =
-    "Cannot provide both 'samplingMode' and raw sampling parameters "
-    "('temperature' or 'topK').";
 const char kExceptionMessageUnableToCreateSession[] =
     "The device is unable to create a session to run the model. "
     "Please check the result of availability() first.";
@@ -88,10 +85,6 @@ const char kExceptionMessagePermissionPolicy[] =
 const char kExceptionMessageUserActivationRequired[] =
     "Requires a user gesture when availability is \"downloading\" or "
     "\"downloadable\".";
-const char kExceptionMessageSpeculativeDecodingSamplingConflict[] =
-    "The sampling options are incompatible with speculative decoding (MTP). "
-    "Prompt API sessions must specify compatible sampling options, i.e. "
-    "`samplingMode:'most-predictable'` or `topK:1` or `temperature:0`.";
 
 void ThrowInvalidContextException(ExceptionState& exception_state) {
   exception_state.ThrowDOMException(DOMExceptionCode::kInvalidStateError,
@@ -371,8 +364,8 @@ String ConvertModelAvailabilityCheckResultToDebugString(
         kUnavailableIncompatiblePreferenceOptions:
       return kExceptionMessageIncompatiblePreferenceOptions;
     case mojom::blink::ModelAvailabilityCheckResult::
-        kUnavailableIncompatibleSpeculativeDecodingOptions:
-      return kExceptionMessageSpeculativeDecodingSamplingConflict;
+        kUnavailableUnsupportedEmbeddingSpace:
+      return "The requested embedding space is not supported.";
     case mojom::blink::ModelAvailabilityCheckResult::kAvailable:
     case mojom::blink::ModelAvailabilityCheckResult::kDownloadable:
     case mojom::blink::ModelAvailabilityCheckResult::kDownloading:

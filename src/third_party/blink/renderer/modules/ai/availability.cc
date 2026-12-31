@@ -50,8 +50,7 @@ Availability ConvertModelAvailabilityCheckResult(
     case ModelAvailabilityCheckResult::kUnavailableEnterprisePolicyDisabled:
     case ModelAvailabilityCheckResult::
         kUnavailableIncompatiblePreferenceOptions:
-    case ModelAvailabilityCheckResult::
-        kUnavailableIncompatibleSpeculativeDecodingOptions:
+    case ModelAvailabilityCheckResult::kUnavailableUnsupportedEmbeddingSpace:
       return Availability::kUnavailable;
   }
 }

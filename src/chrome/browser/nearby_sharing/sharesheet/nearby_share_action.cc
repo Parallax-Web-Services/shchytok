@@ -7,6 +7,7 @@
 #include <memory>
 #include <vector>
 
+#include "ash/constants/webui_url_constants.h"
 #include "ash/resources/vector_icons/vector_icons.h"
 #include "base/files/file_path.h"
 #include "build/branding_buildflags.h"
@@ -22,7 +23,6 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/sharesheet/sharesheet_types.h"
 #include "chrome/browser/ui/webui/nearby_share/nearby_share_dialog_ui.h"
-#include "chrome/common/webui_url_constants.h"
 #include "chrome/grit/generated_resources.h"
 #include "components/cross_device/logging/logging.h"
 #include "components/services/app_service/public/cpp/intent_util.h"
@@ -49,7 +49,7 @@ base::FilePath ResolveFileUrl(Profile* profile,
                               const apps::IntentFilePtr& file) {
   storage::FileSystemContext* fs_context =
       file_manager::util::GetFileManagerFileSystemContext(profile);
-  DCHECK(fs_context);
+  CHECK(fs_context, base::NotFatalUntil::M160);
 
   // file: type URLs are used by ARC Nearby Share.
   if (file->url.SchemeIsFile()) {
@@ -59,7 +59,7 @@ base::FilePath ResolveFileUrl(Profile* profile,
   }
 
   // filesystem: type URLs, for paths managed by file_manager (e.g. MyFiles).
-  DCHECK(file->url.SchemeIsFileSystem());
+  CHECK(file->url.SchemeIsFileSystem(), base::NotFatalUntil::M160);
   const storage::FileSystemURL fs_url =
       fs_context->CrackURLInFirstPartyContext(file->url);
   if (fs_url.is_valid()) {
@@ -188,18 +188,18 @@ void NearbyShareAction::LaunchAction(
       gfx::RoundedCornersF(kCornerRadius));
 
   // load chrome://nearby into the webview
-  web_view->LoadInitialURL(GURL(chrome::kChromeUINearbyShareURL));
+  web_view->LoadInitialURL(GURL(ash::kChromeUINearbyShareURL));
 
   // Without requesting focus, the sharesheet will launch in an unfocused state
   // which raises accessibility issues with the "Device name" input.
   web_view->RequestFocus();
 
   auto* webui = web_view->GetWebContents()->GetWebUI();
-  DCHECK(webui != nullptr);
+  CHECK(webui != nullptr, base::NotFatalUntil::M160);
 
   auto* nearby_ui =
       webui->GetController()->GetAs<nearby_share::NearbyShareDialogUI>();
-  DCHECK(nearby_ui != nullptr);
+  CHECK(nearby_ui != nullptr, base::NotFatalUntil::M160);
 
   nearby_ui->SetSharesheetController(controller);
   nearby_ui->SetAttachments(

@@ -248,7 +248,7 @@ class WorkflowTests(unittest.TestCase):
                 patch.object(build.shutil, "which", return_value="/usr/bin/git"), \
                 patch.object(build.shutil, "disk_usage", return_value=Mock(free=build.MIN_FREE_BYTES)), \
                 patch.object(build, "ram_bytes", return_value=build.MIN_RAM_BYTES + 1), \
-                patch.object(build, "load_manifest", return_value={"chromium": {"tag": "155.0.8059.84"}}):
+                patch.object(build, "load_manifest", return_value={"chromium": {"tag": "159.0.8154.113"}}):
             with self.assertRaisesRegex(build.BuildError, "differs from upstream.json"):
                 build.preflight(self.root)
     def test_bootstrap_initializes_new_and_existing_pinned_tool_runtime(self):
@@ -368,7 +368,9 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(launch.main(["--configuration", configuration, "--remote-desktop", action]), 0)
                     normal = launch.launch_arguments(self.root, configuration, [])
                     self.assertIn(f"--user-data-dir={config / profile}", normal)
-                    execute.assert_called_once_with(str(binary), [*normal, f"https://remotedesktop.google.com/{action}"])
+                    destination = ("https://slipstream.codes/station/computers" if action == "access"
+                                   else "https://remotedesktop.google.com/support")
+                    execute.assert_called_once_with(str(binary), [*normal, destination])
 
     def test_remote_desktop_rejects_custom_destinations_flags_and_profiles(self):
         for arguments in (

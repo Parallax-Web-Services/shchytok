@@ -7,6 +7,8 @@ package org.chromium.chrome.browser.tab_bottom_sheet;
 import android.app.Activity;
 import android.content.Context;
 import android.content.res.Configuration;
+import android.view.View;
+import android.view.ViewGroup;
 
 import androidx.annotation.VisibleForTesting;
 
@@ -15,6 +17,7 @@ import org.chromium.base.UnownedUserDataKey;
 import org.chromium.build.annotations.Contract;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
+import org.chromium.chrome.browser.context_sharing.R;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.ui.base.WindowAndroid;
 
@@ -27,6 +30,9 @@ public final class TabBottomSheetUtils {
     public static final float SMALL_SCREEN_HEIGHT_RATIO = 0.9f;
     public static final String FULL_HEIGHT_RATIO_PARAM = "full_height_ratio";
     public static final String HALF_HEIGHT_RATIO_PARAM = "half_height_ratio";
+    public static final String RESIZING_PLACEHOLDER_PARAM = "resizing_placeholder";
+    public static final String PLACEHOLDER_SKELETON = "skeleton";
+    public static final String PLACEHOLDER_LEGACY = "legacy";
 
     private static final UnownedUserDataKey<TabBottomSheetManager> MANAGER_KEY =
             new UnownedUserDataKey<>();
@@ -42,6 +48,24 @@ public final class TabBottomSheetUtils {
     public static boolean canResizeWebView() {
         return isTabBottomSheetEnabled()
                 && ChromeFeatureList.sTabBottomSheetResizeWebview.isEnabled();
+    }
+
+    public static boolean isEdgeToEdgeEnabled() {
+        return isTabBottomSheetEnabled()
+                && ChromeFeatureList.sTabBottomSheetEdgeToEdge.isEnabled()
+                && ChromeFeatureList.sGlicNoWebview.isEnabled();
+    }
+
+    /** Returns the resizing placeholder type configured by feature flag params. */
+    public static String getResizingPlaceholderType() {
+        if (!canResizeWebView()) {
+            return PLACEHOLDER_LEGACY;
+        }
+        String type =
+                ChromeFeatureList.getFieldTrialParamByFeature(
+                        ChromeFeatureList.TAB_BOTTOM_SHEET_RESIZE_WEBVIEW,
+                        RESIZING_PLACEHOLDER_PARAM);
+        return type.isEmpty() ? PLACEHOLDER_LEGACY : type;
     }
 
     /** Returns the full height ratio for the Tab Bottom Sheet. */
@@ -167,5 +191,15 @@ public final class TabBottomSheetUtils {
         if (windowAndroid == null) return true;
         @ActivityState int activityState = windowAndroid.getActivityState();
         return activityState == ActivityState.STOPPED || activityState == ActivityState.DESTROYED;
+    }
+
+    /** Returns the expanded content container inside a tab bottom sheet view. */
+    public static @Nullable ViewGroup getExpandedContentGroup(View contentView) {
+        return contentView.findViewById(R.id.expanded_content_group);
+    }
+
+    /** Returns the WebUI container inside a tab bottom sheet view. */
+    public static @Nullable View getWebUiContainer(View contentView) {
+        return contentView.findViewById(R.id.web_ui_container);
     }
 }

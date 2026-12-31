@@ -9,7 +9,6 @@
 #include "base/run_loop.h"
 #include "base/strings/stringprintf.h"
 #include "base/test/bind.h"
-#include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/web_applications/test/web_app_browsertest_util.h"
@@ -33,7 +32,6 @@
 #include "net/ssl/ssl_server_config.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
 #include "testing/gtest/include/gtest/gtest.h"
-#include "third_party/blink/public/common/features.h"
 #include "url/gurl.h"
 
 namespace {
@@ -290,10 +288,12 @@ IN_PROC_BROWSER_TEST_F(WebAppOriginAssociationManagerTest,
               std::make_unique<net::test_server::BasicHttpResponse>();
           http_response->set_code(net::HTTP_OK);
           http_response->set_content_type("application/json");
-          http_response->set_content(
+          std::string app_id = request.GetURL().Resolve("/index").spec();
+          http_response->set_content(base::StringPrintf(
               R"({
-                "https://foo.com/index": {}
-              })");
+                "%s": {}
+              })",
+              app_id.c_str()));
           return http_response;
         }
         return nullptr;
@@ -301,20 +301,43 @@ IN_PROC_BROWSER_TEST_F(WebAppOriginAssociationManagerTest,
   ASSERT_TRUE(https_server.Start());
 
   GURL server_url = https_server.base_url();
+  GURL app_identity = https_server.GetURL("/index");
   ScopeExtensionInfo scope_extension =
       ScopeExtensionInfo::CreateForOrigin(url::Origin::Create(server_url));
 
   OriginAssociations origin_associations;
   origin_associations.scope_extensions = {scope_extension};
 
-  base::test::TestFuture<OriginAssociations> future;
-  manager_->GetWebAppOriginAssociations(GURL("https://foo.com/index"),
-                                        std::move(origin_associations),
-                                        future.GetCallback());
+  // 1. Same-address-space app can fetch from scope extension using the real
+  // StoragePartition URLLoaderFactory.
+  {
+    base::test::TestFuture<OriginAssociations> future;
+    manager_->GetWebAppOriginAssociations(app_identity, origin_associations,
+                                          future.GetCallback());
 
-  const OriginAssociations result = future.Get();
-  EXPECT_EQ(result.scope_extensions.size(), 1u);
-  EXPECT_EQ((*result.scope_extensions.begin()).origin, scope_extension.origin);
+    const OriginAssociations result = future.Get();
+    ASSERT_EQ(result.scope_extensions.size(), 1u);
+    EXPECT_EQ((*result.scope_extensions.begin()).origin,
+              scope_extension.origin);
+  }
+
+  // 2. Public app cannot fetch from private/link-local scope extensions (SSRF
+  // blocked).
+  {
+    OriginAssociations private_associations;
+    private_associations.scope_extensions = {
+        ScopeExtensionInfo::CreateForOrigin(
+            url::Origin::Create(GURL("https://192.168.1.10"))),
+        ScopeExtensionInfo::CreateForOrigin(
+            url::Origin::Create(GURL("https://169.254.169.254")))};
+    base::test::TestFuture<OriginAssociations> future;
+    manager_->GetWebAppOriginAssociations(GURL("https://foo.com/index"),
+                                          std::move(private_associations),
+                                          future.GetCallback());
+
+    const OriginAssociations result = future.Get();
+    EXPECT_TRUE(result.scope_extensions.empty());
+  }
 }
 
 IN_PROC_BROWSER_TEST_F(WebAppOriginAssociationManagerTest,

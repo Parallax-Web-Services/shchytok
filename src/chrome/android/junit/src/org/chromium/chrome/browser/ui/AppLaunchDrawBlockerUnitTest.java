@@ -22,7 +22,6 @@ import android.view.ViewTreeObserver;
 import android.view.ViewTreeObserver.OnPreDrawListener;
 
 import androidx.test.core.app.ApplicationProvider;
-import androidx.test.filters.SmallTest;
 
 import org.junit.Before;
 import org.junit.Rule;
@@ -63,7 +62,6 @@ public class AppLaunchDrawBlockerUnitTest {
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
     @Mock private ActivityLifecycleDispatcher mActivityLifecycleDispatcher;
-    @Mock private View mView;
     @Mock private ViewTreeObserver mViewTreeObserver;
     @Mock private Profile mProfile;
     @Mock private TemplateUrlServiceFactory.Natives mTemplateUrlServiceFactory;
@@ -86,6 +84,7 @@ public class AppLaunchDrawBlockerUnitTest {
 
     private static final int INITIAL_TIME = 1000;
 
+    private View mView;
     private Intent mIntent;
     private final Supplier<View> mViewSupplier = () -> mView;
     private final Supplier<Intent> mIntentSupplier = () -> mIntent;
@@ -96,7 +95,13 @@ public class AppLaunchDrawBlockerUnitTest {
     @Before
     public void setUp() {
         SystemClock.setCurrentTimeMillis(INITIAL_TIME);
-        when(mView.getViewTreeObserver()).thenReturn(mViewTreeObserver);
+        mView =
+                new View(ApplicationProvider.getApplicationContext()) {
+                    @Override
+                    public ViewTreeObserver getViewTreeObserver() {
+                        return mViewTreeObserver;
+                    }
+                };
         TemplateUrlServiceFactoryJni.setInstanceForTesting(mTemplateUrlServiceFactory);
         TemplateUrlServiceFactory.setInstanceForTesting(mTemplateUrlService);
 
@@ -332,7 +337,6 @@ public class AppLaunchDrawBlockerUnitTest {
     }
 
     @Test
-    @SmallTest
     public void testShouldBlockDrawForIncognitoRestore_AddsOnPreDrawListener() {
         when(mIncognitoRestoreAppLaunchDrawBlockerMock.shouldBlockDraw()).thenReturn(true);
         mInflationObserver.onPostInflationStartup();
@@ -342,7 +346,6 @@ public class AppLaunchDrawBlockerUnitTest {
     }
 
     @Test
-    @SmallTest
     public void testShouldNotBlockDrawForIncognitoRestore_DoesNotAddOnPreDrawListener() {
         when(mIncognitoRestoreAppLaunchDrawBlockerMock.shouldBlockDraw()).thenReturn(false);
         mInflationObserver.onPostInflationStartup();
@@ -352,7 +355,6 @@ public class AppLaunchDrawBlockerUnitTest {
     }
 
     @Test
-    @SmallTest
     public void testOnPreDrawListenerRemoved_WhenNoLongerNeedToBlockDrawForIncognitoRestore() {
         when(mIncognitoRestoreAppLaunchDrawBlockerMock.shouldBlockDraw()).thenReturn(true);
         mInflationObserver.onPostInflationStartup();
@@ -373,7 +375,6 @@ public class AppLaunchDrawBlockerUnitTest {
     }
 
     @Test
-    @SmallTest
     public void testBlockDrawOnRecreation() {
         ChromeSharedPreferences.getInstance()
                 .writeInt(

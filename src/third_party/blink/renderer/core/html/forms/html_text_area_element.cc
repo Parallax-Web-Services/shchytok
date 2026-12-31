@@ -78,6 +78,7 @@
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/text/platform_locale.h"
 #include "third_party/blink/renderer/platform/wtf/std_lib_extras.h"
+#include "third_party/blink/renderer/platform/wtf/text/character_visitor.h"
 #include "third_party/blink/renderer/platform/wtf/text/line_ending.h"
 #include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
 
@@ -154,8 +155,9 @@ HTMLTextAreaElement::HTMLTextAreaElement(Document& document)
       // Prewarm 'monospace', the default font family for `<textarea>`. The
       // default language should be fine for this purpose because most users set
       // the same family for all languages.
-      FontCache::PrewarmFamily(settings->GetGenericFontFamilySettings().Fixed(
-          LayoutLocale::GetDefault().GetScript()));
+      FontCache::PrewarmFamily(settings->GetGenericFontFamilySettings().Get(
+          GenericFontFamily::kFixed,
+          LayoutLocale::GetDefault().GetScriptForFont()));
       g_is_default_font_prewarmed = true;
     }
   }
@@ -176,7 +178,8 @@ FormControlType HTMLTextAreaElement::FormControlType() const {
 }
 
 const AtomicString& HTMLTextAreaElement::FormControlTypeAsString() const {
-  DEFINE_STATIC_LOCAL(const AtomicString, textarea, ("textarea"));
+  DEFINE_STATIC_LOCAL(const AtomicString, textarea,
+                      (AtomicString::FromLiteral<"textarea">()));
   return textarea;
 }
 
@@ -203,8 +206,7 @@ int HTMLTextAreaElement::scrollWidth() {
     return TextControlElement::scrollWidth();
   const LayoutUnit width = editor_box->PhysicalPaddingBoxRect().Width() +
                            box->PaddingOutsets().HorizontalSum();
-  return AdjustForAbsoluteZoom::AdjustLayoutUnit(width, box->StyleRef())
-      .Round();
+  return AdjustForAbsoluteZoom::AdjustLayoutUnit(width, box->Style()).Round();
 }
 
 int HTMLTextAreaElement::scrollHeight() {
@@ -221,8 +223,7 @@ int HTMLTextAreaElement::scrollHeight() {
     return TextControlElement::scrollHeight();
   const LayoutUnit height = editor_box->PhysicalPaddingBoxRect().Height() +
                             box->PaddingOutsets().VerticalSum();
-  return AdjustForAbsoluteZoom::AdjustLayoutUnit(height, box->StyleRef())
-      .Round();
+  return AdjustForAbsoluteZoom::AdjustLayoutUnit(height, box->Style()).Round();
 }
 
 double HTMLTextAreaElement::scrollLeft() {
@@ -462,6 +463,7 @@ void HTMLTextAreaElement::SubtreeHasChanged() {
 #endif
   SetValueBeforeFirstUserEditIfNotSet();
   UpdateValue();
+  UpdatePlaceholderBreakAriaHidden(value_);
   CheckIfValueWasReverted(Value());
   SetNeedsValidityCheck();
   SetAutofillState(WebAutofillState::kNotFilled);
@@ -485,6 +487,7 @@ void HTMLTextAreaElement::SubtreeHasChanged() {
     GetDocument().GetPage()->GetChromeClient().DidClearValueInTextField(*this);
   }
   GetDocument().GetPage()->GetChromeClient().DidChangeValueInTextField(*this);
+  GetDocument().DidHaveFormEdit();
 }
 
 void HTMLTextAreaElement::HandleBeforeTextInsertedEvent(
@@ -538,21 +541,37 @@ String HTMLTextAreaElement::FilterBeforeTextInserted(const String& text) {
   return result;
 }
 
-String HTMLTextAreaElement::SanitizeUserInputValue(const String& proposed_value,
-                                                   unsigned max_length) {
+// Computes how many leading UTF-16 code units of `characters` may be kept
+// under `max_length`, collapsing CRLF pairs into a single unit as it goes.
+template <typename CharType>
+static wtf_size_t ComputeSanitizedLength(base::span<const CharType> characters,
+                                         unsigned max_length) {
   unsigned submission_length = 0;
-  unsigned i = 0;
-  for (; i < proposed_value.length(); ++i) {
-    if (proposed_value[i] == '\r' && i + 1 < proposed_value.length() &&
-        proposed_value[i + 1] == '\n')
+  wtf_size_t i = 0;
+  for (; i < characters.size(); ++i) {
+    if (characters[i] == '\r' && i + 1 < characters.size() &&
+        characters[i + 1] == '\n') {
       continue;
+    }
     ++submission_length;
     if (submission_length == max_length) {
       ++i;
       break;
     }
-    if (submission_length > max_length)
+    if (submission_length > max_length) {
       break;
+    }
+  }
+  return i;
+}
+
+String HTMLTextAreaElement::SanitizeUserInputValue(const String& proposed_value,
+                                                   unsigned max_length) {
+  wtf_size_t i = 0;
+  if (!proposed_value.empty()) {
+    i = VisitCharacters(proposed_value, [max_length](auto chars) {
+      return ComputeSanitizedLength(chars, max_length);
+    });
   }
   if (i > 0 && U16_IS_LEAD(proposed_value[i - 1]))
     --i;
@@ -610,6 +629,7 @@ void HTMLTextAreaElement::SetValueCommon(const String& new_value,
 
   // Clear the suggested value. Use the base class version to not trigger a view
   // update.
+  SetAutofillState(autofill_state);
   TextControlElement::SetSuggestedValue(String());
 
   // Return early because we don't want to trigger other side effects when the
@@ -668,7 +688,6 @@ void HTMLTextAreaElement::SetValueCommon(const String& new_value,
                       std::min(end_of_string, selection_end));
   }
 
-  SetAutofillState(autofill_state);
   NotifyFormStateChanged();
   switch (event_behavior) {
     case TextFieldEventBehavior::kDispatchChangeEvent:
@@ -719,16 +738,17 @@ void HTMLTextAreaElement::SetSuggestedValue(const String& value) {
     // information to javascript.
     sanitized_value = String();
   }
+  TextControlElement::SetSuggestedValue(sanitized_value);
   SetAutofillState(!sanitized_value.empty() ? WebAutofillState::kPreviewed
                                             : WebAutofillState::kNotFilled);
-  TextControlElement::SetSuggestedValue(sanitized_value);
   SetNeedsStyleRecalc(
       kSubtreeStyleChange,
       StyleChangeReasonForTracing::Create(style_change_reason::kControlValue));
 }
 
-void HTMLTextAreaElement::DidChangeIsInCanvasSubtree() {
-  TextControlElement::DidChangeIsInCanvasSubtree();
+void HTMLTextAreaElement::DidChangeIsInCanvasSubtree(
+    CanvasSubtreePropagation propagation_behavior) {
+  TextControlElement::DidChangeIsInCanvasSubtree(propagation_behavior);
   if (IsInCanvasSubtree()) {
     // Hide suggested values when under canvas, to prevent leaking this
     // information to javascript.
@@ -869,8 +889,7 @@ HTMLElement* HTMLTextAreaElement::UpdatePlaceholderText() {
   if (!placeholder) {
     auto* new_element = MakeGarbageCollected<HTMLDivElement>(GetDocument());
     placeholder = new_element;
-    placeholder->SetShadowPseudoId(
-        shadow_element_names::kPseudoInputPlaceholder);
+    UpdatePlaceholderShadowPseudoId(*placeholder);
     placeholder->setAttribute(html_names::kIdAttr,
                               shadow_element_names::kIdPlaceholder);
     placeholder->SetInlineStyleProperty(
@@ -950,9 +969,9 @@ WebFormControlElement::TextInfo HTMLTextAreaElement::GetTextInfo() const {
   }
 
   WebFormControlElement::TextInfo results;
-  results.effective_zoom = inner_layout->StyleRef().EffectiveZoom();
+  results.effective_zoom = inner_layout->Style().EffectiveZoom();
   results.primary_ascent =
-      inner_layout->StyleRef().GetFontHeight().ascent.ToFloat();
+      inner_layout->Style().GetFontHeight().ascent.ToFloat();
   for (LayoutObject* child = inner_layout->FirstChild(); child;
        child = child->NextSibling()) {
     const auto* paragraph_block = DynamicTo<LayoutBlockFlow>(child);

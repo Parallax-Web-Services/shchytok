@@ -40,7 +40,7 @@
 #include "third_party/blink/public/web/web_ax_enums.h"
 #include "third_party/perfetto/include/perfetto/tracing/traced_value_forward.h"
 #include "third_party/skia/include/core/SkColor.h"
-#include "ui/base/window_open_disposition.h"
+#include "ui/base/mojom/window_open_disposition.mojom-forward.h"
 
 namespace blink {
 namespace web_pref {
@@ -271,6 +271,8 @@ class CONTENT_EXPORT RenderViewHostImpl
   void OnBackForwardCacheTimeout();
   void MaybeEvictFromBackForwardCache();
   void EnforceBackForwardCacheSizeLimit();
+  // RenderWidgetHostOwnerDelegate:
+  bool EvictIfInBackForwardCache(uint64_t reason) override;
 
   PageLifecycleStateManager* GetPageLifecycleStateManager() {
     return page_lifecycle_state_manager_.get();
@@ -354,7 +356,7 @@ class CONTENT_EXPORT RenderViewHostImpl
 
   // IPC message handlers.
   void OnShowView(int route_id,
-                  WindowOpenDisposition disposition,
+                  ui::mojom::WindowOpenDisposition disposition,
                   const gfx::Rect& initial_rect,
                   bool user_gesture);
   void OnShowWidget(int widget_route_id, const gfx::Rect& initial_rect);

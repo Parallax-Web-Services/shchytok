@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "base/check_is_test.h"
@@ -80,7 +81,6 @@
 #include "third_party/blink/renderer/core/inspector/console_message.h"
 #include "third_party/blink/renderer/core/inspector/request_debug_header_scope.h"
 #include "third_party/blink/renderer/core/inspector/worker_inspector_controller.h"
-#include "third_party/blink/renderer/core/inspector/worker_thread_debugger.h"
 #include "third_party/blink/renderer/core/loader/threadable_loader.h"
 #include "third_party/blink/renderer/core/loader/worker_resource_timing_notifier_impl.h"
 #include "third_party/blink/renderer/core/messaging/blink_transferable_message.h"
@@ -322,21 +322,9 @@ void ServiceWorkerGlobalScope::FetchAndRunClassicScript(
 
   // Step 9.6. "Fetch request, and asynchronously wait to run the remaining
   // steps as part of fetch's process response for the response response."
-  WorkerClassicScriptLoader* classic_script_loader =
-      MakeGarbageCollected<WorkerClassicScriptLoader>();
-  classic_script_loader->LoadTopLevelScriptAsynchronously(
-      *this,
-      CreateOutsideSettingsFetcher(outside_settings_object,
-                                   outside_resource_timing_notifier),
-      script_url, std::move(worker_main_script_load_params), context_type,
-      destination, network::mojom::RequestMode::kSameOrigin,
-      network::mojom::CredentialsMode::kSameOrigin,
-      BindOnce(&ServiceWorkerGlobalScope::DidReceiveResponseForClassicScript,
-               WrapWeakPersistent(this), WrapPersistent(classic_script_loader)),
-      BindOnce(&ServiceWorkerGlobalScope::DidFetchClassicScript,
-               WrapWeakPersistent(this), WrapPersistent(classic_script_loader),
-               stack_id),
-      {});
+  FetchClassicScript(script_url, std::move(worker_main_script_load_params),
+                     outside_settings_object, outside_resource_timing_notifier,
+                     context_type, destination, stack_id);
 }
 
 void ServiceWorkerGlobalScope::FetchAndRunModuleScript(
@@ -414,72 +402,6 @@ void ServiceWorkerGlobalScope::DidEvaluateScript() {
 AssociatedInterfaceRegistry&
 ServiceWorkerGlobalScope::GetAssociatedInterfaceRegistry() {
   return associated_inteface_registy_;
-}
-
-void ServiceWorkerGlobalScope::DidReceiveResponseForClassicScript(
-    WorkerClassicScriptLoader* classic_script_loader) {
-  DCHECK(IsContextThread());
-  probe::DidReceiveScriptResponse(this, classic_script_loader->Identifier());
-}
-
-// https://w3c.github.io/ServiceWorker/#update
-void ServiceWorkerGlobalScope::DidFetchClassicScript(
-    WorkerClassicScriptLoader* classic_script_loader,
-    const v8_inspector::V8StackTraceId& stack_id) {
-  DCHECK(IsContextThread());
-
-  // Step 9. "If the algorithm asynchronously completes with null, then:"
-  if (classic_script_loader->Failed()) {
-    // Step 9.1. "Invoke Reject Job Promise with job and TypeError."
-    // Step 9.2. "If newestWorker is null, invoke Clear Registration algorithm
-    // passing registration as its argument."
-    // Step 9.3. "Invoke Finish Job with job and abort these steps."
-    // The browser process takes care of these steps.
-    ReportingProxy().DidFailToFetchClassicScript();
-    // Close the worker global scope to terminate the thread.
-    close();
-    return;
-  }
-  // The app cache ID is not used.
-  ReportingProxy().DidFetchScript();
-  probe::ScriptImported(this, classic_script_loader->Identifier(),
-                        classic_script_loader->SourceText());
-
-  // Step 10. "If hasUpdatedResources is false, then:"
-  //   Step 10.1. "Invoke Resolve Job Promise with job and registration."
-  //   Steo 10.2. "Invoke Finish Job with job and abort these steps."
-  // Step 11. "Let worker be a new service worker."
-  // Step 12. "Set worker's script url to job's script url, worker's script
-  // resource to script, worker's type to job's worker type, and worker's
-  // script resource map to updatedResourceMap."
-  // Step 13. "Append url to worker's set of used scripts."
-  // The browser process takes care of these steps.
-
-  // Step 14. "Set worker's script resource's HTTPS state to httpsState."
-  // This is done in the constructor of WorkerGlobalScope.
-
-  // Step 15. "Set worker's script resource's referrer policy to
-  // referrerPolicy."
-  auto referrer_policy = network::mojom::ReferrerPolicy::kDefault;
-  if (!classic_script_loader->GetReferrerPolicy().IsNull()) {
-    SecurityPolicy::ReferrerPolicyFromHeaderValue(
-        classic_script_loader->GetReferrerPolicy(),
-        kDoNotSupportReferrerPolicyLegacyKeywords, &referrer_policy);
-  }
-
-  // Step 16. "Invoke Run Service Worker algorithm given worker, with the force
-  // bypass cache for importscripts flag set if job’s force bypass cache flag
-  // is set, and with the following callback steps given evaluationStatus:"
-  RunClassicScript(
-      classic_script_loader->ResponseURL(), referrer_policy,
-      classic_script_loader->GetContentSecurityPolicy()
-          ? mojo::Clone(classic_script_loader->GetContentSecurityPolicy()
-                            ->GetParsedPolicies())
-          : Vector<network::mojom::blink::ContentSecurityPolicyPtr>(),
-      classic_script_loader->GetDocumentPolicy(),
-      classic_script_loader->OriginTrialTokens(),
-      classic_script_loader->SourceText(),
-      classic_script_loader->ReleaseCachedMetadata(), stack_id);
 }
 
 // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
@@ -561,28 +483,8 @@ void ServiceWorkerGlobalScope::LoadAndRunInstalledClassicScript(
       // TODO(crbug.com/488089240): Plumb Document Policy in Service Workers.
       DocumentPolicy::DocumentPolicyBundle{},
       script_data->CreateOriginTrialTokens().get(),
-      script_data->TakeSourceText(), script_data->TakeMetaData(), stack_id);
-}
-
-// https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
-void ServiceWorkerGlobalScope::RunClassicScript(
-    const KURL& response_url,
-    network::mojom::ReferrerPolicy response_referrer_policy,
-    Vector<network::mojom::blink::ContentSecurityPolicyPtr> response_csp,
-    DocumentPolicy::DocumentPolicyBundle response_document_policy,
-    const Vector<String>* response_origin_trial_tokens,
-    const String& source_code,
-    std::unique_ptr<Vector<uint8_t>> cached_meta_data,
-    const v8_inspector::V8StackTraceId& stack_id) {
-  // Step 4.5-4.11 are implemented in Initialize().
-  Initialize(response_url, response_referrer_policy, std::move(response_csp),
-             std::move(response_document_policy), response_origin_trial_tokens);
-
-  // Step 4.12. "Let evaluationStatus be the result of running the classic
-  // script script if script is a classic script, otherwise, the result of
-  // running the module script script if script is a module script."
-  EvaluateClassicScript(response_url, source_code, std::move(cached_meta_data),
-                        stack_id);
+      script_data->TakeSourceText(), script_data->TakeMetaData(), stack_id,
+      script_data->GetScriptEncoding());
 }
 
 ServiceWorkerClients* ServiceWorkerGlobalScope::clients() {
@@ -734,7 +636,8 @@ bool ServiceWorkerGlobalScope::FetchClassicImportedScript(
     const KURL& script_url,
     KURL* out_response_url,
     String* out_source_code,
-    std::unique_ptr<Vector<uint8_t>>* out_cached_meta_data) {
+    std::unique_ptr<Vector<uint8_t>>* out_cached_meta_data,
+    TextEncoding* out_response_encoding) {
   // InstalledScriptsManager is used only for starting installed service
   // workers.
   if (installed_scripts_manager_) {
@@ -748,13 +651,15 @@ bool ServiceWorkerGlobalScope::FetchClassicImportedScript(
     *out_response_url = script_url;
     *out_source_code = script_data->TakeSourceText();
     *out_cached_meta_data = script_data->TakeMetaData();
+    *out_response_encoding = script_data->GetScriptEncoding();
     // TODO(shimazu): Add appropriate probes for inspector.
     return true;
   }
   // This is a new service worker. Proceed with importing scripts and installing
   // them.
   return WorkerGlobalScope::FetchClassicImportedScript(
-      script_url, out_response_url, out_source_code, out_cached_meta_data);
+      script_url, out_response_url, out_source_code, out_cached_meta_data,
+      out_response_encoding);
 }
 
 ResourceLoadScheduler::ThrottleOptionOverride
@@ -885,6 +790,33 @@ void ServiceWorkerGlobalScope::MaybeRecordFetchError(
   }
 }
 
+std::optional<String> ServiceWorkerGlobalScope::GetCustomFetchErrorMessage(
+    int net_error_code,
+    const FetchRequestData* request_data) const {
+  DCHECK(IsContextThread());
+  // Check the $O(1)$ error code and inline token before looking up the
+  // per-token loader state map. Subsequent `fetch(event.request)` calls that
+  // fell back to the default loader (`kFallbackDueToAlreadyConsumed`) do not
+  // match `kRaceLoaderUsed`, and `FeatureList::IsEnabled()` is evaluated last
+  // so unaffected requests pay zero flag-lookup overhead and Finch only
+  // activates on affected clients.
+  if (net_error_code != net::ERR_ABORTED || !request_data ||
+      !request_data->ServiceWorkerRaceNetworkRequestToken()) {
+    return std::nullopt;
+  }
+  if (GetRaceNetworkRequestLoaderState(
+          request_data->ServiceWorkerRaceNetworkRequestToken()) !=
+      ServiceWorkerRaceNetworkRequestLoaderState::kRaceLoaderUsed) {
+    return std::nullopt;
+  }
+  if (!base::FeatureList::IsEnabled(
+          features::kServiceWorkerRaceNetworkRequestAbortedErrorMessage)) {
+    return std::nullopt;
+  }
+  return "The service worker race-network-and-fetch-handler request was "
+         "cancelled before 'fetch()' settled.";
+}
+
 bool ServiceWorkerGlobalScope::HasRangeFetchEvent(
     const KURL& request_url) const {
   auto it = unresponded_fetch_event_counts_.find(request_url);
@@ -907,7 +839,8 @@ bool ServiceWorkerGlobalScope::CrossOriginIsolatedCapability() const {
 }
 
 bool ServiceWorkerGlobalScope::IsIsolatedContext() const {
-  return Agent::IsIsolatedContext();
+  const SecurityOrigin* origin = GetSecurityOrigin();
+  return Agent::IsIsolatedContext() && origin && !origin->IsOpaque();
 }
 
 void ServiceWorkerGlobalScope::importScripts(
@@ -942,16 +875,10 @@ void ServiceWorkerGlobalScope::importScripts(
 CachedMetadataHandler*
 ServiceWorkerGlobalScope::CreateWorkerScriptCachedMetadataHandler(
     const KURL& script_url,
-    std::unique_ptr<Vector<uint8_t>> meta_data) {
+    std::unique_ptr<Vector<uint8_t>> meta_data,
+    TextEncoding encoding) {
   return MakeGarbageCollected<ServiceWorkerScriptCachedMetadataHandler>(
-      this, script_url, std::move(meta_data));
-}
-
-void ServiceWorkerGlobalScope::ExceptionThrown(ErrorEvent* event) {
-  WorkerGlobalScope::ExceptionThrown(event);
-  if (WorkerThreadDebugger* debugger =
-          WorkerThreadDebugger::From(GetThread()->GetIsolate()))
-    debugger->ExceptionThrown(GetThread(), event);
+      this, script_url, std::move(meta_data), std::move(encoding));
 }
 
 void ServiceWorkerGlobalScope::CountCacheStorageInstalledScript(
@@ -1086,8 +1013,6 @@ void ServiceWorkerGlobalScope::RespondToFetchEventWithNoResponse(
   // out.
   if (!fetch_response_callbacks_.Contains(fetch_event_id))
     return;
-  mojom::blink::ServiceWorkerFetchResponseCallback* response_callback =
-      fetch_response_callbacks_.Take(fetch_event_id)->Value().get();
 
   auto timing = mojom::blink::ServiceWorkerFetchEventTiming::New();
   timing->dispatch_event_time = event_dispatch_time;
@@ -1099,8 +1024,14 @@ void ServiceWorkerGlobalScope::RespondToFetchEventWithNoResponse(
     pending_streaming_upload_fetch_events_.insert(fetch_event_id, fetch_event);
   }
 
-  response_callback->OnFallback(std::move(request_body), std::move(timing),
-                                std::move(errors));
+  // Take and invoke the callback after all Oilpan allocations (such as
+  // `pending_streaming_upload_fetch_events_.insert()`), as a GC triggered
+  // after `Take()` would collect the unrooted `HeapMojoRemote` wrapper and
+  // reset its underlying Mojo proxy before `OnFallback()` is called.
+  fetch_response_callbacks_.Take(fetch_event_id)
+      ->Value()
+      ->OnFallback(std::move(request_body), std::move(timing),
+                   std::move(errors));
 }
 void ServiceWorkerGlobalScope::OnStreamingUploadCompletion(int fetch_event_id) {
   pending_streaming_upload_fetch_events_.erase(fetch_event_id);
@@ -1123,17 +1054,15 @@ void ServiceWorkerGlobalScope::RespondToFetchEvent(
   if (!fetch_response_callbacks_.Contains(fetch_event_id))
     return;
 
-  mojom::blink::ServiceWorkerFetchResponseCallback* response_callback =
-      fetch_response_callbacks_.Take(fetch_event_id)->Value().get();
-
   auto timing = mojom::blink::ServiceWorkerFetchEventTiming::New();
   timing->dispatch_event_time = event_dispatch_time;
   timing->respond_with_settled_time = respond_with_settled_time;
 
   NoteRespondedToFetchEvent(request_url, range_request);
 
-  response_callback->OnResponse(std::move(response), std::move(timing),
-                                std::move(errors));
+  fetch_response_callbacks_.Take(fetch_event_id)
+      ->Value()
+      ->OnResponse(std::move(response), std::move(timing), std::move(errors));
 }
 
 void ServiceWorkerGlobalScope::RespondToFetchEventWithResponseStream(
@@ -1154,8 +1083,6 @@ void ServiceWorkerGlobalScope::RespondToFetchEventWithResponseStream(
   // out.
   if (!fetch_response_callbacks_.Contains(fetch_event_id))
     return;
-  mojom::blink::ServiceWorkerFetchResponseCallback* response_callback =
-      fetch_response_callbacks_.Take(fetch_event_id)->Value().get();
 
   auto timing = mojom::blink::ServiceWorkerFetchEventTiming::New();
   timing->dispatch_event_time = event_dispatch_time;
@@ -1163,9 +1090,10 @@ void ServiceWorkerGlobalScope::RespondToFetchEventWithResponseStream(
 
   NoteRespondedToFetchEvent(request_url, range_request);
 
-  response_callback->OnResponseStream(std::move(response),
-                                      std::move(body_as_stream),
-                                      std::move(timing), std::move(errors));
+  fetch_response_callbacks_.Take(fetch_event_id)
+      ->Value()
+      ->OnResponseStream(std::move(response), std::move(body_as_stream),
+                         std::move(timing), std::move(errors));
 }
 
 void ServiceWorkerGlobalScope::DidHandleFetchEvent(
@@ -1288,9 +1216,9 @@ void ServiceWorkerGlobalScope::RespondToAbortPaymentEvent(
               perfetto::Flow::ProcessScoped(
                   event_id, kServiceWorkerGlobalScopeTraceScope));
   DCHECK(abort_payment_result_callbacks_.Contains(event_id));
-  payments::mojom::blink::PaymentHandlerResponseCallback* result_callback =
-      abort_payment_result_callbacks_.Take(event_id)->Value().get();
-  result_callback->OnResponseForAbortPayment(payment_aborted);
+  abort_payment_result_callbacks_.Take(event_id)
+      ->Value()
+      ->OnResponseForAbortPayment(payment_aborted);
 }
 
 void ServiceWorkerGlobalScope::DidHandleAbortPaymentEvent(
@@ -1317,9 +1245,9 @@ void ServiceWorkerGlobalScope::RespondToCanMakePaymentEvent(
               perfetto::Flow::ProcessScoped(
                   event_id, kServiceWorkerGlobalScopeTraceScope));
   DCHECK(can_make_payment_result_callbacks_.Contains(event_id));
-  payments::mojom::blink::PaymentHandlerResponseCallback* result_callback =
-      can_make_payment_result_callbacks_.Take(event_id)->Value().get();
-  result_callback->OnResponseForCanMakePayment(std::move(response));
+  can_make_payment_result_callbacks_.Take(event_id)
+      ->Value()
+      ->OnResponseForCanMakePayment(std::move(response));
 }
 
 void ServiceWorkerGlobalScope::DidHandleCanMakePaymentEvent(
@@ -1346,9 +1274,9 @@ void ServiceWorkerGlobalScope::RespondToPaymentRequestEvent(
               perfetto::Flow::ProcessScoped(
                   payment_event_id, kServiceWorkerGlobalScopeTraceScope));
   DCHECK(payment_response_callbacks_.Contains(payment_event_id));
-  payments::mojom::blink::PaymentHandlerResponseCallback* response_callback =
-      payment_response_callbacks_.Take(payment_event_id)->Value().get();
-  response_callback->OnResponseForPaymentRequest(std::move(response));
+  payment_response_callbacks_.Take(payment_event_id)
+      ->Value()
+      ->OnResponseForPaymentRequest(std::move(response));
 }
 
 void ServiceWorkerGlobalScope::DidHandlePaymentRequestEvent(
@@ -2760,8 +2688,7 @@ void ServiceWorkerGlobalScope::RecordQueuingTime(base::TimeTicks created_time) {
 }
 
 bool ServiceWorkerGlobalScope::IsInFencedFrame() const {
-  return GetAncestorFrameType() ==
-         mojom::blink::AncestorFrameType::kFencedFrame;
+  return false;
 }
 
 void ServiceWorkerGlobalScope::NotifyWebSocketActivity() {
@@ -3006,6 +2933,18 @@ void ServiceWorkerGlobalScope::OnRaceNetworkRequestDisconnected(
   if (it != race_network_requests_.end()) {
     it->value->HandleDisconnected();
   }
+}
+
+void ServiceWorkerGlobalScope::AllowPopupCapabilityDelegation() {
+  popup_capability_token_.Activate();
+}
+
+bool ServiceWorkerGlobalScope::ConsumePopupCapabilityDelegation() {
+  return popup_capability_token_.ConsumeIfActive();
+}
+
+bool ServiceWorkerGlobalScope::IsPopupCapabilityDelegationAllowed() const {
+  return popup_capability_token_.IsActive();
 }
 
 }  // namespace blink

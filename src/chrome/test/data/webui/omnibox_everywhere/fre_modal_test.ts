@@ -19,8 +19,7 @@ suite('FreModalTest', () => {
       loomniboxFreTitle: 'Search with Chrome from anywhere',
       loomniboxFreLensPrimary: 'Share what’s on your screen with Google Lens',
       loomniboxFreLensSecondary:
-          'Ask about content outside of Chrome, like another app or file ' +
-          'you have open',
+          'Ask about content outside of Chrome, like other apps or files',
       loomniboxFreWhereToFindPrimary: 'Open from the Mac menu bar',
       loomniboxFreCloseButtonAria: 'Close',
       isFuseboxEligible: true,
@@ -82,8 +81,7 @@ suite('FreModalTest', () => {
       loomniboxFreTitle: 'Search with Chrome from anywhere',
       loomniboxFreLensPrimary: 'Share what’s on your screen with Google Lens',
       loomniboxFreLensSecondary:
-          'Ask about content outside of Chrome, like another app or file ' +
-          'you have open',
+          'Ask about content outside of Chrome, like other apps or files',
       loomniboxFreWhereToFindPrimary: 'Open from the Mac menu bar',
       loomniboxFreCloseButtonAria: 'Close',
       isFuseboxEligible: false,
@@ -121,4 +119,26 @@ suite('FreModalTest', () => {
           assertEquals(2, imgs.length);
         }
       });
+
+  test('resolves dark mode surface and text tokens', () => {
+    const rootStyle = document.documentElement.style;
+    const darkTokens: Array<[string, string]> = [
+      ['--color-new-tab-page-background', 'rgb(60, 60, 60)'],
+      ['--color-sys-surface', 'rgb(31, 31, 31)'],
+      ['--color-sys-surface-container-high', 'rgb(42, 42, 42)'],
+      ['--color-sys-on-surface', 'rgb(227, 227, 227)'],
+    ];
+    darkTokens.forEach(([k, v]) => rootStyle.setProperty(k, v));
+
+    try {
+      const q = (sel: string) =>
+          window.getComputedStyle(freModal.shadowRoot.querySelector(sel)!);
+      assertEquals('rgb(60, 60, 60)', q('.fre-card').backgroundColor);
+      assertEquals('rgb(31, 31, 31)', q('.second-container').backgroundColor);
+      assertEquals('rgb(42, 42, 42)', q('.list-item').backgroundColor);
+      assertEquals('rgb(227, 227, 227)', q('.title').color);
+    } finally {
+      darkTokens.forEach(([k]) => rootStyle.removeProperty(k));
+    }
+  });
 });

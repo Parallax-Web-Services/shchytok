@@ -5,6 +5,8 @@
 #ifndef BASE_SEQUENCE_TOKEN_H_
 #define BASE_SEQUENCE_TOKEN_H_
 
+#include <cstdint>
+
 #include "base/base_export.h"
 #include "build/build_config.h"
 
@@ -25,14 +27,16 @@ class BASE_EXPORT SequenceToken {
 
   // An invalid SequenceToken is not equal to any other SequenceToken, including
   // other invalid SequenceTokens.
-  bool operator==(const SequenceToken& other) const;
+  bool operator==(const SequenceToken& other) const {
+    return token_ == other.token_ && IsValid();
+  }
 
   // Returns true if this is a valid SequenceToken.
-  bool IsValid() const;
+  bool IsValid() const { return token_ != kInvalidSequenceToken; }
 
   // Returns the integer uniquely representing this SequenceToken. This method
   // should only be used for tracing and debugging.
-  int ToInternalValue() const;
+  int64_t ToInternalValue() const { return token_; }
 
   // Sets the `SequenceToken` as itself for the thread currently running this
   // code.
@@ -49,10 +53,10 @@ class BASE_EXPORT SequenceToken {
   static SequenceToken GetForCurrentThread();
 
  private:
-  explicit SequenceToken(int token) : token_(token) {}
+  explicit SequenceToken(int64_t token) : token_(token) {}
 
-  static constexpr int kInvalidSequenceToken = -1;
-  int token_ = kInvalidSequenceToken;
+  static constexpr int64_t kInvalidSequenceToken = -1;
+  int64_t token_ = kInvalidSequenceToken;
 };
 
 // A token that identifies a task.
@@ -72,11 +76,13 @@ class BASE_EXPORT TaskToken {
 
   // An invalid TaskToken is not equal to any other TaskToken, including
   // other invalid TaskTokens.
-  bool operator==(const TaskToken& other) const;
-  bool operator!=(const TaskToken& other) const;
+  bool operator==(const TaskToken& other) const {
+    return token_ == other.token_ && IsValid();
+  }
+  bool operator!=(const TaskToken& other) const { return !(*this == other); }
 
   // Returns true if this is a valid TaskToken.
-  bool IsValid() const;
+  bool IsValid() const { return token_ != kInvalidTaskToken; }
 
   // In the scope of a `TaskScope`, returns a valid `TaskToken` which isn't
   // equal to any `TaskToken` returned in the scope of a different `TaskScope`.
@@ -86,14 +92,14 @@ class BASE_EXPORT TaskToken {
  private:
   friend class TaskScope;
 
-  explicit TaskToken(int token) : token_(token) {}
+  explicit TaskToken(int64_t token) : token_(token) {}
 
   // Returns a valid `TaskToken` which isn't equal to any previously returned
   // `TaskToken`. Private as it is only meant to be instantiated by `TaskScope`.
   static TaskToken Create();
 
-  static constexpr int kInvalidTaskToken = -1;
-  int token_ = kInvalidTaskToken;
+  static constexpr int64_t kInvalidTaskToken = -1;
+  int64_t token_ = kInvalidTaskToken;
 };
 
 // Returns true if a thread checker bound in a different task than the current

@@ -5,6 +5,7 @@
 #ifndef CONTENT_BROWSER_STORAGE_PARTITION_IMPL_H_
 #define CONTENT_BROWSER_STORAGE_PARTITION_IMPL_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <memory>
@@ -55,7 +56,6 @@
 #include "storage/browser/quota/quota_client_type.h"
 #include "storage/browser/quota/quota_settings.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
-#include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/mojom/dom_storage/dom_storage.mojom.h"
@@ -100,6 +100,7 @@ class CdmStorageDataModel;
 class CdmStorageManager;
 #endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
 class CookieStoreManager;
+class CrossThreadNetworkContext;
 class DevToolsBackgroundServicesContextImpl;
 class FileSystemAccessEntryFactory;
 class FileSystemAccessManagerImpl;
@@ -173,6 +174,7 @@ class CONTENT_EXPORT StoragePartitionImpl
   CreateURLLoaderNetworkObserverForNavigationRequest(
       NavigationRequest& navigation_request) override;
   storage::QuotaManager* GetQuotaManager() override;
+  storage::QuotaManagerProxy* GetQuotaManagerProxy() override;
   BackgroundSyncContextImpl* GetBackgroundSyncContext() override;
   storage::FileSystemContext* GetFileSystemContext() override;
   DOMStorageContextWrapper* GetDOMStorageContext() override;
@@ -340,6 +342,7 @@ class CONTENT_EXPORT StoragePartitionImpl
       int32_t request_id,
       const GURL& url,
       bool first_auth_attempt,
+      bool do_not_prompt_for_login,
       const net::AuthChallengeInfo& auth_info,
       const scoped_refptr<net::HttpResponseHeaders>& head_headers,
       mojo::PendingRemote<network::mojom::AuthChallengeResponder>
@@ -352,6 +355,8 @@ class CONTENT_EXPORT StoragePartitionImpl
       OnPlatformLocalNetworkPermissionRequiredCallback callback) override;
   void OnClearSiteData(
       const GURL& url,
+      const std::optional<net::SchemefulSite>& top_level_site,
+      const std::optional<base::UnguessableToken>& nonce,
       const std::string& header_value,
       int load_flags,
       const std::optional<net::CookiePartitionKey>& cookie_partition_key,
@@ -375,6 +380,18 @@ class CONTENT_EXPORT StoragePartitionImpl
 
   // Returns the shared top-level connection to the Storage Service.
   static mojo::Remote<storage::mojom::StorageService>& GetStorageService();
+
+  // Clones the NetworkContext connection. The new receiver is bound to the
+  // same underlying NetworkContext in the NetworkService.
+  // Must be called on the UI thread.
+  void CloneNetworkContext(
+      mojo::PendingReceiver<network::mojom::NetworkContext> receiver);
+
+  // Creates a helper that can be passed to and used on a background sequence
+  // to make calls directly to the NetworkContext, automatically handling
+  // NetworkService crash recovery via pipe-buffering.
+  // Must be called on the UI thread.
+  scoped_refptr<CrossThreadNetworkContext> CreateCrossThreadNetworkContext();
 
   // Binds the mojo endpoint for an `IDBFactory` (which implements
   // `window.indexedDB`).
@@ -481,8 +498,6 @@ class CONTENT_EXPORT StoragePartitionImpl
   // The same as above but for LocalStorage.
   void ResetLocalStorageConnections();
 
-  storage::QuotaManagerProxy* GetQuotaManagerProxy();
-
   // Called by BrowserContextImpl prior to destruction.
   void OnBrowserContextWillBeDestroyed();
 
@@ -509,9 +524,17 @@ class CONTENT_EXPORT StoragePartitionImpl
   void ClearNetworkRestrictionsAfterDelay(
       const std::vector<base::UnguessableToken>& network_restrictions_ids);
 
+  // Returns true if restrictions are currently tracked for
+  // `network_restrictions_id` (including while a delayed clear is pending).
+  bool HasNetworkRestrictions(
+      const base::UnguessableToken& network_restrictions_id) const;
+
   void SetClearNetworkRestrictionsParamsForTesting(
       const base::TimeDelta& delay,
       base::RepeatingClosure callback);
+  size_t GetNetworkRestrictionsCountForTesting() const {
+    return network_restrictions_ids_.size();
+  }
 
   base::UnguessableToken GetPartitionUUIDPerStorageKey(
       const blink::StorageKey& storage_key);
@@ -549,8 +572,8 @@ class CONTENT_EXPORT StoragePartitionImpl
       network::OriginatingProcessId process_id;
       std::optional<url::Origin> worker_origin;
       // Holds the storage key of the worker that owns this network context.
-      // When present, `CalculateStorageKey()` uses this key to scope
-      // Clear-Site-Data filter deletions to the worker's top-level site
+      // When present, `CalculateStorageKeyForClearSiteData()` uses this key to
+      // scope Clear-Site-Data filter deletions to the worker's top-level site
       // partition. Is `std::nullopt` for contexts that lack a worker storage
       // key.
       std::optional<blink::StorageKey> storage_key;
@@ -640,6 +663,7 @@ class CONTENT_EXPORT StoragePartitionImpl
 
   friend class BackgroundSyncManagerTest;
   friend class BackgroundSyncServiceImplTestHarness;
+  friend class BlinkNotificationServiceImplTest;
   friend class CookieStoreManagerTest;
   friend class PaymentAppContentUnitTestBase;
   friend class ServiceWorkerRegistrationTest;
@@ -745,9 +769,10 @@ class CONTENT_EXPORT StoragePartitionImpl
   void CreateURLLoaderFactoryForBrowserProcessInternal(
       mojo::PendingRemote<network::mojom::URLLoaderFactory>* out_factory);
 
-  std::optional<blink::StorageKey> CalculateStorageKey(
+  std::optional<blink::StorageKey> CalculateStorageKeyForClearSiteData(
       const url::Origin& origin,
-      const base::UnguessableToken* nonce);
+      const std::optional<net::SchemefulSite>& top_level_site,
+      const std::optional<base::UnguessableToken>& nonce);
 
   GlobalRenderFrameHostId GetRenderFrameHostIdFromNetworkContext();
 

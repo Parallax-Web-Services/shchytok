@@ -5,18 +5,23 @@
 #include "chrome/browser/pwc/privileged_web_contents.h"
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "base/memory/raw_ptr.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
 #include "chrome/browser/pwc/pwc_component_policy.h"
-#include "chrome/browser/pwc/pwc_features.mojom-features.h"
+#include "chrome/browser/pwc/pwc_permission_delegate.h"
+#include "chrome/browser/pwc/test_support/test_pwc_permission_delegate.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
+#include "components/content_settings/core/common/content_settings_types.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "content/public/browser/file_select_listener.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/media_stream_request.h"
+#include "content/public/browser/page_navigator.h"
+#include "content/public/browser/permission_result.h"
 #include "content/public/browser/preloading.h"
 #include "content/public/browser/preloading_trigger_type.h"
 #include "content/public/browser/render_frame_host.h"
@@ -25,6 +30,7 @@
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/common/drop_data.h"
+#include "content/public/test/navigation_simulator.h"
 #include "content/public/test/test_renderer_host.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
@@ -32,6 +38,9 @@
 #include "third_party/blink/public/mojom/choosers/file_chooser.mojom.h"
 #include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
 #include "third_party/blink/public/mojom/page/draggable_region.mojom.h"
+#include "third_party/blink/public/mojom/permissions/permission_status.mojom.h"
+#include "third_party/blink/public/mojom/window_features/window_features.mojom.h"
+#include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "ui/gfx/geometry/rect.h"
 #include "url/gurl.h"
 #include "url/origin.h"
@@ -42,22 +51,13 @@ namespace {
 std::unique_ptr<FixedPwcPolicyDelegate> MakeTestDelegate() {
   return std::make_unique<FixedPwcPolicyDelegate>(
       std::vector<url::Origin>{
-          url::Origin::Create(GURL("https://pwc-test.example.com"))},
+          url::Origin::Create(GURL("https://pwc-test.example.com")),
+          url::Origin::Create(GURL("https://navigation-only.example.com"))},
       std::vector<url::Origin>{
           url::Origin::Create(GURL("https://pwc-test.example.com"))});
 }
 
-class PrivilegedWebContentsTest : public ChromeRenderViewHostTestHarness {
- public:
-  void SetUp() override {
-    scoped_feature_list_.InitAndEnableFeature(
-        mojom::features::kPrivilegedWebContents);
-    ChromeRenderViewHostTestHarness::SetUp();
-  }
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
-};
+using PrivilegedWebContentsTest = ChromeRenderViewHostTestHarness;
 
 TEST_F(PrivilegedWebContentsTest, CreateOwnsAWebContents) {
   std::unique_ptr<PrivilegedWebContents> pwc = PrivilegedWebContents::Create(
@@ -90,6 +90,19 @@ TEST_F(PrivilegedWebContentsTest, FromWebContentsIsNullForOrdinaryContents) {
   // The harness's own WebContents is not owned by a PrivilegedWebContents.
   EXPECT_EQ(PrivilegedWebContents::FromWebContents(web_contents()), nullptr);
   EXPECT_EQ(PrivilegedWebContents::FromWebContents(nullptr), nullptr);
+}
+
+TEST_F(PrivilegedWebContentsTest, CreatesVisibleByDefault) {
+  std::unique_ptr<PrivilegedWebContents> pwc = PrivilegedWebContents::Create(
+      PrivilegedComponent::kTestComponent, profile(), MakeTestDelegate());
+  EXPECT_EQ(pwc->web_contents()->GetVisibility(), content::Visibility::VISIBLE);
+}
+
+TEST_F(PrivilegedWebContentsTest, CreatesHiddenWhenInitiallyHidden) {
+  std::unique_ptr<PrivilegedWebContents> pwc = PrivilegedWebContents::Create(
+      PrivilegedComponent::kTestComponent, profile(), MakeTestDelegate(),
+      {.initially_hidden = true});
+  EXPECT_EQ(pwc->web_contents()->GetVisibility(), content::Visibility::HIDDEN);
 }
 
 TEST_F(PrivilegedWebContentsTest, DisablesPrerendering) {
@@ -219,6 +232,18 @@ class TestEmbedderDelegate : public PrivilegedWebContents::EmbedderDelegate {
     last_draggable_regions_size_ = regions.size();
   }
 
+  bool HandleWindowCreation(
+      content::RenderFrameHost* opener,
+      const GURL& target_url,
+      ui::mojom::WindowOpenDisposition disposition,
+      const blink::mojom::WindowFeatures& features) override {
+    last_window_creation_opener_ = opener;
+    last_window_creation_url_ = target_url;
+    last_window_creation_disposition_ = disposition;
+    window_creation_count_++;
+    return handle_window_creation_return_value_;
+  }
+
   raw_ptr<content::WebContents> last_keyboard_source_ = nullptr;
   std::optional<blink::WebInputEvent::Type> last_event_type_;
   int keyboard_event_count_ = 0;
@@ -262,6 +287,13 @@ class TestEmbedderDelegate : public PrivilegedWebContents::EmbedderDelegate {
   int pre_keyboard_event_count_ = 0;
   content::KeyboardEventProcessingResult pre_handle_keyboard_return_value_ =
       content::KeyboardEventProcessingResult::HANDLED;
+
+  raw_ptr<content::RenderFrameHost> last_window_creation_opener_ = nullptr;
+  GURL last_window_creation_url_;
+  ui::mojom::WindowOpenDisposition last_window_creation_disposition_ =
+      ui::mojom::WindowOpenDisposition::kUnknown;
+  int window_creation_count_ = 0;
+  bool handle_window_creation_return_value_ = true;
 };
 
 content::MediaResponseCallback BindResultToFuture(
@@ -833,6 +865,12 @@ TEST_F(PrivilegedWebContentsTest, DefaultEmbedderDelegateMethods) {
       blink::WebInputEvent::kNoModifiers, base::TimeTicks::Now());
   EXPECT_EQ(default_delegate.PreHandleKeyboardEvent(web_contents(), key_event),
             content::KeyboardEventProcessingResult::NOT_HANDLED);
+
+  // Default HandleWindowCreation returns false.
+  blink::mojom::WindowFeatures window_features;
+  EXPECT_FALSE(default_delegate.HandleWindowCreation(
+      main_rfh(), GURL("https://example.com"),
+      ui::mojom::WindowOpenDisposition::kNewForegroundTab, window_features));
 }
 
 TEST_F(PrivilegedWebContentsTest, ForwardsCanDragEnterToEmbedderDelegate) {
@@ -937,6 +975,266 @@ TEST_F(PrivilegedWebContentsTest,
   // 2. Null WebContents is rejected.
   pwc->web_contents()->GetDelegate()->DraggableRegionsChanged(regions, nullptr);
   EXPECT_EQ(delegate.draggable_regions_count_, 0);
+}
+
+TEST_F(PrivilegedWebContentsTest,
+       ForwardsHandleWindowCreationToEmbedderDelegate) {
+  std::unique_ptr<PrivilegedWebContents> pwc = PrivilegedWebContents::Create(
+      PrivilegedComponent::kTestComponent, profile(), MakeTestDelegate());
+  TestEmbedderDelegate delegate;
+  content::RenderFrameHost* rfh = pwc->web_contents()->GetPrimaryMainFrame();
+  GURL target_url("https://example.com");
+  blink::mojom::WindowFeatures features;
+
+  // 1. When no embedder delegate is set, returns false.
+  EXPECT_FALSE(pwc->HandleWindowCreation(
+      rfh, target_url, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
+      features));
+
+  pwc->SetEmbedderDelegate(&delegate);
+
+  // 2. Delegate handles and returns true.
+  delegate.handle_window_creation_return_value_ = true;
+  EXPECT_TRUE(pwc->HandleWindowCreation(
+      rfh, target_url, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
+      features));
+  EXPECT_EQ(delegate.last_window_creation_opener_, rfh);
+  EXPECT_EQ(delegate.last_window_creation_url_, target_url);
+  EXPECT_EQ(delegate.last_window_creation_disposition_,
+            ui::mojom::WindowOpenDisposition::kNewForegroundTab);
+  EXPECT_EQ(delegate.window_creation_count_, 1);
+
+  // 3. Delegate returns false.
+  delegate.handle_window_creation_return_value_ = false;
+  EXPECT_FALSE(pwc->HandleWindowCreation(
+      rfh, target_url, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
+      features));
+  EXPECT_EQ(delegate.window_creation_count_, 2);
+
+  // 4. Clearing the delegate stops forwarding and returns false.
+  pwc->SetEmbedderDelegate(nullptr);
+  EXPECT_FALSE(pwc->HandleWindowCreation(
+      rfh, target_url, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
+      features));
+  EXPECT_EQ(delegate.window_creation_count_, 2);
+}
+
+TEST_F(PrivilegedWebContentsTest, OpenURLFromTab_ForwardsToEmbedderDelegate) {
+  std::unique_ptr<PrivilegedWebContents> pwc = PrivilegedWebContents::Create(
+      PrivilegedComponent::kTestComponent, profile(), MakeTestDelegate());
+  TestEmbedderDelegate delegate;
+  pwc->SetEmbedderDelegate(&delegate);
+  content::RenderFrameHost* rfh = pwc->web_contents()->GetPrimaryMainFrame();
+  GURL target_url("https://example.com");
+
+  // 1. Off-PWC disposition (e.g. NEW_BACKGROUND_TAB) forwards to embedder
+  // delegate.
+  content::OpenURLParams params(
+      target_url, content::Referrer(),
+      ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
+      ui::PAGE_TRANSITION_LINK,
+      /*is_renderer_initiated=*/true);
+  params.source_render_process_id = rfh->GetProcess()->GetDeprecatedID();
+  params.source_render_frame_id = rfh->GetRoutingID();
+
+  EXPECT_EQ(pwc->web_contents()->GetDelegate()->OpenURLFromTab(
+                pwc->web_contents(), params, /*navigation_handle_callback=*/{}),
+            nullptr);
+  EXPECT_EQ(delegate.window_creation_count_, 1);
+  EXPECT_EQ(delegate.last_window_creation_opener_, rfh);
+  EXPECT_EQ(delegate.last_window_creation_url_, target_url);
+  EXPECT_EQ(delegate.last_window_creation_disposition_,
+            ui::mojom::WindowOpenDisposition::kNewBackgroundTab);
+
+  // 2. Dispositions (including NEW_WINDOW, CURRENT_TAB, etc.) are forwarded
+  // directly to the embedder delegate so the embedder can decide how to handle.
+  content::OpenURLParams new_window_params(
+      target_url, content::Referrer(),
+      ui::mojom::WindowOpenDisposition::kNewWindow, ui::PAGE_TRANSITION_LINK,
+      /*is_renderer_initiated=*/true);
+  new_window_params.source_render_process_id =
+      rfh->GetProcess()->GetDeprecatedID();
+  new_window_params.source_render_frame_id = rfh->GetRoutingID();
+  EXPECT_EQ(pwc->web_contents()->GetDelegate()->OpenURLFromTab(
+                pwc->web_contents(), new_window_params,
+                /*navigation_handle_callback=*/{}),
+            nullptr);
+  EXPECT_EQ(delegate.window_creation_count_, 2);
+  EXPECT_EQ(delegate.last_window_creation_disposition_,
+            ui::mojom::WindowOpenDisposition::kNewWindow);
+
+  // 3. When source frame ID is not found, falls back to the primary main frame.
+  content::OpenURLParams fallback_rfh_params(
+      target_url, content::Referrer(),
+      ui::mojom::WindowOpenDisposition::kNewPopup, ui::PAGE_TRANSITION_LINK,
+      /*is_renderer_initiated=*/true);
+  EXPECT_EQ(pwc->web_contents()->GetDelegate()->OpenURLFromTab(
+                pwc->web_contents(), fallback_rfh_params,
+                /*navigation_handle_callback=*/{}),
+            nullptr);
+  EXPECT_EQ(delegate.window_creation_count_, 3);
+  EXPECT_EQ(delegate.last_window_creation_opener_, rfh);
+  EXPECT_EQ(delegate.last_window_creation_disposition_,
+            ui::mojom::WindowOpenDisposition::kNewPopup);
+
+  // 4. Different WebContents source is rejected.
+  EXPECT_EQ(pwc->web_contents()->GetDelegate()->OpenURLFromTab(
+                web_contents(), params, /*navigation_handle_callback=*/{}),
+            nullptr);
+  EXPECT_EQ(delegate.window_creation_count_, 3);
+}
+
+TEST_F(PrivilegedWebContentsTest, PermissionDelegateDefaultsToNull) {
+  std::unique_ptr<PrivilegedWebContents> pwc = PrivilegedWebContents::Create(
+      PrivilegedComponent::kTestComponent, profile(), MakeTestDelegate());
+  EXPECT_EQ(pwc->permission_delegate(), nullptr);
+}
+
+class PrivilegedWebContentsPermissionTest : public PrivilegedWebContentsTest {
+ public:
+  void SetUp() override {
+    PrivilegedWebContentsTest::SetUp();
+    pwc_ = PrivilegedWebContents::Create(PrivilegedComponent::kTestComponent,
+                                         profile(), MakeTestDelegate());
+    pwc_->SetPermissionDelegate(std::make_unique<TestPwcPermissionDelegate>());
+    content::NavigationSimulator::NavigateAndCommitFromBrowser(
+        pwc_->web_contents(), GURL("https://pwc-test.example.com"));
+  }
+
+  void TearDown() override {
+    pwc_.reset();
+    PrivilegedWebContentsTest::TearDown();
+  }
+
+  PrivilegedWebContents* pwc() { return pwc_.get(); }
+  TestPwcPermissionDelegate* delegate() {
+    return static_cast<TestPwcPermissionDelegate*>(pwc_->permission_delegate());
+  }
+  content::WebContents* pwc_web_contents() { return pwc_->web_contents(); }
+  content::RenderFrameHost* pwc_main_rfh() {
+    return pwc_->web_contents()->GetPrimaryMainFrame();
+  }
+
+ private:
+  std::unique_ptr<PrivilegedWebContents> pwc_;
+};
+
+TEST_F(PrivilegedWebContentsPermissionTest,
+       SetPermissionDelegateUpdatesDelegate) {
+  EXPECT_NE(pwc()->permission_delegate(), nullptr);
+  pwc()->SetPermissionDelegate(nullptr);
+  EXPECT_EQ(pwc()->permission_delegate(), nullptr);
+  pwc()->SetPermissionDelegate(std::make_unique<TestPwcPermissionDelegate>());
+  EXPECT_NE(pwc()->permission_delegate(), nullptr);
+}
+
+TEST_F(PrivilegedWebContentsPermissionTest,
+       GetPermissionStatus_NullRfhReturnsNullopt) {
+  EXPECT_FALSE(PrivilegedWebContents::GetPermissionStatus(
+                   nullptr, ContentSettingsType::MEDIASTREAM_MIC)
+                   .has_value());
+}
+
+TEST_F(PrivilegedWebContentsPermissionTest,
+       GetPermissionStatus_NonPwcReturnsNullopt) {
+  // web_contents() is the harness WebContents, not a PrivilegedWebContents.
+  EXPECT_FALSE(PrivilegedWebContents::GetPermissionStatus(
+                   main_rfh(), ContentSettingsType::MEDIASTREAM_MIC)
+                   .has_value());
+}
+
+TEST_F(PrivilegedWebContentsPermissionTest,
+       GetPermissionStatus_NoDelegateReturnsDenied) {
+  pwc()->SetPermissionDelegate(nullptr);
+  std::optional<content::PermissionResult> result =
+      PrivilegedWebContents::GetPermissionStatus(
+          pwc_main_rfh(), ContentSettingsType::MEDIASTREAM_MIC);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->status, blink::mojom::PermissionStatus::DENIED);
+  EXPECT_EQ(result->source, content::PermissionStatusSource::FEATURE_POLICY);
+}
+
+TEST_F(PrivilegedWebContentsPermissionTest,
+       GetPermissionStatus_RejectsNonPrimaryMainFrame) {
+  content::RenderFrameHost* subframe =
+      content::RenderFrameHostTester::For(pwc_main_rfh())
+          ->AppendChild("subframe");
+  ASSERT_TRUE(subframe);
+
+  std::optional<content::PermissionResult> result =
+      PrivilegedWebContents::GetPermissionStatus(
+          subframe, ContentSettingsType::MEDIASTREAM_MIC);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->status, blink::mojom::PermissionStatus::DENIED);
+  EXPECT_EQ(result->source, content::PermissionStatusSource::FEATURE_POLICY);
+  EXPECT_EQ(delegate()->call_count(), 0);
+}
+
+TEST_F(PrivilegedWebContentsPermissionTest,
+       GetPermissionStatus_DeniesUntrustedOriginWithoutCallingDelegate) {
+  content::NavigationSimulator::NavigateAndCommitFromBrowser(
+      pwc_web_contents(), GURL("https://navigation-only.example.com"));
+
+  std::optional<content::PermissionResult> result =
+      PrivilegedWebContents::GetPermissionStatus(
+          pwc_main_rfh(), ContentSettingsType::MEDIASTREAM_MIC);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->status, blink::mojom::PermissionStatus::DENIED);
+  EXPECT_EQ(result->source, content::PermissionStatusSource::FEATURE_POLICY);
+  EXPECT_EQ(delegate()->call_count(), 0);
+}
+
+TEST_F(PrivilegedWebContentsPermissionTest,
+       GetPermissionStatus_ForwardsToDelegateOnCapabilityOrigin) {
+  std::optional<content::PermissionResult> result =
+      PrivilegedWebContents::GetPermissionStatus(
+          pwc_main_rfh(), ContentSettingsType::MEDIASTREAM_MIC);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->status, blink::mojom::PermissionStatus::GRANTED);
+  EXPECT_EQ(result->source, content::PermissionStatusSource::UNSPECIFIED);
+  EXPECT_EQ(delegate()->call_count(), 1);
+  EXPECT_EQ(delegate()->last_rfh(), pwc_main_rfh());
+  EXPECT_EQ(delegate()->last_type(), ContentSettingsType::MEDIASTREAM_MIC);
+}
+
+TEST_F(PrivilegedWebContentsPermissionTest,
+       GetPermissionStatus_ReturnsDeniedWhenDelegateReturnsNullopt) {
+  delegate()->set_result(std::nullopt);
+  std::optional<content::PermissionResult> result =
+      PrivilegedWebContents::GetPermissionStatus(
+          pwc_main_rfh(), ContentSettingsType::GEOLOCATION);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->status, blink::mojom::PermissionStatus::DENIED);
+  EXPECT_EQ(result->source, content::PermissionStatusSource::FEATURE_POLICY);
+  EXPECT_EQ(delegate()->call_count(), 1);
+}
+
+TEST_F(PrivilegedWebContentsPermissionTest,
+       GetPermissionStatus_SequentialCallsAndSourcePreserved) {
+  // First call with custom KILL_SWITCH source.
+  delegate()->set_result(
+      content::PermissionResult(blink::mojom::PermissionStatus::DENIED,
+                                content::PermissionStatusSource::KILL_SWITCH));
+  std::optional<content::PermissionResult> result1 =
+      PrivilegedWebContents::GetPermissionStatus(
+          pwc_main_rfh(), ContentSettingsType::MEDIASTREAM_MIC);
+  ASSERT_TRUE(result1.has_value());
+  EXPECT_EQ(result1->status, blink::mojom::PermissionStatus::DENIED);
+  EXPECT_EQ(result1->source, content::PermissionStatusSource::KILL_SWITCH);
+  EXPECT_EQ(delegate()->call_count(), 1);
+  EXPECT_EQ(delegate()->last_type(), ContentSettingsType::MEDIASTREAM_MIC);
+
+  // Second sequential call with nullopt result (defaults to
+  // DENIED/FEATURE_POLICY).
+  delegate()->set_result(std::nullopt);
+  std::optional<content::PermissionResult> result2 =
+      PrivilegedWebContents::GetPermissionStatus(
+          pwc_main_rfh(), ContentSettingsType::GEOLOCATION);
+  ASSERT_TRUE(result2.has_value());
+  EXPECT_EQ(result2->status, blink::mojom::PermissionStatus::DENIED);
+  EXPECT_EQ(result2->source, content::PermissionStatusSource::FEATURE_POLICY);
+  EXPECT_EQ(delegate()->call_count(), 2);
+  EXPECT_EQ(delegate()->last_type(), ContentSettingsType::GEOLOCATION);
 }
 
 }  // namespace

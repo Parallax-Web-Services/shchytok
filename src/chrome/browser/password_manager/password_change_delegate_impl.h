@@ -20,6 +20,7 @@
 #include "chrome/browser/password_manager/password_change_delegate.h"
 #include "chrome/browser/ui/passwords/password_change_ui_controller.h"
 #include "components/password_manager/core/browser/password_form.h"
+#include "components/password_manager/core/browser/password_string.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "services/metrics/public/cpp/ukm_source_id.h"
@@ -51,6 +52,37 @@ class PasswordChangeDelegateImpl : public PasswordChangeDelegate,
   static constexpr char kOtpPresentInMainTabHistogram[] =
       "PasswordManager.OtpPresentInMainTab";
 
+  // Password change flow state used for UMA and UKM. Corresponds to
+  // `CoarseFinalPasswordChangeState` in enums.xml.
+  //
+  // These values are persisted to logs.
+  // Entries should not be renumbered and numeric values should never be reused.
+  // LINT.IfChange(CoarseFinalPasswordChangeState)
+  enum class CoarseFinalPasswordChangeState {
+    // Password change is being offered to the user, waiting for the user to
+    // accept or reject it or waiting for the user to accept privacy notice.
+    kOffered = 0,
+
+    // Password change was canceled by the user.
+    kCanceled = 1,
+
+    // Password is successfully updated.
+    kSuccessful = 2,
+
+    // Password change failed.
+    kFailed = 3,
+
+    // Change password form wasn't found.
+    kFormNotDetected = 4,
+
+    // One time password (OTP) was detected on a page. The flow is stopped, user
+    // input is required.
+    kOtpDetected = 5,
+
+    kMaxValue = kOtpDetected,
+  };
+  // LINT.ThenChange(/tools/metrics/histograms/metadata/password/enums.xml:CoarseFinalPasswordChangeState)
+
   PasswordChangeDelegateImpl(GURL change_password_url,
                              password_manager::PasswordForm credentials,
                              tabs::TabInterface* tab_interface);
@@ -67,8 +99,9 @@ class PasswordChangeDelegateImpl : public PasswordChangeDelegate,
   PasswordChangeActuator* actuator() { return actuator_.get(); }
   PasswordChangeUIController* ui_controller() { return ui_controller_.get(); }
   ModelQualityLogsUploader* logs_uploader() { return logs_uploader_.get(); }
-  std::u16string generated_password() {
-    return actuator_ ? actuator_->GetGeneratedPassword() : std::u16string();
+  password_manager::PasswordString generated_password() const {
+    return actuator_ ? actuator_->GetGeneratedPassword()
+                     : password_manager::PasswordString();
   }
 
   void SetCustomUIController(
@@ -120,8 +153,11 @@ class PasswordChangeDelegateImpl : public PasswordChangeDelegate,
 
   void OnCrossOriginNavigationDetected();
 
-  // Resets all helpers. `hidden_executor_` is kept as it is as user might want
-  // to open it.
+  // Marks an ongoing login check as interrupted, cancels the actuator, and
+  // resets all internal helpers.
+  void CancelOngoingFlow();
+
+  // Resets all internal helpers.
   void ResetInternalState();
 
   void ObserveCrossOriginNavigationInOriginator();

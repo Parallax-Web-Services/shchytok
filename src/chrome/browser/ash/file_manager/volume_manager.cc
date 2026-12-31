@@ -21,6 +21,7 @@
 #include "base/pickle.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_util.h"
+#include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/system/sys_info.h"
 #include "base/task/thread_pool.h"
@@ -454,24 +455,24 @@ void VolumeManager::Shutdown() {
 }
 
 void VolumeManager::AddObserver(VolumeManagerObserver* observer) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  DCHECK(observer);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
+  CHECK(observer, base::NotFatalUntil::M161);
   observers_.AddObserver(observer);
 }
 
 void VolumeManager::RemoveObserver(VolumeManagerObserver* observer) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  DCHECK(observer);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
+  CHECK(observer, base::NotFatalUntil::M161);
   observers_.RemoveObserver(observer);
 }
 
 std::vector<base::WeakPtr<Volume>> VolumeManager::GetVolumeList() {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
 
   std::vector<base::WeakPtr<Volume>> result;
   result.reserve(mounted_volumes_.size());
   for (const auto& volume : mounted_volumes_) {
-    DCHECK(volume);
+    CHECK(volume, base::NotFatalUntil::M161);
     result.push_back(volume->AsWeakPtr());
   }
   return result;
@@ -479,11 +480,11 @@ std::vector<base::WeakPtr<Volume>> VolumeManager::GetVolumeList() {
 
 base::WeakPtr<Volume> VolumeManager::FindVolumeById(
     const std::string& volume_id) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
 
   if (const Volumes::const_iterator it = mounted_volumes_.find(volume_id);
       it != mounted_volumes_.end()) {
-    DCHECK(*it);
+    CHECK(*it, base::NotFatalUntil::M161);
     return (*it)->AsWeakPtr();
   }
 
@@ -492,10 +493,10 @@ base::WeakPtr<Volume> VolumeManager::FindVolumeById(
 
 base::WeakPtr<Volume> VolumeManager::FindVolumeFromPath(
     const base::FilePath& path) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
 
   for (const auto& volume : mounted_volumes_) {
-    DCHECK(volume);
+    CHECK(volume, base::NotFatalUntil::M161);
     const base::FilePath& volume_mount_path = volume->mount_path();
     if (path == volume_mount_path || volume_mount_path.IsParent(path)) {
       return volume->AsWeakPtr();
@@ -508,7 +509,7 @@ base::WeakPtr<Volume> VolumeManager::FindVolumeFromPath(
 void VolumeManager::AddSshfsCrostiniVolume(
     const base::FilePath& sshfs_mount_path,
     const base::FilePath& remote_mount_path) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
   // Ignore if volume already exists.
   if (!DoMountEvent(Volume::CreateForSshfsCrostini(sshfs_mount_path,
                                                    remote_mount_path))) {
@@ -533,7 +534,7 @@ void VolumeManager::AddSftpGuestOsVolume(
     const base::FilePath& sftp_mount_path,
     const base::FilePath& remote_mount_path,
     const guest_os::VmType vm_type) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
   DoMountEvent(Volume::CreateForSftpGuestOs(
       std::move(display_name), sftp_mount_path, remote_mount_path, vm_type));
 }
@@ -541,7 +542,7 @@ void VolumeManager::AddSftpGuestOsVolume(
 void VolumeManager::RemoveSshfsCrostiniVolume(
     const base::FilePath& sshfs_mount_path,
     RemoveSshfsCrostiniVolumeCallback callback) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
   disk_mount_manager_->UnmountPath(
       sshfs_mount_path.value(),
       base::BindOnce(&VolumeManager::OnSshfsCrostiniUnmountCallback,
@@ -553,7 +554,7 @@ void VolumeManager::RemoveSftpGuestOsVolume(
     const base::FilePath& sftp_mount_path,
     const guest_os::VmType vm_type,
     RemoveSshfsCrostiniVolumeCallback callback) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
   disk_mount_manager_->UnmountPath(
       sftp_mount_path.value(),
       base::BindOnce(&VolumeManager::OnSftpGuestOsUnmountCallback,
@@ -563,31 +564,31 @@ void VolumeManager::RemoveSftpGuestOsVolume(
 
 bool VolumeManager::RegisterAndroidFilesDirectoryForTesting(
     const base::FilePath& path) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
   bool result =
       storage::ExternalMountPoints::GetSystemInstance()->RegisterFileSystem(
           file_manager::util::GetAndroidFilesMountPointName(),
           storage::kFileSystemTypeLocal, storage::FileSystemMountOption(),
           path);
-  DCHECK(result);
+  CHECK(result, base::NotFatalUntil::M161);
   return DoMountEvent(Volume::CreateForAndroidFiles(path));
 }
 
 bool VolumeManager::RegisterMediaViewForTesting(
     const std::string& root_document_id) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
   return DoMountEvent(Volume::CreateForMediaView(root_document_id));
 }
 
 bool VolumeManager::RemoveAndroidFilesDirectoryForTesting(
     const base::FilePath& path) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
   DoUnmountEvent(*Volume::CreateForAndroidFiles(path));
   return true;
 }
 
 void VolumeManager::RemoveDownloadsDirectoryForTesting() {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
   base::FilePath path;
   if (FindDownloadsMountPointPath(profile_, &path)) {
     DoUnmountEvent(*Volume::CreateForDownloads(path));
@@ -596,7 +597,7 @@ void VolumeManager::RemoveDownloadsDirectoryForTesting() {
 
 bool VolumeManager::RegisterDownloadsDirectoryForTesting(
     const base::FilePath& path) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
 
   base::FilePath old_path;
   if (FindDownloadsMountPointPath(profile_, &old_path)) {
@@ -624,7 +625,7 @@ bool VolumeManager::RegisterDownloadsDirectoryForTesting(
 
 bool VolumeManager::RegisterCrostiniDirectoryForTesting(
     const base::FilePath& path) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
 
   const bool ok =
       storage::ExternalMountPoints::GetSystemInstance()->RegisterFileSystem(
@@ -652,7 +653,7 @@ bool VolumeManager::AddVolumeForTesting(base::FilePath path,
 }
 
 bool VolumeManager::AddVolumeForTesting(std::unique_ptr<Volume> volume) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
   return DoMountEvent(std::move(volume));
 }
 
@@ -664,19 +665,19 @@ void VolumeManager::RemoveVolumeForTesting(
     const base::FilePath& device_path,
     const std::string& drive_label,
     const std::string& file_system_type) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
   DoUnmountEvent(*Volume::CreateForTesting(path, volume_type, device_type,
                                            read_only, device_path, drive_label,
                                            file_system_type));
 }
 
 void VolumeManager::RemoveVolumeForTesting(const std::string& volume_id) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
   DoUnmountEvent(volume_id);
 }
 
 void VolumeManager::OnFileSystemMounted() {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
 
   // Raise mount event.
   // We can pass ash::MountError::kNone even when authentication is failed
@@ -685,7 +686,7 @@ void VolumeManager::OnFileSystemMounted() {
 }
 
 void VolumeManager::OnFileSystemBeingUnmounted() {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
   DoUnmountEvent(*Volume::CreateForDrive(GetDriveMountPointPath()));
 }
 
@@ -696,7 +697,7 @@ void VolumeManager::OnDriveIntegrationServiceDestroyed() {
 void VolumeManager::OnAutoMountableDiskEvent(
     ash::disks::DiskMountManager::DiskEvent event,
     const ash::disks::Disk& disk) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
 
   // Disregard hidden devices.
   if (disk.is_hidden()) {
@@ -759,7 +760,7 @@ void VolumeManager::OnAutoMountableDiskEvent(
 void VolumeManager::OnDeviceEvent(
     ash::disks::DiskMountManager::DeviceEvent event,
     const std::string& device_path) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
 
   DVLOG(1) << "OnDeviceEvent: " << event << ", " << device_path;
   switch (event) {
@@ -785,7 +786,7 @@ void VolumeManager::OnMountEvent(
     ash::disks::DiskMountManager::MountEvent event,
     ash::MountError error,
     const ash::disks::DiskMountManager::MountPoint& mount_info) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
 
   // Network storage is responsible for doing its own mounting.
   if (mount_info.mount_type == ash::MountType::kNetworkStorage) {
@@ -816,7 +817,7 @@ void VolumeManager::OnFormatEvent(
     ash::FormatError error,
     const std::string& device_path,
     const std::string& device_label) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
   DVLOG(1) << "OnFormatEvent: " << event << ", error = " << error
            << ", device_path = " << device_path;
 
@@ -856,7 +857,7 @@ void VolumeManager::OnRenameEvent(
     ash::RenameError error,
     const std::string& device_path,
     const std::string& device_label) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
   DVLOG(1) << "OnRenameEvent: " << event << ", error = " << error
            << ", device_path = " << device_path;
 
@@ -950,7 +951,7 @@ void VolumeManager::OnProvidedFileSystemMount(
   auto fsp_file_system_url = mount_points->CreateExternalFileSystemURL(
       blink::StorageKey::CreateFirstParty(util::GetFilesAppOrigin()), fsid, {});
   const std::string url = fsp_file_system_url.ToGURL().spec();
-  DCHECK(fsp_file_system_url.is_valid());
+  CHECK(fsp_file_system_url.is_valid(), base::NotFatalUntil::M160);
 
   // Attach the FSP storage device to the fusebox daemon.
   const std::string subdir = FuseBoxSubdirFSP(file_system_info);
@@ -969,7 +970,7 @@ void VolumeManager::OnProvidedFileSystemMount(
         fusebox_fsid, storage::kFileSystemTypeFuseBox,
         storage::FileSystemMountOption(), fusebox_volume->mount_path());
     LOG_IF(ERROR, !result) << "invalid FuseBox FSP mount path";
-    DCHECK(result);
+    CHECK(result, base::NotFatalUntil::M160);
   }
 
   // Mount the fusebox FSP storage device in files app.
@@ -978,7 +979,7 @@ void VolumeManager::OnProvidedFileSystemMount(
 
 void VolumeManager::ConvertFuseBoxFSPVolumeIdToFSPIfNeeded(
     std::string* volume_id) const {
-  DCHECK(volume_id);
+  CHECK(volume_id, base::NotFatalUntil::M160);
 
   static const base::FilePath::CharType kFuseBoxFSPVolumeIdPrefix[] =
       FILE_PATH_LITERAL("fuseboxprovided:fsp:");
@@ -1070,8 +1071,8 @@ void VolumeManager::OnExternalStorageDisabledChangedUnmountCallback(
 }
 
 void VolumeManager::OnArcPlayStoreEnabledChanged(bool enabled) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  DCHECK(IsArcEnabled(profile_));
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
+  CHECK(IsArcEnabled(profile_), base::NotFatalUntil::M160);
   const bool mounting =
       arc::ShouldAlwaysMountAndroidVolumesInFilesForTesting() || enabled;
 
@@ -1150,7 +1151,7 @@ void VolumeManager::OnRemovableStorageAttached(
   // Resolve mtp storage name and get MtpStorageInfo.
   std::string storage_name;
   base::RemoveChars(info.location(), kRootPath, &storage_name);
-  DCHECK(!storage_name.empty());
+  CHECK(!storage_name.empty(), base::NotFatalUntil::M160);
   if (get_mtp_storage_info_callback_.is_null()) {
     storage_monitor::StorageMonitor::GetInstance()
         ->media_transfer_protocol_manager()
@@ -1218,7 +1219,7 @@ void VolumeManager::DoAttachMtpStorage(
         fsid, storage::kFileSystemTypeDeviceMediaAsFileStorage,
         storage::FileSystemMountOption(), path);
     LOG_IF(ERROR, !result) << "invalid MTP mount path";
-    DCHECK(result);
+    CHECK(result, base::NotFatalUntil::M160);
   }
 
   // Register the MTP storage device with the MTPDeviceMapService.
@@ -1241,7 +1242,7 @@ void VolumeManager::DoAttachMtpStorage(
   auto mtp_file_system_url = mount_points->CreateExternalFileSystemURL(
       blink::StorageKey::CreateFirstParty(util::GetFilesAppOrigin()), fsid, {});
   const std::string url = mtp_file_system_url.ToGURL().spec();
-  DCHECK(mtp_file_system_url.is_valid());
+  CHECK(mtp_file_system_url.is_valid(), base::NotFatalUntil::M160);
 
   // Attach the MTP storage device to the fusebox daemon.
   std::string subdir = FuseBoxSubdirMTP(info.device_id());
@@ -1260,7 +1261,7 @@ void VolumeManager::DoAttachMtpStorage(
         fusebox_fsid, storage::kFileSystemTypeFuseBox,
         storage::FileSystemMountOption(), fusebox_volume->mount_path());
     LOG_IF(ERROR, !result) << "invalid FuseBox MTP mount path";
-    DCHECK(result);
+    CHECK(result, base::NotFatalUntil::M160);
   }
 
   // Mount the fusebox MTP storage device in files app.
@@ -1278,7 +1279,7 @@ void VolumeManager::OnRemovableStorageDetached(
     if (it == end) {
       return;
     }
-    DCHECK(*it);
+    CHECK(*it, base::NotFatalUntil::M160);
     if ((*it)->source_path().value() == info.location()) {
       break;
     }
@@ -1347,7 +1348,7 @@ void VolumeManager::OnDocumentsProviderRootAdded(
       arc::kDocumentsProviderMountPointName,
       arc::GetDocumentsProviderMountPathSuffix(authority, root_id));
   const std::string url = adp_file_system_url.ToGURL().spec();
-  DCHECK(adp_file_system_url.is_valid());
+  CHECK(adp_file_system_url.is_valid(), base::NotFatalUntil::M160);
 
   // Attach the ADP storage device to the fusebox daemon.
   std::string subdir = FuseBoxSubdirADP(authority, root_id);
@@ -1365,7 +1366,7 @@ void VolumeManager::OnDocumentsProviderRootAdded(
         fusebox_fsid, storage::kFileSystemTypeFuseBox,
         storage::FileSystemMountOption(), fusebox_volume->mount_path());
     LOG_IF(ERROR, !result) << "invalid FuseBox ADP mount path";
-    DCHECK(result);
+    CHECK(result, base::NotFatalUntil::M160);
   }
 
   // Mount the fusebox ADP storage device in files app.
@@ -1441,7 +1442,7 @@ void VolumeManager::AddSmbFsVolume(const base::FilePath& mount_point,
 }
 
 void VolumeManager::RemoveSmbFsVolume(const base::FilePath& mount_point) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
 
   DoUnmountEvent(*Volume::CreateForSmb(mount_point, ""));
 }
@@ -1535,7 +1536,7 @@ void VolumeManager::OnStorageMonitorInitialized() {
 
 bool VolumeManager::DoMountEvent(std::unique_ptr<Volume> volume_ptr,
                                  ash::MountError error) {
-  DCHECK(volume_ptr);
+  CHECK(volume_ptr, base::NotFatalUntil::M160);
   const Volume& volume = *volume_ptr;
 
   // Archive files are mounted globally in system. We however don't want to show
@@ -1547,7 +1548,7 @@ bool VolumeManager::DoMountEvent(std::unique_ptr<Volume> volume_ptr,
     bool from_current_profile =
         profile_->GetPath().IsParent(volume.source_path());
     for (const auto& mounted_volume : mounted_volumes_) {
-      DCHECK(mounted_volume);
+      CHECK(mounted_volume, base::NotFatalUntil::M160);
       if (mounted_volume->mount_path().IsParent(volume.source_path())) {
         from_current_profile = true;
         break;
@@ -1579,8 +1580,9 @@ bool VolumeManager::DoMountEvent(std::unique_ptr<Volume> volume_ptr,
       UMA_HISTOGRAM_ENUMERATION("FileBrowser.VolumeType", volume.type(),
                                 NUM_VOLUME_TYPE);
     } else {
-      DCHECK(volume_ptr);
-      DCHECK_EQ((*it)->volume_id(), volume.volume_id());
+      CHECK(volume_ptr, base::NotFatalUntil::M160);
+      CHECK_EQ((*it)->volume_id(), volume.volume_id(),
+               base::NotFatalUntil::M160);
 
       // It is possible for a Volume object with different properties to be
       // inserted here. Replace the Volume in |mounted_volumes_|.
@@ -1588,7 +1590,7 @@ bool VolumeManager::DoMountEvent(std::unique_ptr<Volume> volume_ptr,
       VLOG(1) << "Replaced volume '" << volume.volume_id() << "'";
     }
 
-    DCHECK_EQ(&volume, it->get());
+    CHECK_EQ(&volume, it->get(), base::NotFatalUntil::M160);
   }
 
   for (auto& observer : observers_) {
@@ -1600,7 +1602,7 @@ bool VolumeManager::DoMountEvent(std::unique_ptr<Volume> volume_ptr,
 
 void VolumeManager::DoUnmountEvent(Volumes::const_iterator it,
                                    const ash::MountError error) {
-  DCHECK(it != mounted_volumes_.end());
+  CHECK(it != mounted_volumes_.end(), base::NotFatalUntil::M160);
 
   // Hold a reference to the removed Volume from |mounted_volumes_|, because
   // OnVolumeMounted() will access it.
@@ -1684,7 +1686,7 @@ void VolumeManager::MountDownloadsVolume(bool read_only) {
   const base::FilePath localVolume =
       file_manager::util::GetMyFilesFolderForProfile(profile_);
   const bool success = RegisterDownloadsMountPoint(profile_, localVolume);
-  DCHECK(success);
+  CHECK(success, base::NotFatalUntil::M160);
   DoMountEvent(Volume::CreateForDownloads(localVolume, {}, nullptr, read_only));
 
   // Asynchronously record the disk usage for the downloads path.
@@ -1703,7 +1705,7 @@ void VolumeManager::UnmountDownloadsVolume() {
 }
 
 void VolumeManager::MountArcRoots() {
-  DCHECK(IsArcEnabled(profile_));
+  CHECK(IsArcEnabled(profile_), base::NotFatalUntil::M160);
   if (arc_volumes_mounted_) {
     return;
   }
@@ -1719,7 +1721,7 @@ void VolumeManager::MountArcRoots() {
 }
 
 void VolumeManager::UnmountArcRoots() {
-  DCHECK(IsArcEnabled(profile_));
+  CHECK(IsArcEnabled(profile_), base::NotFatalUntil::M160);
   if (!arc_volumes_mounted_) {
     return;
   }

@@ -7,11 +7,13 @@
 #include <algorithm>
 
 #include "base/containers/span.h"
+#include "base/feature_list.h"
 #include "base/location.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "third_party/blink/public/platform/task_type.h"
 #include "third_party/blink/renderer/platform/heap/persistent.h"
+#include "third_party/blink/renderer/platform/loader/fetch/response_body_loader.h"
 #include "third_party/blink/renderer/platform/wtf/functional.h"
 
 namespace blink {
@@ -57,7 +59,12 @@ DataPipeBytesConsumer::~DataPipeBytesConsumer() {}
 
 BytesConsumer::Result DataPipeBytesConsumer::BeginRead(
     base::span<const char>& buffer) {
-  DCHECK(!is_in_two_phase_read_);
+  if (base::FeatureList::IsEnabled(
+          kPreventReentrantResponseBodyLoaderStateChange)) {
+    CHECK(!is_in_two_phase_read_);
+  } else {
+    DCHECK(!is_in_two_phase_read_);
+  }
   buffer = {};
   if (state_ == InternalState::kClosed)
     return Result::kDone;
@@ -134,7 +141,11 @@ BytesConsumer::Result DataPipeBytesConsumer::EndRead(size_t read) {
   return Result::kOk;
 }
 
-mojo::ScopedDataPipeConsumerHandle DataPipeBytesConsumer::DrainAsDataPipe() {
+mojo::ScopedDataPipeConsumerHandle DataPipeBytesConsumer::DrainAsDataPipe(
+    DrainedDataPipeClient** client) {
+  if (client) {
+    *client = nullptr;
+  }
   DCHECK(!is_in_two_phase_read_);
   watcher_.Cancel();
   mojo::ScopedDataPipeConsumerHandle data_pipe = std::move(data_pipe_);

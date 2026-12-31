@@ -26,8 +26,9 @@
 #include "ui/base/models/image_model.h"
 #include "ui/base/mojom/dialog_button.mojom.h"
 #include "ui/base/mojom/ui_base_types.mojom-shared.h"
-#include "ui/base/window_open_disposition.h"
+#include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "ui/gfx/image/image_skia.h"
+#include "ui/views/bubble/bubble_dialog_delegate_view.h"
 #include "ui/views/bubble/bubble_dialog_model_host.h"
 #include "ui/views/view.h"
 #include "ui/views/view_class_properties.h"
@@ -65,7 +66,7 @@ class WebAppLaunchDialogDelegate : public WebAppModalDialogDelegate {
     if (provider) {
       apps::AppLaunchParams params(
           app_id_, apps::LaunchContainer::kLaunchContainerWindow,
-          WindowOpenDisposition::NEW_WINDOW,
+          ui::mojom::WindowOpenDisposition::kNewWindow,
           apps::LaunchSource::kFromWebInstallApi);
 
       provider->command_manager().ScheduleCommand(
@@ -100,6 +101,10 @@ class WebAppLaunchDialogDelegate : public WebAppModalDialogDelegate {
       return;
     }
     dialog_model()->host()->Close();
+  }
+
+  base::WeakPtr<WebAppModalDialogDelegate> GetWeakPtr() override {
+    return weak_ptr_factory_.GetWeakPtr();
   }
 
   base::WeakPtr<WebAppLaunchDialogDelegate> AsWeakPtr() {
@@ -172,12 +177,18 @@ void ShowWebInstallAppLaunchDialog(
   views::Widget* launch_dialog_widget =
       constrained_window::ShowWebModalDialogViews(dialog.release(),
                                                   web_contents);
+  if (!delegate_weak_ptr) {
+    return;
+  }
   if (IsWidgetCurrentSizeSmallerThanPreferredSize(launch_dialog_widget,
                                                   kLaunchMaxShrinkage)) {
     delegate_weak_ptr->CloseDialogAsIgnored();
     return;
   }
   delegate_weak_ptr->OnWidgetShownStartTracking(launch_dialog_widget);
+  if (!delegate_weak_ptr) {
+    return;
+  }
 
   InstallDialogTestResponse auto_response =
       GetPwaInstallationDialogAutoResponseForTesting();  // IN-TEST

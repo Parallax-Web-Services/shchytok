@@ -57,7 +57,7 @@ import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.util.DefaultBrowserInfo;
 import org.chromium.components.browser_ui.widget.gesture.BackPressHandler;
 import org.chromium.components.browser_ui.widget.gesture.OnSystemNavigationObserver;
-import org.chromium.components.dom_distiller.core.DomDistillerUrlUtils;
+import org.chromium.components.web_distiller.core.WebDistillerUrlUtils;
 import org.chromium.content_public.browser.LoadUrlParams;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.ui.base.PageTransition;
@@ -252,8 +252,13 @@ public class CustomTabActivityNavigationController
                         assertNonNull(mIntentDataProvider.getIntent()), transition));
 
         // The sender of an intent can't be trusted, so we navigate from an opaque Origin to
-        // avoid sending same-site cookies.
-        params.setInitiatorOrigin(Origin.createOpaqueOrigin());
+        // avoid sending same-site cookies. Callers that have verified who really initiated the
+        // navigation (e.g. TWA share targets, whose action URL is verified to be within the
+        // app's scope) set the initiator themselves; don't clobber that. See
+        // crbug.com/40061291.
+        if (params.getInitiatorOrigin() == null) {
+            params.setInitiatorOrigin(Origin.createOpaqueOrigin());
+        }
 
         // Notifies PreloadingImpl that a navigation to CCT is happening. This is used to calculate
         // the recall of CCT prefetch's attempt. Please see
@@ -358,8 +363,8 @@ public class CustomTabActivityNavigationController
 
         boolean openedInBrowser = true;
         GURL gurl = tab.getUrl();
-        if (DomDistillerUrlUtils.isDistilledPage(gurl)) {
-            gurl = DomDistillerUrlUtils.getOriginalUrlFromDistillerUrl(gurl);
+        if (WebDistillerUrlUtils.isDistilledPage(gurl)) {
+            gurl = WebDistillerUrlUtils.getOriginalUrlFromDistillerUrl(gurl);
         }
         String url = gurl.getSpec();
         if (TextUtils.isEmpty(url)) url = mIntentDataProvider.getUrlToLoad();

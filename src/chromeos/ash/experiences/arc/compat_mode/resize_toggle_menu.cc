@@ -115,10 +115,10 @@ ResizeToggleMenu::MenuButtonView::MenuButtonView(PressedCallback callback,
   ash::TypographyProvider::Get()->StyleLabel(ash::TypographyToken::kCrosButton2,
                                              *label);
 
+  // The border is only used to inset the contents; it is never painted.
   SetBorder(views::CreateRoundedRectBorder(kBorderThicknessDp, kButtonRadius,
-                                           gfx::kPlaceholderColor));
-  SetBackground(views::CreateRoundedRectBackground(gfx::kPlaceholderColor,
-                                                   kButtonRadius));
+                                           SK_ColorTRANSPARENT));
+  UpdateColors();
 
   const int focus_ring_radius = 16;
   // With Jellyroll, the ring should have a 4dp gap from the view. Setting a
@@ -144,11 +144,6 @@ void ResizeToggleMenu::MenuButtonView::SetSelected(bool is_selected) {
   UpdateColors();
 }
 
-void ResizeToggleMenu::MenuButtonView::OnThemeChanged() {
-  views::Button::OnThemeChanged();
-  UpdateColors();
-}
-
 gfx::Size ResizeToggleMenu::MenuButtonView::CalculatePreferredSize(
     const views::SizeBounds& available_size) const {
   constexpr int kWidth = 96;
@@ -164,9 +159,10 @@ void ResizeToggleMenu::MenuButtonView::UpdateColors() {
   title_->SetEnabledColor(is_selected_ ? cros_tokens::kCrosSysOnPrimary
                                        : cros_tokens::kCrosSysOnSurface);
 
-  background()->SetColor(is_selected_ ? cros_tokens::kCrosSysPrimary
-                                      : cros_tokens::kCrosSysSystemOnBase);
-  GetBorder()->SetColor(SK_ColorTRANSPARENT);
+  SetBackground(views::CreateRoundedRectBackground(
+      is_selected_ ? cros_tokens::kCrosSysPrimary
+                   : cros_tokens::kCrosSysSystemOnBase,
+      kButtonRadius));
 }
 
 BEGIN_METADATA(ResizeToggleMenu, MenuButtonView)

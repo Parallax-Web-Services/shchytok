@@ -124,7 +124,7 @@ def GenerateBundleApks(
         # form of "<lang>-r<region>", so just provide the language code instead.
         locales = [
             resource_utils.ToAndroidLocaleName(l).split('-')[0]
-            for l in system_image_locales
+            for l in system_image_locales  # noqa: E741
         ]
         device_spec = _CreateDeviceSpec(
             bundle_path, minimal_sdk_version, locales
@@ -217,7 +217,7 @@ def GenerateBundleApks(
 
         # Avoid rebuilding (saves ~20s) when the input files have not changed. This
         # is essential when calling the apk_operations.py script multiple times with
-        # the same bundle (e.g. out/Debug/bin/monochrome_public_bundle run).
+        # the same bundle (e.g. out/Debug/bin/chrome_public_bundle run).
         md5_check.CallAndRecordIfStale(
             rebuild,
             input_paths=input_paths,

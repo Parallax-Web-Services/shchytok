@@ -5,9 +5,10 @@
 #include "third_party/blink/renderer/core/layout/inline/inline_layout_algorithm.h"
 
 #include <memory>
+#include <ranges>
 
+#include "base/check.h"
 #include "base/compiler_specific.h"
-#include "base/containers/adapters.h"
 #include "base/metrics/histogram_macros.h"
 #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom-shared.h"
 #include "third_party/blink/renderer/core/css/resolver/style_resolver.h"
@@ -64,7 +65,8 @@ class LineBreakStrategy {
                     const InlineNode& node,
                     const ComputedStyle& block_style,
                     const InlineBreakToken* break_token,
-                    const ColumnSpannerPath* column_spanner_path) {
+                    const ColumnSpannerPath* column_spanner_path)
+      : context_(context) {
     if (!column_spanner_path) {
       const TextWrapStyle text_wrap = block_style.GetTextWrapStyle();
       if (text_wrap == TextWrapStyle::kBalance) [[unlikely]] {
@@ -94,8 +96,31 @@ class LineBreakStrategy {
 #endif  // EXPENSIVE_DCHECKS_ARE_ON()
   }
 
+  ~LineBreakStrategy() {
+    if (did_prepare_ && RuntimeEnabledFeatures::
+                            ScoreLineBreakerUnconsumedLeadingFloatsEnabled())
+        [[unlikely]] {
+      ResetPrepared();
+    }
+  }
+
   bool NeedsToPrepare() const {
     return initiate_balancing_ || use_score_line_break_;
+  }
+
+  bool DidPrepare() const { return did_prepare_; }
+
+  void ResetPrepared() {
+    if (!did_prepare_) {
+      return;
+    }
+    did_prepare_ = false;
+    if (score_line_break_context_) {
+      score_line_break_context_->Reset();
+    }
+    if (initiate_balancing_) {
+      context_->SetBalancedAvailableWidth(std::nullopt);
+    }
   }
 
   void Prepare(InlineChildLayoutContext* context,
@@ -106,6 +131,7 @@ class LineBreakStrategy {
                const LeadingFloats& leading_floats,
                const InlineBreakToken* break_token,
                ExclusionSpace* exclusion_space) {
+    did_prepare_ = true;
     if (initiate_balancing_) {
       Balance(context, node, space, opportunities, line_opportunity,
               leading_floats, break_token, exclusion_space);
@@ -131,6 +157,7 @@ class LineBreakStrategy {
   }
 
   void DidCreateLine(bool is_end_paragraph) {
+    did_prepare_ = false;
     if (score_line_break_context_) [[unlikely]] {
       score_line_break_context_->DidCreateLine(is_end_paragraph);
     }
@@ -217,20 +244,34 @@ class LineBreakStrategy {
     }
   }
 
+  InlineChildLayoutContext* context_ = nullptr;
   bool initiate_balancing_ = false;
   bool use_score_line_break_ = false;
+  bool did_prepare_ = false;
   ScoreLineBreakContext* score_line_break_context_ = nullptr;
 };
 
 void PlaceRelativePositionedItems(const ConstraintSpace& constraint_space,
                                   LogicalLineItems* line_box) {
+  const WritingDirectionMode writing_direction =
+      constraint_space.GetWritingDirection();
   for (auto& child : *line_box) {
-    const auto* physical_fragment = child.GetPhysicalFragment();
+    const auto* physical_fragment =
+        DynamicTo<PhysicalBoxFragment>(child.GetPhysicalFragment());
     if (!physical_fragment) {
       continue;
     }
-    child.rect.offset += ComputeRelativeOffsetForInline(
-        constraint_space, physical_fragment->Style());
+    // Storing the relative insets for an inline-box is handled within:
+    // `InlineLayoutStateStack::BoxData::CreateBoxFragment`
+    if (physical_fragment->IsInlineBox()) {
+      continue;
+    }
+    const PhysicalBoxStrut insets =
+        ComputeRelativeInsets(physical_fragment->Style(), writing_direction,
+                              constraint_space.AvailableSize());
+    physical_fragment->GetMutableForPositioned().SetUsedPositionInsets(insets);
+    child.rect.offset +=
+        ComputeRelativeOffsetForInline(insets, writing_direction);
   }
 }
 
@@ -342,7 +383,7 @@ ALWAYS_INLINE InlineLayoutAlgorithm::LineClampState
 InlineLayoutAlgorithm::GetLineClampState(const LineInfo* line_info) const {
   const ConstraintSpace& space = GetConstraintSpace();
   LineClampData line_clamp_data = space.GetLineClampData();
-  if (line_clamp_data.ShouldHideForPaint()) {
+  if (line_clamp_data.IsHidden()) {
     return LineClampState::kHide;
   }
   if (!(line_info && line_info->IsBlockInInline()) &&
@@ -456,11 +497,11 @@ void InlineLayoutAlgorithm::CreateLine(const LineLayoutOpportunity& opportunity,
   }
 
   // With the CSSLineClamp feature, if we're past the clamp point, we mark every
-  // inline item in the line as hidden for paint.
+  // inline item in the line as hidden due to layout.
   if (line_clamp_state == LineClampState::kHide) [[unlikely]] {
-    container_builder_.SetIsHiddenForPaint(true);
+    container_builder_.SetIsHiddenDueToLayout(true);
     for (auto& child : *line_box) {
-      child.is_hidden_for_paint = true;
+      child.is_hidden_due_to_layout = true;
     }
   }
 
@@ -530,6 +571,13 @@ void InlineLayoutAlgorithm::CreateLine(const LineLayoutOpportunity& opportunity,
     PlaceFloatingObjects(line_box_metrics, opportunity,
                          line_info->ComputeBlockStartAdjustment(), line_info,
                          line_box);
+    if (RuntimeEnabledFeatures::RubyDeferFloatsEnabled()) {
+      for (const auto& annotation_line : line_container->AnnotationLineList()) {
+        PlaceFloatingObjects(line_box_metrics, opportunity,
+                             line_info->ComputeBlockStartAdjustment(),
+                             line_info, annotation_line.line_items);
+      }
+    }
   }
 
   // Apply any relative positioned offsets to *items* which have relative
@@ -792,7 +840,8 @@ void InlineLayoutAlgorithm::PlaceOutOfFlowObjects(
   bool is_ltr = IsLtr(line_info.BaseDirection());
 
   for (LogicalLineItem& child : *line_box) {
-    has_preceding_inline_level_content |= child.HasInFlowFragment();
+    has_preceding_inline_level_content |=
+        child.HasInFlowFragment() || child.has_non_empty_inline_box_start;
 
     const LayoutObject* box = child.out_of_flow_positioned_box;
     if (!box)
@@ -801,7 +850,7 @@ void InlineLayoutAlgorithm::PlaceOutOfFlowObjects(
     // All children within the linebox are positioned relative to the baseline,
     // then shifted later using LineBoxFragmentBuilder::MoveInBlockDirection.
     LogicalOffset static_offset(LayoutUnit(), -metrics.ascent);
-    if (box->StyleRef().IsOriginalDisplayInlineType()) {
+    if (box->Style().IsOriginalDisplayInlineType()) {
       // An inline-level OOF element positions itself within the line, at the
       // position it would have been if it was in-flow.
       static_offset.inline_offset = child.rect.offset.inline_offset;
@@ -832,14 +881,15 @@ void InlineLayoutAlgorithm::PlaceOutOfFlowObjects(
 
   if (has_rtl_block_level_out_of_flow_objects) [[unlikely]] {
     has_preceding_inline_level_content = false;
-    for (LogicalLineItem& child : base::Reversed(*line_box)) {
+    for (LogicalLineItem& child : std::views::reverse(*line_box)) {
       const LayoutObject* box = child.out_of_flow_positioned_box;
       if (!box) {
-        has_preceding_inline_level_content |= child.HasInFlowFragment();
+        has_preceding_inline_level_content |=
+            child.HasInFlowFragment() || child.has_non_empty_inline_box_start;
         continue;
       }
       if (has_preceding_inline_level_content &&
-          !box->StyleRef().IsOriginalDisplayInlineType()) {
+          !box->Style().IsOriginalDisplayInlineType()) {
         child.rect.offset.block_offset += metrics.LineHeight();
       }
     }
@@ -1210,6 +1260,30 @@ const LayoutResult* InlineLayoutAlgorithm::Layout() {
     container_builder_.Reset();
     container_builder_.SetExclusionSpace(initial_exclusion_space);
     is_line_created = false;
+    if (line_break_strategy.DidPrepare() &&
+        RuntimeEnabledFeatures::
+            ScoreLineBreakerUnconsumedLeadingFloatsEnabled()) [[unlikely]] {
+      // A previous opportunity failed; rollback prepared line-break state so
+      // the next opportunity can prepare cleanly.
+      line_break_strategy.ResetPrepared();
+    }
+    if (ScoreLineBreakContext* score_context =
+            context_->GetScoreLineBreakContext();
+        score_context && !score_context->GetLineInfoList().IsEmpty()) {
+      const bool has_mismatched_start =
+          break_token
+              ? score_context->GetLineInfoList().Front().Start() !=
+                    break_token->Start()
+              : !score_context->GetLineInfoList().Front().Start().IsZero();
+      if ((!leading_floats.Empty() || opportunities_index > 0 ||
+           has_mismatched_start) &&
+          RuntimeEnabledFeatures::
+              ScoreLineBreakerUnconsumedLeadingFloatsEnabled()) [[unlikely]] {
+        // Cached lines were computed before these leading floats were
+        // positioned (or for a previous opportunity/pass) and cannot be reused.
+        score_context->GetLineInfoList().Clear();
+      }
+    }
 
     LineLayoutOpportunity line_opportunity =
         opportunity.ComputeLineLayoutOpportunity(constraint_space,
@@ -1229,10 +1303,10 @@ const LayoutResult* InlineLayoutAlgorithm::Layout() {
       line_info.SetBfcOffset({line_opportunity.line_left_offset,
                               line_opportunity.bfc_block_offset});
     } else {
-      LineBreaker line_breaker(Node(), LineBreakerMode::kContent,
-                               constraint_space, line_opportunity,
-                               leading_floats, break_token,
-                               column_spanner_path_, &GetExclusionSpace());
+      LineBreaker line_breaker(
+          Node(), LineBreakerMode::kContent, constraint_space, line_opportunity,
+          leading_floats, break_token, column_spanner_path_,
+          context_->GetFragmentedOofContainer(), &GetExclusionSpace());
       line_break_strategy.SetupLineBreaker(context_, line_breaker);
       if (RuntimeEnabledFeatures::CSSLineClampLineBreakingEllipsisEnabled() &&
           GetLineClampState(nullptr) == LineClampState::kLineClampEllipsis) {
@@ -1263,7 +1337,8 @@ const LayoutResult* InlineLayoutAlgorithm::Layout() {
             LineBreaker line_breaker_without_ellipsis(
                 Node(), LineBreakerMode::kContent, constraint_space,
                 line_opportunity, leading_floats, break_token,
-                column_spanner_path_, &GetExclusionSpace());
+                column_spanner_path_, context_->GetFragmentedOofContainer(),
+                &GetExclusionSpace());
             line_break_strategy.SetupLineBreaker(context_,
                                                  line_breaker_without_ellipsis);
             LineInfo line_info_without_ellipsis;
@@ -1576,7 +1651,7 @@ InlineLayoutAlgorithm::DoesRemainderFitInLineWithoutEllipsis(
     // ellipsis. So we set `current` to the end of the last result that doesn't
     // hang (if any), or the start of the first result otherwise.
     current = line_info.Results()[0].Start();
-    for (auto& item_result : base::Reversed(line_info.Results())) {
+    for (auto& item_result : std::views::reverse(line_info.Results())) {
       if (item_result.item->EndCollapseType() !=
               InlineItem::kOpaqueToCollapsing &&
           !item_result.has_only_pre_wrap_trailing_spaces) {
@@ -1646,7 +1721,7 @@ InlineLayoutAlgorithm::DoesRemainderFitInLineWithoutEllipsis(
             if (!item.Style()->ShouldBreakSpaces()) {
               UChar last_char = text[item.EndOffset() - 1];
               has_hanging_whitespace =
-                  Character::IsOtherSpaceSeparator(last_char) ||
+                  unicode::IsOtherSpaceSeparator(last_char) ||
                   (item.Style()->ShouldPreserveWhiteSpaces() &&
                    item.Style()->ShouldWrapLine() &&
                    (last_char == uchar::kSpace || last_char == uchar::kTab));
@@ -1730,8 +1805,12 @@ InlineLayoutAlgorithm::DoesRemainderFitInLineWithoutEllipsis(
 void InlineLayoutAlgorithm::PositionLeadingFloats(
     ExclusionSpace& exclusion_space,
     LeadingFloats& leading_floats) {
-  if (GetBreakToken() && GetBreakToken()->IsInParallelBlockFlow()) {
-    // Bail, and let the line breaker deal with any kind of parallel flow.
+  if (GetBreakToken() &&
+      (GetBreakToken()->IsInParallelBlockFlow() ||
+       (RuntimeEnabledFeatures::RubySkipLeadingFloatsEnabled() &&
+        GetBreakToken()->RubyData()))) {
+    // Bail, and let the line breaker deal with any kind of parallel flow or
+    // ruby continuation.
     return;
   }
 
@@ -1741,16 +1820,20 @@ void InlineLayoutAlgorithm::PositionLeadingFloats(
   for (; index < items.size(); ++index) {
     const InlineItem& item = *items[index];
 
-    // Abort if we've found something non-empty.
-    if (!item.IsEmptyItem())
+    // Abort if we've found something non-empty, or a ruby column (which may
+    // be handled by a sub-LineBreaker with empty LeadingFloats).
+    if (!item.IsEmptyItem() ||
+        (RuntimeEnabledFeatures::RubySkipLeadingFloatsEnabled() &&
+         item.Type() == InlineItem::kOpenRubyColumn)) {
       break;
+    }
 
     if (item.Type() != InlineItem::kFloating) {
       continue;
     }
 
     container_builder_.AddAdjoiningObjectTypes(
-        item.GetLayoutObject()->StyleRef().Floating(
+        item.GetLayoutObject()->Style().Floating(
             GetConstraintSpace().Direction()) == EFloat::kLeft
             ? kAdjoiningFloatLeft
             : kAdjoiningFloatRight);
@@ -1771,7 +1854,7 @@ void InlineLayoutAlgorithm::PositionLeadingFloats(
       }
     }
 
-    leading_floats.Add(positioned_float, parallel_break_token);
+    leading_floats.Add(index, positioned_float, parallel_break_token);
   }
 
   leading_floats.SetHandledIndex(index);
@@ -1789,8 +1872,11 @@ PositionedFloat InlineLayoutAlgorithm::PositionFloat(
       GetConstraintSpace().GetLineClampData().FloatState();
 
   BlockNode child(To<LayoutBox>(floating_object));
+  // TODO(crbug.com/40267498): Set this up properly, or verify that this will
+  // do.
+  FragmentationLayoutInput fragmentation;
   UnpositionedFloat unpositioned_float(
-      child, /* break_token */ nullptr, space.AvailableSize(),
+      child, fragmentation, space.AvailableSize(),
       child.IsReplaced() ? space.ReplacedChildPercentageResolutionSize()
                          : space.PercentageResolutionSize(),
       origin_bfc_offset, space, Style(), space.FragmentainerBlockSize(),
@@ -1798,6 +1884,8 @@ PositionedFloat InlineLayoutAlgorithm::PositionFloat(
 
   PositionedFloat positioned_float =
       ::blink::PositionFloat(&unpositioned_float, exclusion_space);
+  // Ensure `NeedsCollectInlines` isn't set, or it may cause security risks.
+  CHECK(!Node().GetLayoutBox()->NeedsCollectInlines());
 
   if (positioned_float.minimum_space_shortage) {
     container_builder_.PropagateSpaceShortage(

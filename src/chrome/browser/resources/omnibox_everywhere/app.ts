@@ -10,30 +10,33 @@ import '/strings.m.js';
 import '//resources/cr_components/composebox/composebox_voice_search.js';
 import '//resources/cr_components/most_visited/most_visited.js';
 import '//resources/cr_components/search/animated_glow.js';
+import '//resources/cr_elements/cr_icon/cr_icon.js';
+import '//resources/cr_elements/icons.html.js';
 
-import {TabUploadOrigin} from '//resources/cr_components/composebox/common.js';
+import {ColorChangeUpdater} from '//resources/cr_components/color_change_listener/colors_css_updater.js';
 import type {ComposeboxState} from '//resources/cr_components/composebox/common.js';
 import type {ComposeboxVoiceSearchElement, VoicePermissionPromptState} from '//resources/cr_components/composebox/composebox_voice_search.js';
-import type {MostVisitedElement} from '//resources/cr_components/most_visited/most_visited.js';
-import {browserProxyFactory} from '//resources/cr_components/most_visited/most_visited.mojom-webui.js';
+import {browserProxyFactory as mostVisitedProxyFactory} from '//resources/cr_components/most_visited/most_visited.mojom-webui.js';
 import type {MostVisitedInfo} from '//resources/cr_components/most_visited/most_visited.mojom-webui.js';
 import type {SearchAnimatedGlowElement} from '//resources/cr_components/search/animated_glow.js';
 import {SearchboxBrowserProxy} from '//resources/cr_components/searchbox/searchbox_browser_proxy.js';
+import {I18nMixinLit} from '//resources/cr_elements/i18n_mixin_lit.js';
 import {EventTracker} from '//resources/js/event_tracker.js';
 import {loadTimeData} from '//resources/js/load_time_data.js';
 import {getDeepActiveElement} from '//resources/js/util.js';
 import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
-import {FreStage} from '//resources/mojo/components/omnibox/browser/searchbox.mojom-webui.js';
+import type {PropertyValues} from '//resources/lit/v3_0/lit.rollup.js';
+import {FreStage, TabAttachmentSource} from '//resources/mojo/components/omnibox/browser/searchbox.mojom-webui.js';
 import type {FreState, PageCallbackRouter} from '//resources/mojo/components/omnibox/browser/searchbox.mojom-webui.js';
 import {ModelMode, ToolMode} from '//resources/mojo/components/omnibox/composebox/composebox_query.mojom-webui.js';
 
 import {getCss} from './app.css.js';
 import {getHtml} from './app.html.js';
-import {OmniboxEverywhereBrowserProxyImpl} from './browser_proxy.js';
 import type {OmniboxEverywhereComposeboxElement} from './composebox.js';
 import {FreChinMode} from './fre_chin.js';
 import type {ShowHotkeyDropdownDetail} from './fre_chin.js';
 import type {OmniboxEverywhereOmniboxElement} from './omnibox.js';
+import {browserProxyFactory} from './omnibox_everywhere.mojom-webui.js';
 import type {ComposeboxInitialState} from './omnibox_everywhere.mojom-webui.js';
 
 const PERMISSION_PROMPT_CSS_CLASS = 'permission-prompt-showing';
@@ -50,17 +53,13 @@ export interface OmniboxEverywhereAppElement {
   $: {
     content: HTMLElement,
     dialogAnchor: HTMLElement,
-    searchbox: OmniboxEverywhereOmniboxElement,
-    composebox: OmniboxEverywhereComposeboxElement,
-    mostVisited: MostVisitedElement,
-    voiceSearchDialog: HTMLDialogElement,
-    voiceSearchCardContainer: HTMLElement,
-    voiceSearchGlow: SearchAnimatedGlowElement,
-    voiceSearch: ComposeboxVoiceSearchElement,
   };
 }
 
-export class OmniboxEverywhereAppElement extends CrLitElement {
+const OmniboxEverywhereAppElementBase = I18nMixinLit(CrLitElement);
+
+export class OmniboxEverywhereAppElement extends
+    OmniboxEverywhereAppElementBase {
   static get is() {
     return 'omnibox-everywhere-app';
   }
@@ -89,18 +88,11 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
 
   static override get properties() {
     return {
-      omniboxPopupDebugEnabled_: {
-        type: Boolean,
-        reflect: true,
-      },
       isComposeboxMode_: {type: Boolean},
       searchboxLayoutMode_: {type: String},
-      caretAnimationsEnabled_: {type: Boolean},
-      disableComposeboxAnimation_: {type: Boolean},
       usePecApi_: {type: Boolean},
       isOblongShape_: {type: Boolean},
       contextManagementInComposeboxEnabled_: {type: Boolean},
-      composeboxState_: {type: Object},
       showVoiceSearchOverlay_: {
         type: Boolean,
         reflect: true,
@@ -119,6 +111,21 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
         reflect: true,
         attribute: 'small-loomnibox',
       },
+      dynamicSizing_: {
+        type: Boolean,
+        reflect: true,
+        attribute: 'dynamic-sizing',
+      },
+      dynamicSizingWidth_: {
+        type: Number,
+        reflect: true,
+        attribute: 'dynamic-sizing-width',
+      },
+      smallFont_: {
+        type: Boolean,
+        reflect: true,
+        attribute: 'small-font',
+      },
       hideTitle_: {type: Boolean},
       freStage_: {type: Number},
       hotkeyTokens_: {type: Array},
@@ -128,29 +135,24 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
         reflect: true,
         attribute: 'is-active',
       },
-      isPendingScreenshot_: {type: Boolean},
+      isExpanded_: {type: Boolean},
+      isPendingContextUpload_: {type: Boolean},
     };
   }
 
-  protected accessor omniboxPopupDebugEnabled_ =
-      loadTimeData.getBoolean('omniboxPopupDebugEnabled');
   protected accessor isHotkeyDropdownOpen_: boolean = false;
   protected accessor isActive_: boolean = true;
+  private accessor isExpanded_: boolean = true;
   protected accessor isComposeboxMode_: boolean = false;
-  protected accessor isPendingScreenshot_: boolean = false;
+  protected accessor isPendingContextUpload_: boolean = false;
   protected accessor searchboxLayoutMode_: string =
       loadTimeData.getString('searchboxLayoutMode');
-  protected accessor caretAnimationsEnabled_: boolean =
-      loadTimeData.getBoolean('caretAnimationEnabled');
-  protected accessor disableComposeboxAnimation_: boolean =
-      loadTimeData.getBoolean('composeboxAnimationDisabled');
   protected accessor usePecApi_: boolean =
       loadTimeData.getBoolean('contextualMenuUsePecApi');
   protected accessor isOblongShape_: boolean =
       loadTimeData.getBoolean('contextButtonShapeIsOblong');
   protected accessor contextManagementInComposeboxEnabled_: boolean =
       loadTimeData.getBoolean('contextManagementInComposeboxEnabled');
-  protected accessor composeboxState_: ComposeboxState|null = null;
   protected accessor showVoiceSearchOverlay_: boolean = false;
   protected accessor hasVoiceSearchError_: boolean = false;
   protected accessor voiceSearchTranscript_: string = '';
@@ -164,10 +166,15 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
       loadTimeData.getBoolean('omniboxEverywhereMostVisitedEnabled');
   protected accessor smallLoomnibox_: boolean =
       loadTimeData.getBoolean('smallLoomnibox');
+  protected accessor dynamicSizing_: boolean =
+      loadTimeData.getBoolean('dynamicSizing');
+  protected accessor dynamicSizingWidth_: number =
+      loadTimeData.getInteger('dynamicSizingWidth');
+  protected accessor smallFont_: boolean = loadTimeData.getBoolean('smallFont');
   protected accessor hideTitle_: boolean =
       loadTimeData.getBoolean('omniboxEverywhereMostVisitedHideTitle');
-  protected accessor hasMostVisitedTiles_: boolean = false;
-  protected accessor freStage_: FreStage =
+  private accessor hasMostVisitedTiles_: boolean = false;
+  private accessor freStage_: FreStage =
       (loadTimeData.valueExists('initialFreStage') ?
            loadTimeData.getInteger('initialFreStage') :
            FreStage.kNone) as FreStage;
@@ -178,23 +185,39 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
 
   private isPersistentMode_: boolean =
       loadTimeData.getBoolean('isPersistentMode');
-  private screenshotOriginWasSearchbox_: boolean = false;
+  // Tracks whether the current pending context upload (screenshot capture or
+  // native file chooser) was initiated while the user was in the Searchbox
+  // (`!isComposeboxMode_`) rather than already inside the Composebox. If the
+  // user cancels the picker, this flag tells `onContextUploadCancelled` to
+  // return the view back to the Searchbox instead of leaving an empty
+  // Composebox open.
+  private contextUploadOriginWasSearchbox_: boolean = false;
   private eventTracker_ = new EventTracker();
   private mostVisitedListenerId_: number|null = null;
   private searchboxListenerIds_: number[] = [];
   private omniboxEverywhereListenerIds_: number[] = [];
   private wasJustActivated_ = false;
   private activationTimeoutId_: number|null = null;
+  private impressionRecordedForSession_ = false;
+
+  constructor() {
+    super();
+    ColorChangeUpdater.forDocument().start();
+  }
 
   override connectedCallback() {
     super.connectedCallback();
+    ColorChangeUpdater.forDocument().refreshColorsCss();
     this.isActive_ = !this.isPersistentMode_ || document.hasFocus();
     this.eventTracker_.add(window, 'focus', this.onWindowFocus_.bind(this));
     this.eventTracker_.add(window, 'blur', this.onWindowBlur_.bind(this));
     this.eventTracker_.add(window, 'click', this.onAppClick_.bind(this));
+    this.eventTracker_.add(window, 'mousedown', this.onMousedown_.bind(this));
+    this.eventTracker_.add(this, 'text-input-focused', () => {
+      this.isExpanded_ = true;
+    });
     this.eventTracker_.add(
-        document.documentElement, 'visibilitychange',
-        this.onVisibilitychange_.bind(this));
+        document, 'visibilitychange', this.onVisibilitychange_.bind(this));
     this.eventTracker_.add(
         window, 'keydown', (e: KeyboardEvent) => this.onKeyDown_(e));
     this.setupListeners_();
@@ -208,16 +231,32 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
     this.removeListeners_();
   }
 
+  override willUpdate(changedProperties: PropertyValues<this>) {
+    super.willUpdate(changedProperties);
+    if (this.dynamicSizing_) {
+      // In persistent mode, rest in the small 408px state (3 MVT tiles) until
+      // the text input is focused; then stay expanded (5 tiles) until the
+      // browser demotes the widget (`onDemoted_`). Transient window blurs
+      // (e.g. native menus) intentionally do not shrink it.
+      this.smallLoomnibox_ = this.isResting_();
+    }
+  }
+
+  override updated(changedProperties: PropertyValues<this>) {
+    super.updated(changedProperties);
+    this.maybeRecordFreImpression_();
+  }
+
   private setupListeners_() {
     const onOpenComposebox = (initialState: ComposeboxInitialState|null) => {
       const state: Partial<ComposeboxState> = {};
-      let isPendingScreenshot = false;
+      let isPendingContextUpload = false;
       if (initialState) {
         if (initialState.tab) {
           state.files = [{
             ...initialState.tab,
             delayUpload: false,
-            origin: TabUploadOrigin.CONTEXT_MENU,
+            origin: TabAttachmentSource.kContextMenu,
           }];
         }
         if (initialState.fileToken && initialState.fileInfo) {
@@ -234,32 +273,50 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
             initialState.model !== ModelMode.kUnspecified) {
           state.model = initialState.model;
         }
-        if (initialState.isPendingScreenshot) {
-          isPendingScreenshot = true;
+        if (initialState.isPendingContextUpload) {
+          isPendingContextUpload = true;
         }
       }
-      this.openComposebox(state, isPendingScreenshot);
+      this.openComposebox(state, isPendingContextUpload);
     };
 
     const onContextMenuClosed = () => {
       this.composebox?.onContextMenuClosed();
       this.searchbox?.onContextMenuClosed();
+      // The composebox restores input focus after its context menu closes,
+      // except at the 480px resting size, where focusing would expand it.
+      if (this.isComposeboxMode_ && !this.isResting_()) {
+        this.focusActiveInput_();
+      }
     };
 
-    const onScreenshotCaptureCancelled = async () => {
-      this.isPendingScreenshot_ = false;
-      if (this.screenshotOriginWasSearchbox_) {
-        this.screenshotOriginWasSearchbox_ = false;
+    // Invoked when a pending screenshot capture or native file chooser is
+    // cancelled. If the upload flow started from the Searchbox (which
+    // pre-transitioned into the collapsed Composebox pill so the widget could
+    // shrink before presenting the native UI), restore the Searchbox view and
+    // focus its input; otherwise keep the existing Composebox open and restore
+    // its suggestions.
+    const onContextUploadCancelled = async () => {
+      this.isPendingContextUpload_ = false;
+      if (this.contextUploadOriginWasSearchbox_) {
+        this.contextUploadOriginWasSearchbox_ = false;
+        const text = this.composebox?.input || '';
         this.setIsComposebox_(false);
         await this.updateComplete;
+        if (text) {
+          this.searchbox?.setInputText?.(text);
+        }
         this.searchbox?.focusInput?.();
         return;
       }
-      this.composebox?.onScreenshotCaptureCancelled();
+      this.composebox?.onContextUploadCancelled();
     };
 
     this.searchboxListenerIds_.push(
         this.callbackRouter_.setFreState.addListener((state: FreState) => {
+          if (this.freStage_ !== state.stage) {
+            this.impressionRecordedForSession_ = false;
+          }
           this.freStage_ = state.stage;
           this.hotkeyTokens_ = state.currentHotkeyTokens;
           const freElement =
@@ -278,7 +335,7 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
 
     if (this.mostVisitedEnabled_) {
       this.mostVisitedListenerId_ =
-          browserProxyFactory.getInstance()
+          mostVisitedProxyFactory.getInstance()
               .callbackRouter.setMostVisitedInfo.addListener(
                   (info: MostVisitedInfo) => {
                     this.hasMostVisitedTiles_ =
@@ -287,20 +344,31 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
     }
 
     const omniboxEverywhereCallbackRouter =
-        OmniboxEverywhereBrowserProxyImpl.getInstance().callbackRouter;
+        browserProxyFactory.getInstance().callbackRouter;
     this.omniboxEverywhereListenerIds_.push(
         omniboxEverywhereCallbackRouter.openComposebox.addListener(
             onOpenComposebox),
         omniboxEverywhereCallbackRouter.onContextMenuClosed.addListener(
             onContextMenuClosed),
-        omniboxEverywhereCallbackRouter.onScreenshotCaptureCancelled
-            .addListener(onScreenshotCaptureCancelled),
+        omniboxEverywhereCallbackRouter.onOverflowMenuClosed.addListener(
+            () => this.searchbox?.onOverflowMenuClosed()),
+        omniboxEverywhereCallbackRouter.onContextUploadCancelled
+            .addListener(onContextUploadCancelled),
+        omniboxEverywhereCallbackRouter.focusInput.addListener(() => {
+          // Expand even if the input can't take focus (e.g. under the FRE
+          // intro modal).
+          this.isExpanded_ = true;
+          this.focusActiveInput_();
+        }),
+        omniboxEverywhereCallbackRouter.onDemoted.addListener(() => {
+          this.onDemoted_();
+        }),
     );
   }
 
   private removeListeners_() {
     if (this.mostVisitedListenerId_ !== null) {
-      browserProxyFactory.getInstance().callbackRouter.removeListener(
+      mostVisitedProxyFactory.getInstance().callbackRouter.removeListener(
           this.mostVisitedListenerId_);
       this.mostVisitedListenerId_ = null;
     }
@@ -309,7 +377,7 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
     }
     this.searchboxListenerIds_ = [];
     const omniboxEverywhereCallbackRouter =
-        OmniboxEverywhereBrowserProxyImpl.getInstance().callbackRouter;
+        browserProxyFactory.getInstance().callbackRouter;
     for (const id of this.omniboxEverywhereListenerIds_) {
       omniboxEverywhereCallbackRouter.removeListener(id);
     }
@@ -325,30 +393,37 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
    * 2. WebUI internal action handlers and DOM custom events.
    */
   async openComposebox(
-      state?: Partial<ComposeboxState>, isPendingScreenshot: boolean = false) {
+      state?: Partial<ComposeboxState>,
+      isPendingContextUpload: boolean = false) {
     if (this.isComposeboxMode_) {
-      this.isPendingScreenshot_ = isPendingScreenshot;
-      this.screenshotOriginWasSearchbox_ = false;
-      if (this.composebox) {
-        this.composebox.isPendingScreenshot = isPendingScreenshot;
-      }
-      if (!this.composebox || !state) {
-        return;
-      }
-      for (const file of state.files ?? []) {
-        if ('tabId' in file) {
-          this.composebox.addTabContextHandleCallback(file);
-        } else if ('token' in file && 'fileInfo' in file) {
-          this.composebox.addFileContextFromBrowser(file.token, file.fileInfo);
+      this.isPendingContextUpload_ = isPendingContextUpload;
+      this.contextUploadOriginWasSearchbox_ = false;
+      if (this.composebox && state) {
+        for (const file of state.files ?? []) {
+          if ('tabId' in file) {
+            this.composebox.addTabContextHandleCallback(file);
+          } else if ('token' in file && 'fileInfo' in file) {
+            this.composebox.addFileContextFromBrowser(
+                file.token, file.fileInfo);
+          }
+        }
+        if (state.mode !== undefined && state.mode !== ToolMode.kUnspecified) {
+          this.composebox.getSearchboxHandler().setActiveToolMode(
+              state.mode, false);
+        }
+        if (state.model !== undefined &&
+            state.model !== ModelMode.kUnspecified) {
+          this.composebox.getSearchboxHandler().setActiveModelMode(
+              state.model, false);
         }
       }
-      if (state.mode !== undefined && state.mode !== ToolMode.kUnspecified) {
-        this.composebox.getSearchboxHandler().setActiveToolMode(
-            state.mode, false);
-      }
-      if (state.model !== undefined && state.model !== ModelMode.kUnspecified) {
-        this.composebox.getSearchboxHandler().setActiveModelMode(
-            state.model, false);
+      if (this.composebox) {
+        this.composebox.isPendingContextUpload = isPendingContextUpload;
+        // Focus the input after a + menu action (e.g. picking a model), as
+        // entering composebox mode does below.
+        if (!isPendingContextUpload && state) {
+          this.composebox.focusInput();
+        }
       }
       return;
     }
@@ -357,13 +432,13 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
     // (e.g. when clicking a tool or attaching a tab from the '+' context menu).
     const text = this.searchbox ? this.searchbox.getInputText?.() || '' : '';
     // Calls setActiveToolMode(initialMode) directly without passing mode down
-    // through composeboxState_. This prevents
+    // through composebox.state. This prevents
     // ComposeboxEmbedderMixin.updateState() from mistakenly calling
     // handleToolClick() and toggling off the active tool mode.
     const {mode: initialMode = ToolMode.kUnspecified, ...stateForComposebox} =
         state ?? {};
 
-    this.composeboxState_ = {
+    const composeboxState: ComposeboxState = {
       text,
       files: [],
       mode: ToolMode.kUnspecified,
@@ -375,11 +450,11 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
       SearchboxBrowserProxy.getInstance().handler.setActiveToolMode(
           initialMode, false);
     }
-    // Set isPendingScreenshot_ for this transition into Composebox mode so that
-    // the newly mounted composebox element receives the property binding and
-    // suppresses suggestions / glow animation until capture completes.
-    this.isPendingScreenshot_ = isPendingScreenshot;
-    this.screenshotOriginWasSearchbox_ = isPendingScreenshot;
+    // Set isPendingContextUpload_ for this transition into Composebox mode so
+    // that the newly mounted composebox element receives the property binding
+    // and suppresses suggestions / glow animation until capture completes.
+    this.isPendingContextUpload_ = isPendingContextUpload;
+    this.contextUploadOriginWasSearchbox_ = isPendingContextUpload;
     // Clear any active autocomplete suggestion matches on the omnibox searchbox
     // so stale dropdown results do not linger or flash when switching modes or
     // if the user subsequently exits Composebox back to Omnibox.
@@ -387,8 +462,9 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
     this.setIsComposebox_(true);
     await this.updateComplete;
     if (this.composebox) {
+      this.composebox.state = composeboxState;
       this.composebox.focusInput();
-      if (!isPendingScreenshot) {
+      if (!isPendingContextUpload) {
         this.composebox.playGlowAnimation();
         this.composebox.queryAutocomplete(/*clearMatches=*/ true);
       }
@@ -403,6 +479,27 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
     return (this.freStage_ === FreStage.kShortcutSetupChin ||
             this.freStage_ === FreStage.kShortcutReminderChin) &&
         !this.isComposeboxMode_;
+  }
+
+  private maybeRecordFreImpression_() {
+    if (this.impressionRecordedForSession_ || !this.isActive_ ||
+        document.visibilityState !== 'visible') {
+      return;
+    }
+    let selector: string|null = null;
+    if (this.isFreIntroModal_()) {
+      selector = 'fre-modal';
+    } else if (this.isFreShortcutSetupChin_()) {
+      selector = '#freShortcutSetupChin';
+    } else if (this.isFreShortcutReminderChin_()) {
+      selector = '#freShortcutReminderChin';
+    }
+    if (!selector || !this.shadowRoot?.querySelector(selector)) {
+      return;
+    }
+    this.impressionRecordedForSession_ = true;
+    SearchboxBrowserProxy.getInstance().handler.recordFreImpression(
+        this.freStage_);
   }
 
   protected isMostVisitedHidden_(): boolean {
@@ -426,13 +523,21 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
         FreChinMode.SHORTCUT_REMINDER;
   }
 
+  protected getMaxMostVisitedTiles_(): number {
+    return this.smallLoomnibox_ ? 3 : 5;
+  }
+
+  protected onMostVisitedCloseClick_() {
+    this.hasMostVisitedTiles_ = false;
+    browserProxyFactory.getInstance().handler.onDismissMostVisited();
+  }
+
   private setIsComposebox_(isComposebox: boolean) {
     if (this.isComposeboxMode_ === isComposebox) {
       return;
     }
     this.isComposeboxMode_ = isComposebox;
-    OmniboxEverywhereBrowserProxyImpl.getInstance().handler.setIsComposebox(
-        isComposebox);
+    browserProxyFactory.getInstance().handler.setIsComposebox(isComposebox);
   }
 
   protected onFreClose_() {
@@ -498,26 +603,27 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
     SearchboxBrowserProxy.getInstance().handler.openHotkeySettings();
   }
   protected async onOpenComposebox_(e: CustomEvent<ComposeboxState>) {
-    this.composeboxState_ = e.detail;
-    this.screenshotOriginWasSearchbox_ = false;
+    this.contextUploadOriginWasSearchbox_ = false;
     this.setIsComposebox_(true);
     await this.updateComplete;
     const composebox =
         this.shadowRoot?.querySelector<OmniboxEverywhereComposeboxElement>(
             'omnibox-everywhere-composebox');
     if (composebox) {
+      composebox.state = e.detail;
       composebox.focusInput();
       composebox.playGlowAnimation();
     }
   }
 
   protected async onCloseComposebox_() {
-    this.composeboxState_ = null;
-    this.isPendingScreenshot_ = false;
-    this.screenshotOriginWasSearchbox_ = false;
+    this.isPendingContextUpload_ = false;
+    this.contextUploadOriginWasSearchbox_ = false;
     this.setIsComposebox_(false);
     await this.updateComplete;
-    this.focusActiveInput_();
+    if (!this.isResting_()) {
+      this.focusActiveInput_();
+    }
   }
 
   private onKeyDown_(e: KeyboardEvent) {
@@ -541,15 +647,12 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
       const searchbox =
           this.shadowRoot?.querySelector<OmniboxEverywhereOmniboxElement>(
               'omnibox-everywhere-omnibox');
-      if (searchbox) {
-        const inputElement = searchbox.getInputElement();
-        if (inputElement && inputElement.getInputValue()) {
-          inputElement.setInputText('');
-          searchbox.clearAutocompleteMatches();
-          searchbox.focusInput();
-          e.preventDefault();
-          return;
-        }
+      if (searchbox && searchbox.getInputText()) {
+        searchbox.setInputText('');
+        searchbox.clearAutocompleteMatches();
+        searchbox.focusInput();
+        e.preventDefault();
+        return;
       }
     }
 
@@ -558,12 +661,20 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
   }
 
   protected async onComposeboxSubmit_() {
-    this.composeboxState_ = null;
     this.isComposeboxMode_ = false;
-    this.isPendingScreenshot_ = false;
-    this.screenshotOriginWasSearchbox_ = false;
+    this.isPendingContextUpload_ = false;
+    this.contextUploadOriginWasSearchbox_ = false;
     await this.updateComplete;
-    this.focusActiveInput_();
+    if (!this.isResting_()) {
+      this.focusActiveInput_();
+    }
+  }
+
+  // Whether the window is in its 480px resting state (persistent dynamic sizing
+  // mode, not yet expanded by the text input). Focusing the input expands it,
+  // so automatic refocusing is skipped while resting.
+  private isResting_(): boolean {
+    return this.dynamicSizing_ && this.isPersistentMode_ && !this.isExpanded_;
   }
 
   private shouldAutoFocusInput_(): boolean {
@@ -586,10 +697,33 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
     } else {
       this.searchbox?.focusInput();
     }
+    this.isExpanded_ = true;
+  }
+
+  private onDemoted_() {
+    this.isExpanded_ = false;
+    if (this.showVoiceSearchOverlay_) {
+      this.onVoiceSearchOverlayClose_();
+    }
+    // Clear active element focus on demotion so Blink's `FocusController`
+    // does not auto-restore `<input>` focus when `web_contents()->Focus()`
+    // runs on `WM_ACTIVATE(WA_CLICKACTIVE)` before `WM_LBUTTONDOWN`.
+    const activeEl = getDeepActiveElement();
+    if (activeEl instanceof HTMLElement && activeEl !== document.body) {
+      activeEl.blur();
+    }
+    this.clearActivationTimeout_();
   }
 
   private onWindowFocus_() {
     this.isActive_ = true;
+    this.maybeRecordFreImpression_();
+    // In persistent dynamic sizing mode, only the text input expands the
+    // window. Activation (e.g. a click on a button, a drag, or closing a menu)
+    // only restores input focus if the window is already expanded.
+    if (this.isResting_()) {
+      return;
+    }
     this.focusActiveInput_();
     this.wasJustActivated_ = true;
     if (this.activationTimeoutId_ !== null) {
@@ -602,7 +736,23 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
   }
 
   private onWindowBlur_() {
-    if (this.isHotkeyDropdownOpen_) {
+    // Ignore transient `window` blur events while a native modal UI (the hotkey
+    // dropdown, screenshot picker, or native file chooser sheet) temporarily
+    // takes OS window focus away from the Omnibox Everywhere WebContents.
+    // Otherwise, in persistent mode, `this.isActive_ = false` would shrink the
+    // widget width (`smallLoomnibox_ = true`) while the native sheet/picker is
+    // anchored to it.
+    //
+    // Once `<omnibox-everywhere-composebox>` is mounted, read its live
+    // `composebox.isPendingContextUpload` property rather than `app.ts`'s
+    // initial `this.isPendingContextUpload_` field: when a file upload
+    // completes (`addFileContextFromBrowser`) or the user types in the input
+    // (`onInputInput`), `composebox.ts` clears its own `isPendingContextUpload`
+    // flag directly without notifying `app.ts`, so consulting `this.composebox`
+    // ensures subsequent real window blurs deactivate the app normally.
+    if (this.isHotkeyDropdownOpen_ ||
+        (this.composebox ? this.composebox.isPendingContextUpload :
+                           this.isPendingContextUpload_)) {
       return;
     }
     if (this.isPersistentMode_) {
@@ -623,6 +773,27 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
     }
   }
 
+  // When the browser implements window dragging itself (Aura today), a press
+  // on a window drag region (`app-region: drag`) still reaches the page. Its
+  // default action would move focus out of the input (closing the dropdown and
+  // shrinking the window under the cursor right before the drag starts) and
+  // start a text or image selection. `app-region` is inherited, so the pressed
+  // element's computed value approximates the browser's draggable region. The
+  // browser subtracts all no-drag boxes, so don't nest `drag` in `no-drag`.
+  private onMousedown_(e: MouseEvent) {
+    const target = e.composedPath()[0];
+    // Text fields keep their default action, so clicking one focuses it.
+    if (target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        (target instanceof HTMLElement && target.isContentEditable)) {
+      return;
+    }
+    if (e.button === 0 && target instanceof Element &&
+        getComputedStyle(target).getPropertyValue('app-region') === 'drag') {
+      e.preventDefault();
+    }
+  }
+
   private clearActivationTimeout_() {
     this.wasJustActivated_ = false;
     if (this.activationTimeoutId_ !== null) {
@@ -633,16 +804,25 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
 
   private async onVisibilitychange_() {
     if (document.visibilityState !== 'visible') {
+      this.impressionRecordedForSession_ = false;
+      if (this.showVoiceSearchOverlay_) {
+        this.onVoiceSearchOverlayClose_();
+      }
       return;
     }
 
     await this.updateComplete;
+    this.maybeRecordFreImpression_();
+    if (this.isResting_()) {
+      return;
+    }
     this.focusActiveInput_();
   }
 
   // TODO(b/540973063): Extract common voice search lifecycle handling into
   // SearchboxMixin.
   protected async onOpenVoiceSearch_() {
+    this.isExpanded_ = true;
     this.showVoiceSearchOverlay_ = true;
     this.voiceSearchListening_ = true;
     this.voiceSearchReceivedSpeech_ = false;
@@ -670,10 +850,12 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
     this.showVoiceSearchOverlay_ = false;
     this.hasVoiceSearchError_ = false;
     this.voiceSearchListening_ = false;
+    this.style.removeProperty('--transcript-lines');
   }
 
   protected onVoicePermissionChanged_(
       e: CustomEvent<VoicePermissionPromptState>) {
+    e.preventDefault();
     if (e.detail.isOpened) {
       this.voiceSearchListening_ = false;
     } else {
@@ -732,6 +914,11 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
     this.voiceSearchTranscript_ = '';
   }
 
+  protected onVoiceSearchTranscriptLinesChanged_(
+      e: CustomEvent<{value: number}>) {
+    this.style.setProperty('--transcript-lines', `${e.detail.value}`);
+  }
+
   protected onVoiceSearchTranscriptUpdate_(e: CustomEvent<string>) {
     this.voiceSearchTranscript_ = e.detail;
   }
@@ -755,7 +942,9 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
     }
 
     if (this.isComposeboxMode_) {
-      const composebox = this.$.composebox;
+      const composebox =
+          this.shadowRoot.querySelector<OmniboxEverywhereComposeboxElement>(
+              '#composebox');
       if (composebox) {
         composebox.setInputText(trimmedQuery);
         if (submit) {
@@ -770,7 +959,9 @@ export class OmniboxEverywhereAppElement extends CrLitElement {
         }
       }
     } else {
-      const searchbox = this.$.searchbox;
+      const searchbox =
+          this.shadowRoot.querySelector<OmniboxEverywhereOmniboxElement>(
+              '#searchbox');
       if (searchbox) {
         searchbox.setInputText(trimmedQuery);
         if (submit) {

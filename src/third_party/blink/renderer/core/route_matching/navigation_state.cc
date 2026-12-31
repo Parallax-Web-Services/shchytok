@@ -29,16 +29,24 @@ NavigationState* NavigationState::Create(Document& document,
                                          const KURL& old_url,
                                          const KURL& new_url,
                                          Element* source_element) {
+  Element* previous_source = nullptr;
+  if (NavigationState* previous_state = Get(&document)) {
+    previous_source = previous_state->GetSourceElement();
+  }
   auto* navigation_state = MakeGarbageCollected<NavigationState>(
       document, old_url, new_url, source_element);
   Supplement<Document>::ProvideTo<NavigationState>(document, navigation_state);
-  if (source_element) {
+  if (previous_source && previous_source != source_element) {
+    previous_source->PseudoStateChanged(CSSSelector::kPseudoNavigationSource);
+  }
+  if (source_element && source_element != previous_source) {
     source_element->PseudoStateChanged(CSSSelector::kPseudoNavigationSource);
   }
   return navigation_state;
 }
 
 NavigationState* NavigationState::CreateFromActivation(Document& document) {
+  DCHECK(RuntimeEnabledFeatures::RouteMatchingEnabled());
   NavigationActivation* activation =
       document.domWindow()->navigation()->activation();
   if (!activation) {
@@ -87,14 +95,21 @@ void NavigationState::AttemptFinishNavigationAndDestroy(Document* document) {
 }
 
 void NavigationState::SetNavigationStarted() {
-  // Need to update active style right away, or view transitions might glitch.
   StyleEngine& style_engine = GetDocument().GetStyleEngine();
+  if (!style_engine.NeedsStyleUpdateOnNavigation()) {
+    return;
+  }
+  DCHECK(RuntimeEnabledFeatures::RouteMatchingEnabled());
+  // Need to update active style right away, or view transitions might glitch.
   style_engine.SetNeedsActiveStyleUpdate(GetDocument());
   style_engine.UpdateActiveStyle();
 }
 
 void NavigationState::SetCommitted() {
   phase_ = NavigationPhase::kCommitted;
+  if (!RuntimeEnabledFeatures::NavigationTypeAndPhaseEnabled()) {
+    return;
+  }
   NotifyStyleEngineIfNeeded();
 }
 

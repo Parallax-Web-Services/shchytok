@@ -4,9 +4,9 @@
 
 import {html} from '//resources/lit/v3_0/lit.rollup.js';
 
-import type {SelectionOverlayElementElement} from './glic_selection_overlay.js';
+import type {GlicSelectionOverlayElement} from './glic_selection_overlay.js';
 
-export function getHtml(this: SelectionOverlayElementElement) {
+export function getHtml(this: GlicSelectionOverlayElement) {
   // clang-format off
   return html`<!--_html_template_start_-->
     <div id="selectionOverlay" @pointerenter="${this.onPointerenter}"
@@ -32,6 +32,10 @@ export function getHtml(this: SelectionOverlayElementElement) {
             .selectionOverlayRect="${this.selectionOverlayRect}"
             .regionSelectedGlowEnabled="${this.enableRegionSelectedGlow}"
             .activeRegionId="${this.activeRegionId}"
+            .hideHandles="${this.hideHandles}"
+            .hideCloseButton="${
+                this.enableSelectionOverlayPrompt &&
+                !this.enableSelectionOverlayPromptBox}"
             @activate-region="${this.onActivateRegion}"
             background-gradient-hidden>
         </post-selection-renderer>
@@ -39,6 +43,7 @@ export function getHtml(this: SelectionOverlayElementElement) {
             .screenshotDataUri="${this.screenshotDataUri}"
             .selectionOverlayRect="${this.selectionOverlayRect}"
             .borderGlowEnabled="${this.enableBorderGlow}"
+            ?skip-scrim-transition="${this.skipIntroAnimation}"
             region-stroke-color1="#FFFFFF"
             region-stroke-color2="#FFFFFF"
             region-stroke-color3="#FFFFFF"
@@ -54,44 +59,88 @@ export function getHtml(this: SelectionOverlayElementElement) {
       <div id="cursorImg"></div>
     </div>
 
-    ${this.enableSelectionOverlayPrompt ? html`
+    ${this.enableSelectionOverlayPrompt ||
+      this.enableSelectionOverlayPromptBox ? html`
       <div id="floatingPromptContainer"
           ?hidden="${!this.showFloatingPrompt}"
+          ?above-selection="${this.promptAboveSelection}"
           style="${this.floatingPromptStyle}">
-        <div class="searchbox-pill">
-          <div class="sparkle-icon">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-              <path d="M12 2C12 7.52 7.52 12 2 12C7.52 12 12 16.48 12 22C12 16.48 16.48 12 22 12C16.48 12 12 7.52 12 2Z" fill="url(#sparkle-grad)"/>
-              <defs>
-                <linearGradient id="sparkle-grad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-                  <stop stop-color="#1B6EF3"/>
-                  <stop offset="0.5" stop-color="#7C52FF"/>
-                  <stop offset="1" stop-color="#E255F2"/>
-                </linearGradient>
-              </defs>
-            </svg>
+        ${this.enableSelectionOverlayPromptBox ? html`
+          <div class="searchbox-row">
+            <div class="searchbox-pill"
+                @click="${this.onSearchboxPillClick}"
+                @pointerdown="${this.onPromptPointerdown}">
+              <div class="sparkle-icon">
+                <img src="/spark.svg">
+              </div>
+              <input id="promptInput"
+                  type="text"
+                  placeholder="$i18n{askGemini}"
+                  aria-label="$i18n{askGemini}"
+                  @input="${this.onPromptInput}"
+                  @keydown="${this.onInputKeydown}"
+                  autocomplete="off">
+              <cr-icon-button id="submitPromptButton"
+                  ?hidden="${!this.hasPromptText}"
+                  ?disabled="${!this.pageContextReceived}"
+                  title="${this.getSubmitPromptTitle()}"
+                  aria-label="$i18n{submitPrompt}"
+                  @click="${this.onSubmitPromptClick}">
+              </cr-icon-button>
+            </div>
+            ${this.enableSelectionOverlayDogfoodFeedback ? html`
+              <cr-button id="dogfoodFeedbackButton"
+                  class="dogfood-feedback-button"
+                  title="$i18n{sendFeedback}"
+                  aria-label="$i18n{sendFeedback}"
+                  @click="${this.onDogfoodFeedbackClick}"
+                  @pointerdown="${this.onPromptPointerdown}">
+                <div class="dogfood-feedback-icon"></div>
+              </cr-button>
+            ` : ''}
           </div>
-          <input id="promptInput"
-              type="text"
-              placeholder="$i18n{askGemini}"
-              aria-label="$i18n{askGemini}"
-              @keydown="${this.onInputKeydown}"
-              @pointerdown="${this.onPromptPointerdown}"
-              autocomplete="off">
-        </div>
+        ` : ''}
 
-        <div class="action-chips-row" @pointerdown="${this.onPromptPointerdown}">
+        <div class="action-chips-row"
+            ?no-prompt-box="${!this.enableSelectionOverlayPromptBox}"
+            @pointerdown="${this.onPromptPointerdown}">
           ${this.suggestedActions.map((action, index) => html`
-            <button class="action-chip"
+            <cr-button class="action-chip"
                 data-index="${index}"
                 @click="${this.onSuggestedActionClick}">
-              <span class="chip-icon">
-                ${this.getActionIcon(action.title)}
-              </span>
+              ${this.getActionIconClass(action.icon) ? html`
+                <div slot="prefix-icon"
+                    class="chip-icon ${this.getActionIconClass(action.icon)}">
+                </div>
+              ` : ''}
               <span class="chip-label">${action.title}</span>
-            </button>
+            </cr-button>
           `)}
+          ${!this.enableSelectionOverlayPromptBox &&
+            this.suggestedActions.length > 0 ? html`
+            <cr-button id="settingsButton"
+                class="settings-button"
+                title="$i18n{settings}"
+                aria-label="$i18n{settings}"
+                @click="${this.onSettingsClick}">
+              <div class="settings-icon"></div>
+            </cr-button>
+            ${this.enableSelectionOverlayDogfoodFeedback ? html`
+              <cr-button id="dogfoodFeedbackButton"
+                  class="dogfood-feedback-button"
+                  title="$i18n{sendFeedback}"
+                  aria-label="$i18n{sendFeedback}"
+                  @click="${this.onDogfoodFeedbackClick}">
+                <div class="dogfood-feedback-icon"></div>
+              </cr-button>
+            ` : ''}
+          ` : ''}
         </div>
+
+        <glic-inline-fulfillment-host id="inlineFulfillmentHost"
+            @close-click="${this.onInlineFulfillmentCloseClick}"
+            @pointerdown="${this.onPromptPointerdown}">
+        </glic-inline-fulfillment-host>
       </div>
     ` : ''}
     <!--_html_template_end_-->`;

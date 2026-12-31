@@ -190,8 +190,7 @@ void GlicSidePanelCoordinatorDesktopAndroid::MaybeShowResizeToast() {
     return;
   }
 
-  content::WebContents* web_contents = tab_->GetContents();
-  if (!web_contents || !glic_service_) {
+  if (!tab_ || !glic_service_) {
     return;
   }
 
@@ -209,8 +208,7 @@ void GlicSidePanelCoordinatorDesktopAndroid::MaybeShowResizeToast() {
   int description_res_id = is_actuating ? IDS_GLIC_TASK_PAUSED_DESCRIPTION
                                         : IDS_GLIC_CHAT_HIDDEN_DESCRIPTION;
 
-  resize_toast_ =
-      GlicToast::Show(web_contents, title_res_id, description_res_id);
+  resize_toast_ = GlicToast::Show(*tab_, title_res_id, description_res_id);
 }
 
 void GlicSidePanelCoordinatorDesktopAndroid::OnGlicEnabledChanged() {
@@ -231,7 +229,12 @@ SidePanelNativeView GlicSidePanelCoordinatorDesktopAndroid::CreateView(
             *tab_, context_sharing::TabBottomSheetClientType::kGlic,
             context_sharing::CoBrowseContainerType::kSidePanel,
             java_component_provider_,
-            /*enable_pinch_to_zoom=*/false, kColorGlicBackground);
+            /*enable_pinch_to_zoom=*/false, kColorGlicBackground,
+            kColorGlicPlaceholderElem,
+            base::BindRepeating(
+                &GlicSidePanelCoordinatorDesktopAndroid::OnNativeCloseRequested,
+                weak_ptr_factory_.GetWeakPtr()));
+    cobrowse_views_bridge_->SetIsLoading(is_loading_);
     cobrowse_views_bridge_->CreateCoBrowseViews(web_contents_.get(),
                                                 /*request_focus=*/false);
   }
@@ -256,6 +259,17 @@ void GlicSidePanelCoordinatorDesktopAndroid::SetWebContents(
     cobrowse_views_bridge_->SetWebContents(web_contents,
                                            /*request_focus=*/false);
   }
+}
+
+void GlicSidePanelCoordinatorDesktopAndroid::SetIsLoading(bool is_loading) {
+  is_loading_ = is_loading;
+  if (cobrowse_views_bridge_) {
+    cobrowse_views_bridge_->SetIsLoading(is_loading);
+  }
+}
+
+void GlicSidePanelCoordinatorDesktopAndroid::OnNativeCloseRequested() {
+  Close({});
 }
 
 int GlicSidePanelCoordinatorDesktopAndroid::GetPreferredWidth() {

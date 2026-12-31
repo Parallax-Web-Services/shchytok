@@ -7,6 +7,7 @@
 #include <set>
 #include <utility>
 
+#include "base/memory/weak_ptr.h"
 #include "components/viz/common/surfaces/surface_id.h"
 #include "content/browser/media/media_web_contents_observer.h"
 #include "content/browser/media/session/media_session_impl.h"
@@ -106,8 +107,25 @@ void VideoPictureInPictureWindowControllerImpl::FocusInitiator() {
 }
 
 void VideoPictureInPictureWindowControllerImpl::Close(bool should_pause_video) {
-  if (!window_ || !window_->IsVisible())
+  // Nothing to close if the overlay window was never created or has already
+  // been destroyed.
+  if (!window_) {
     return;
+  }
+
+  // `WebContentsDestroyed()` closes `window_` directly, so ignore `Close()`
+  // once `WebContents` destruction has started.
+  if (!web_contents() || web_contents()->IsBeingDestroyed()) {
+    return;
+  }
+
+  // Return early if `WebContents` already exited PiP (including re-entrant
+  // `Close()` calls from `ExitPictureInPicture()`). Do not check `IsVisible()`
+  // alone, as `window_` can be hidden while `WebContents` is still in PiP.
+  if (!window_->IsVisible() &&
+      !GetWebContentsImpl()->HasPictureInPictureVideo()) {
+    return;
+  }
 
   window_->Hide();
   // The call to `Hide()` may cause `window_` to be cleared.
@@ -240,7 +258,9 @@ void VideoPictureInPictureWindowControllerImpl::Play() {
   // This comes from the window, rather than the renderer, so we must actually
   // have a window at this point.
   CHECK(window_, base::NotFatalUntil::M159);
-  CHECK(active_session_, base::NotFatalUntil::M159);
+  // TODO(crbug.com/572378290): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(active_session_);
 
   PlayInternal();
 }
@@ -318,7 +338,11 @@ PictureInPictureResult VideoPictureInPictureWindowControllerImpl::StartSession(
   WebContentsDelegate* delegate = web_contents()->GetDelegate();
   if (delegate && (IsImmersive() ? delegate->IsImmersivePlaybackEnabled()
                                  : delegate->IsPictureInPictureEnabled())) {
+    base::WeakPtr<WebContents> weak_web_contents = web_contents()->GetWeakPtr();
     result = GetWebContentsImpl()->EnterPictureInPicture();
+    if (!weak_web_contents) {
+      return PictureInPictureResult::kNotSupported;
+    }
   }
 
   // Picture-in-Picture may not be supported by all embedders, so we should only
@@ -395,6 +419,14 @@ void VideoPictureInPictureWindowControllerImpl::OnServiceDeleted(
   active_session_ = nullptr;
   pip_session_media_position_ = std::nullopt;
   is_immersive_ = false;
+
+  // `Shutdown()` asks the `WebContentsDelegate` to exit PiP, which normally
+  // closes the window and clears `HasPictureInPictureVideo`. Clear it here too
+  // in case there is no delegate or it does not close the window. Skip this if
+  // `WebContents` is already being destroyed.
+  if (web_contents() && !web_contents()->IsBeingDestroyed()) {
+    GetWebContentsImpl()->SetHasPictureInPictureVideo(false);
+  }
 }
 
 void VideoPictureInPictureWindowControllerImpl::SetShowPlayPauseButton(
@@ -422,6 +454,15 @@ void VideoPictureInPictureWindowControllerImpl::SetPlaybackControlsVisibility(
 
   if (window_) {
     window_->SetPlaybackControlsVisibility(is_visible);
+  }
+}
+
+void VideoPictureInPictureWindowControllerImpl::OnPictureInPictureStateChanged(
+    const MediaPlayerId& player_id,
+    bool is_picture_in_picture) {
+  if (WebContentsImpl* web_contents = GetWebContentsImpl()) {
+    web_contents->media_web_contents_observer()->OnPictureInPictureStateChanged(
+        player_id, is_picture_in_picture);
   }
 }
 

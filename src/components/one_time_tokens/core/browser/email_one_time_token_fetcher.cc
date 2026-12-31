@@ -82,14 +82,15 @@ EmailOneTimeTokenFetcher::EmailOneTimeTokenFetcher(
     signin::IdentityManager& identity_manager,
     std::string encrypted_message_reference,
     base::TimeTicks notification_received_timeticks,
+    base::Time email_received_timestamp,
     OneTimeTokenLogSink* log_sink)
     : url_loader_factory_(std::move(url_loader_factory)),
       identity_manager_(identity_manager),
       encrypted_message_reference_(std::move(encrypted_message_reference)),
-      notification_received_timeticks_(
-          notification_received_timeticks.is_null()
-              ? base::TimeTicks::Now()
-              : notification_received_timeticks),
+      notification_received_timeticks_(notification_received_timeticks.is_null()
+                                           ? base::TimeTicks::Now()
+                                           : notification_received_timeticks),
+      email_received_timestamp_(email_received_timestamp),
       log_sink_(log_sink) {}
 
 EmailOneTimeTokenFetcher::~EmailOneTimeTokenFetcher() = default;
@@ -120,7 +121,7 @@ void EmailOneTimeTokenFetcher::OnAccessTokenFetched(
     base::TimeTicks auth_start_time,
     GoogleServiceAuthError error,
     signin::AccessTokenInfo info) {
-  base::UmaHistogramTimes("Autofill.OneTimeTokens.Backend.Gmail.AuthLatency",
+  base::UmaHistogramTimes("OneTimeTokens.Backend.Gmail.AuthLatency",
                           base::TimeTicks::Now() - auth_start_time);
   access_token_fetcher_.reset();
   bool auth_success = error.state() == GoogleServiceAuthError::NONE;
@@ -174,6 +175,7 @@ void EmailOneTimeTokenFetcher::StartOneTimeTokenServiceCall(
             "An opaque (encrypted) reference to the message which contains the "
             "OTP. No user data is sent."
           destination: GOOGLE_OWNED_SERVICE
+          api_service_name: "onetimetoken.pa.googleapis.com"
           last_reviewed: "2026-03-20"
           internal {
             contacts {
@@ -222,7 +224,7 @@ void EmailOneTimeTokenFetcher::StartOneTimeTokenServiceCall(
 void EmailOneTimeTokenFetcher::OnResponseBytesFromOneTimeTokenService(
     base::TimeTicks network_request_start_time,
     std::optional<std::string> response_body) {
-  base::UmaHistogramTimes("Autofill.OneTimeTokens.Backend.Gmail.NetworkLatency",
+  base::UmaHistogramTimes("OneTimeTokens.Backend.Gmail.NetworkLatency",
                           base::TimeTicks::Now() - network_request_start_time);
   std::optional<net::HttpStatusCode> response_code = GetHttpResponseCode();
   simple_url_loader_.reset();
@@ -295,7 +297,8 @@ EmailOneTimeTokenFetcher::ExtractOneTimeTokenValueFromResponse(
   return base::ok(OneTimeToken(OneTimeTokenType::kGmail,
                                response.one_time_password().one_time_password(),
                                notification_received_timeticks_,
-                               response.sender_address()));
+                               response.sender_address(),
+                               email_received_timestamp_));
 }
 
 }  // namespace one_time_tokens

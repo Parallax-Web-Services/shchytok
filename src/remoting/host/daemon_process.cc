@@ -143,6 +143,7 @@ void DaemonProcess::OnAssociatedInterfaceRequest(
     mojo::PendingAssociatedReceiver<mojom::PeerSessionManager> pending_receiver(
         std::move(handle));
     peer_session_manager_.Bind(std::move(pending_receiver));
+    OnPeerSessionManagerBound();
   } else if (interface_name == mojom::HostStatusObserver::Name_) {
     LOG_IF(WARNING, host_status_observer_)
         << "Associated interface requested "
@@ -205,6 +206,7 @@ void DaemonProcess::CloseDesktopSessionWithError(
 
   delete i->second;
   desktop_sessions_.erase(i);
+  OnSessionCountChanged(desktop_sessions_.size());
 
   VLOG(1) << "Daemon: closed desktop session " << terminal_id;
 }
@@ -356,6 +358,7 @@ void DaemonProcess::CreateDesktopSession(
   session->SetEventsRemote(std::move(events_remote));
   VLOG(1) << "Daemon: opened desktop session " << terminal_id;
   desktop_sessions_[terminal_id] = session.release();
+  OnSessionCountChanged(desktop_sessions_.size());
 }
 
 void DaemonProcess::ReconnectDesktopSession(
@@ -577,6 +580,10 @@ void DaemonProcess::OnHostShutdown() {
     observer.OnHostShutdown();
   }
 }
+
+void DaemonProcess::OnSessionCountChanged(size_t session_count) {}
+
+void DaemonProcess::OnPeerSessionManagerBound() {}
 
 void DaemonProcess::DeleteAllDesktopSessions() {
   for (auto& [id, session] : desktop_sessions_) {

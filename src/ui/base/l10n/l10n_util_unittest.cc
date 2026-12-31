@@ -20,6 +20,7 @@
 #include "base/i18n/case_conversion.h"
 #include "base/i18n/icubridge/supported_locales.h"
 #include "base/i18n/language_tag.h"
+#include "base/i18n/language_tag_list_helper.h"
 #include "base/i18n/rtl.h"
 #include "base/i18n/tag_converters.h"
 #include "base/i18n/test/scoped_icu_locale.h"
@@ -30,7 +31,6 @@
 #include "base/strings/strcat.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
-#include "base/test/icu_test_util.h"
 #include "base/test/scoped_path_override.h"
 #include "build/build_config.h"
 #include "testing/gmock/include/gmock/gmock.h"
@@ -40,6 +40,10 @@
 #include "ui/base/grit/ui_base_test_resources.h"
 #include "ui/base/l10n/l10n_util_collator.h"
 #include "ui/base/ui_base_paths.h"
+
+#if BUILDFLAG(IS_ANDROID)
+#include "ui/base/l10n/l10n_util_android.h"
+#endif
 
 #if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_APPLE)
 #include <cstdlib>
@@ -144,7 +148,7 @@ class L10nUtilTest : public PlatformTest {
     if (kUseLocaleFromEnvironment) {
       env->SetVar("LANGUAGE", tag.ToLegacyICUFormat());
     } else {
-      base::i18n::SetICUDefaultLocale(tag.ToLegacyICUFormat());
+      SetIcuLocaleForTest(tag);
     }
   }
 
@@ -306,8 +310,6 @@ TEST_F(L10nUtilTest, GetAppLocaleBasicTest) {
 TEST_F(L10nUtilTest, GetAppLocale_NoPlatformHasDefaultLocale) {
   if (!kPlatformHasDefaultLocale) {
     SetUpLocales(kDefaultLocalesOnDisk);
-    // Keep a copy of ICU's default locale before we overwrite it.
-    const std::string original_locale = base::i18n::GetConfiguredLocale();
 
     // ChromeOS & embedded use only browser prefs in GetApplicationLocale(),
     // ignoring the environment, and default to en-US. Other platforms honor
@@ -595,21 +597,27 @@ void CheckUiDisplayNameForLocale(const std::string& locale,
   }
 }
 
-TEST_F(L10nUtilTest, GetDisplayNameForLocaleWithoutCountry) {
-  ASSERT_EQ(u"English", l10n_util::GetDisplayNameForLocaleWithoutCountry(
-                            "en-US", "en", false));
-  ASSERT_EQ(u"English", l10n_util::GetDisplayNameForLocaleWithoutCountry(
-                            "en-GB", "en", false));
-  ASSERT_EQ(u"English", l10n_util::GetDisplayNameForLocaleWithoutCountry(
-                            "en-AU", "en", false));
-  ASSERT_EQ(u"English", l10n_util::GetDisplayNameForLocaleWithoutCountry(
-                            "en", "en", false));
-  EXPECT_EQ(u"Spanish", l10n_util::GetDisplayNameForLocaleWithoutCountry(
-                            "es-419", "en", false));
-  EXPECT_EQ(u"Chinese", l10n_util::GetDisplayNameForLocaleWithoutCountry(
-                            "zh-CH", "en", false));
-  EXPECT_EQ(u"Chinese", l10n_util::GetDisplayNameForLocaleWithoutCountry(
-                            "zh-TW", "en", false));
+TEST_F(L10nUtilTest, GetDisplayNameForLocaleWithLanguageSubtagOnly) {
+  auto test_display_name = [](std::string_view locale,
+                              std::string_view display_locale, bool is_for_ui) {
+    std::optional<base::i18n::LanguageTag> locale_tag =
+        base::i18n::GetLanguageTagFromString(locale);
+    std::optional<base::i18n::LanguageTag> display_locale_tag =
+        base::i18n::GetLanguageTagFromString(display_locale);
+    if (!locale_tag || !display_locale_tag) {
+      return std::u16string();
+    }
+    return l10n_util::GetDisplayNameForLocale(
+        locale_tag->WithLanguageSubtagOnly(), *display_locale_tag, is_for_ui);
+  };
+
+  ASSERT_EQ(u"English", test_display_name("en-US", "en", false));
+  ASSERT_EQ(u"English", test_display_name("en-GB", "en", false));
+  ASSERT_EQ(u"English", test_display_name("en-AU", "en", false));
+  ASSERT_EQ(u"English", test_display_name("en", "en", false));
+  EXPECT_EQ(u"Spanish", test_display_name("es-419", "en", false));
+  EXPECT_EQ(u"Chinese", test_display_name("zh-CH", "en", false));
+  EXPECT_EQ(u"Chinese", test_display_name("zh-TW", "en", false));
 }
 
 TEST_F(L10nUtilTest, GetDisplayNameForLocale) {
@@ -778,20 +786,27 @@ TEST_F(L10nUtilTest, IsAcceptLanguageDisplayable) {
 
 TEST_F(L10nUtilTest, KeepAcceptedLanguages) {
   // All valid languages.
-  EXPECT_EQ(l10n_util::KeepAcceptedLanguages({"en", "es", "fr"}),
-            std::vector<std::string>({"en", "es", "fr"}));
-  // iw now matches he.
-  EXPECT_EQ(l10n_util::KeepAcceptedLanguages({"en", "es", "iw"}),
-            std::vector<std::string>({"en", "es", "iw"}));
+  EXPECT_THAT(l10n_util::KeepAcceptedLanguages(
+                  base::i18n::GetLanguageTagListFromString("en,es,fr")),
+              ElementsAre(GetKnownLanguageTag("en"), GetKnownLanguageTag("es"),
+                          GetKnownLanguageTag("fr")));
+  // iw is parsed as he.
+  EXPECT_THAT(l10n_util::KeepAcceptedLanguages(
+                  base::i18n::GetLanguageTagListFromString("en,es,iw")),
+              ElementsAre(GetKnownLanguageTag("en"), GetKnownLanguageTag("es"),
+                          GetKnownLanguageTag("he")));
   // All invalid languages except iw.
-  EXPECT_EQ(l10n_util::KeepAcceptedLanguages({"iw", "ch_ZN"}),
-            std::vector<std::string>({"iw"}));
+  EXPECT_THAT(l10n_util::KeepAcceptedLanguages(
+                  base::i18n::GetLanguageTagListFromString("iw,ch_ZN")),
+              ElementsAre(GetKnownLanguageTag("he")));
   // Empty input.
-  EXPECT_EQ(l10n_util::KeepAcceptedLanguages({}), std::vector<std::string>{});
+  EXPECT_THAT(l10n_util::KeepAcceptedLanguages({}), testing::IsEmpty());
   // Maintain languages order.
-  EXPECT_EQ(
-      l10n_util::KeepAcceptedLanguages({"en", "aa", "es", "iw", "fr", "xx"}),
-      std::vector<std::string>({"en", "es", "iw", "fr"}));
+  EXPECT_THAT(
+      l10n_util::KeepAcceptedLanguages(
+          base::i18n::GetLanguageTagListFromString("en,aa,es,iw,fr,xx")),
+      ElementsAre(GetKnownLanguageTag("en"), GetKnownLanguageTag("es"),
+                  GetKnownLanguageTag("he"), GetKnownLanguageTag("fr")));
 }
 
 TEST_F(L10nUtilTest, FormatStringComputeCorrectOffsetInRTL) {
@@ -801,8 +816,7 @@ TEST_F(L10nUtilTest, FormatStringComputeCorrectOffsetInRTL) {
   // Use a format string that contains Strong RTL Chars.
   const std::u16string kFormatString(u"كلمة مرور $1");
   std::vector<size_t> offsets;
-  std::u16string formatted_string =
-      l10n_util::FormatString(kFormatString, {u"Replacement"}, &offsets);
+  l10n_util::FormatString(kFormatString, {u"Replacement"}, &offsets);
   ASSERT_FALSE(offsets.empty());
   // On Linux, an extra base::i18n::kRightToLeftMark character is appended for
   // the text rendering engine to render the string correctly. This should be
@@ -882,6 +896,24 @@ TEST_F(L10nUtilTest, AllLegacyAcceptLanguagesWork) {
     EXPECT_TRUE(l10n_util::IsPossibleAcceptLanguage(locale)) << locale;
   }
 }
+
+#if BUILDFLAG(IS_ANDROID)
+TEST_F(L10nUtilTest, SetRtlForTestingInvalidatesIsLayoutRtlCache) {
+  const bool initial_rtl = l10n_util::IsLayoutRtl();
+
+  l10n_util::SetRtlForTesting(true);
+  EXPECT_TRUE(l10n_util::IsLayoutRtl());
+
+  l10n_util::SetRtlForTesting(false);
+  EXPECT_FALSE(l10n_util::IsLayoutRtl());
+
+  l10n_util::SetRtlForTesting(true);
+  EXPECT_TRUE(l10n_util::IsLayoutRtl());
+
+  l10n_util::SetRtlForTesting(initial_rtl);
+  EXPECT_EQ(initial_rtl, l10n_util::IsLayoutRtl());
+}
+#endif  // BUILDFLAG(IS_ANDROID)
 
 }  // namespace
 }  // namespace l10n_util

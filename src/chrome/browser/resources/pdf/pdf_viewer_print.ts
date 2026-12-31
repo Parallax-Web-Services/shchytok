@@ -54,10 +54,6 @@ export class PdfViewerPrintElement extends PdfViewerBaseElement {
   private pluginController_: PluginController = PluginController.getInstance();
   private toolbarManager_: ToolbarManager|null = null;
 
-  override isNewUiEnabled() {
-    return false;
-  }
-
   getBackgroundColor() {
     return PRINT_PREVIEW_BACKGROUND_COLOR;
   }
@@ -195,11 +191,8 @@ export class PdfViewerPrintElement extends PdfViewerBaseElement {
     this.pluginController_.viewportChanged();
   }
 
-  override handleScriptingMessage(message: MessageEvent) {
-    if (super.handleScriptingMessage(message)) {
-      return true;
-    }
-
+  protected override handleAuthorizedScriptingMessage(message: MessageEvent):
+      boolean {
     if (this.handlePrintPreviewScriptingMessage_(message)) {
       return true;
     }

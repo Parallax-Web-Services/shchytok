@@ -60,8 +60,8 @@ import org.chromium.base.GarbageCollectionTestUtils;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.SettableMonotonicObservableSupplier;
+import org.chromium.base.supplier.SupplierUtils;
 import org.chromium.base.test.util.Batch;
-import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.DisableIf;
@@ -73,8 +73,6 @@ import org.chromium.chrome.R;
 import org.chromium.chrome.browser.ChromeTabbedActivity;
 import org.chromium.chrome.browser.app.bookmarks.BookmarkEditActivity;
 import org.chromium.chrome.browser.bookmarks.BookmarkModel;
-import org.chromium.chrome.browser.flags.ChromeSwitches;
-import org.chromium.chrome.browser.layouts.LayoutType;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tab_ui.RecyclerViewPosition;
@@ -116,7 +114,6 @@ import java.util.Map;
 
 /** End-to-end test for the selectable TabListEditor. */
 @RunWith(ChromeJUnit4ClassRunner.class)
-@CommandLineFlags.Add(ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE)
 @Batch(Batch.PER_CLASS)
 public class SelectableTabListEditorTest {
     private static final String PAGE_WITH_HTTPS_CANONICAL_URL =
@@ -217,8 +214,7 @@ public class SelectableTabListEditorTest {
                                     /* itemPickerSelectionHandler= */ null,
                                     /* undoBarExplicitTrigger= */ null,
                                     /* componentId= */ null,
-                                    TabListEditorCoordinator.UNLIMITED_SELECTION,
-                                    /* isSingleContextMode= */ false);
+                                    TabListEditorCoordinator.UNLIMITED_SELECTION);
 
                     mTabListEditorController = mTabListEditorCoordinator.getController();
                     mTabListEditorLayout =
@@ -242,13 +238,6 @@ public class SelectableTabListEditorTest {
                         }
                         mTabListEditorCoordinator.destroy();
                     });
-
-            if (mActivityTestRule
-                    .getActivity()
-                    .getLayoutManager()
-                    .isLayoutVisible(LayoutType.HUB)) {
-                TabUiTestHelper.leaveTabSwitcher(mActivityTestRule.getActivity());
-            }
         }
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
@@ -1595,7 +1584,8 @@ public class SelectableTabListEditorTest {
                                     mCreationDialogManager,
                                     ShowMode.IF_ROOM,
                                     ButtonType.TEXT,
-                                    IconPosition.START));
+                                    IconPosition.START,
+                                    SupplierUtils.ofNull()));
 
                     showSelectionEditor(tabs, actions);
                 });
@@ -1630,7 +1620,7 @@ public class SelectableTabListEditorTest {
                                     ButtonType.TEXT,
                                     IconPosition.START,
                                     AppCompatResources.getDrawable(cta, R.drawable.ic_widgets),
-                                    (a, b, c, d, e, ignored, f, g, h) ->
+                                    (a, b, c, d, e, ignored, f, g, h, i) ->
                                             new TabGroupListBottomSheetCoordinator(
                                                     a,
                                                     b,
@@ -1640,7 +1630,9 @@ public class SelectableTabListEditorTest {
                                                     mBottomSheetController,
                                                     f,
                                                     g,
-                                                    h)));
+                                                    h,
+                                                    i),
+                                    SupplierUtils.ofNull()));
                     showSelectionEditor(tabs, actions);
                 });
 
@@ -1712,16 +1704,7 @@ public class SelectableTabListEditorTest {
      */
     private List<Tab> getRepresentativeTabsInCurrentTabModel() {
         return ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    List<Tab> tabs = new ArrayList<>();
-
-                    TabModel tabModel = mTabModelSelector.getCurrentModel();
-                    for (int i = 0; i < tabModel.getIndividualTabAndGroupCount(); i++) {
-                        tabs.add(tabModel.getRepresentativeTabAt(i));
-                    }
-
-                    return tabs;
-                });
+                () -> mTabModelSelector.getCurrentModel().getRepresentativeTabList());
     }
 
     private void showSelectionEditor(List<Tab> tabs, @Nullable List<TabListEditorAction> actions) {

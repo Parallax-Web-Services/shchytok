@@ -53,6 +53,7 @@ void RootTabCollectionNode::Init() {
   tab_strip_model_->Root()->AddObserver(this);
   tab_strip_model_->SetTabStripUI(this);
   add_node_view_to_parent_.Run(Initialize());
+  UpdateAccessibleTabIndices();
 }
 
 void RootTabCollectionNode::Reset() {
@@ -97,12 +98,14 @@ void RootTabCollectionNode::OnChildrenAdded(
     const tabs::TabCollection::Position& position,
     const tabs::TabCollectionNodes& handles,
     bool insert_from_detached) {
+  auto animate_layout = GetController()->ScopedAnimateLayout();
   for (auto handle : handles) {
     tabs::ConstChildPtr child = GetNodeFromHandle(handle);
     GetNodeForHandle(position.parent_handle)
         ->AddNewChild(GetPassKey(), child, position.index,
                       /*perform_initialization=*/insert_from_detached);
   }
+  UpdateAccessibleTabIndices();
   on_children_added_callback_list_.Notify(handles);
 }
 
@@ -114,6 +117,7 @@ void RootTabCollectionNode::OnChildrenRemoved(
     return;
   }
 
+  auto animate_layout = GetController()->ScopedAnimateLayout();
   for (auto& handle : handles) {
     TabCollectionNode* child_node = parent_node->GetNodeForHandle(handle);
     if (child_node) {
@@ -122,6 +126,7 @@ void RootTabCollectionNode::OnChildrenRemoved(
     parent_node->RemoveChild(GetPassKey(), handle,
                              /*perform_deinitialization=*/false);
   }
+  UpdateAccessibleTabIndices();
   on_children_removed_callback_list_.Notify();
 }
 
@@ -146,6 +151,8 @@ void RootTabCollectionNode::OnChildMoved(
 
   bool pin_state_changed = src_pinned != dst_pinned;
 
+  auto animate_layout = GetController()->ScopedAnimateLayout();
+
   if (pin_state_changed) {
     // Pin state change is treated as a remove and add instead of an attach and
     // detach since we have separate concurrent animations in each container.
@@ -169,6 +176,7 @@ void RootTabCollectionNode::OnChildMoved(
   }
 
   TabCollectionNode* final_moved_node = GetNodeForHandle(moved_node_handle);
+  UpdateAccessibleTabIndices();
   on_child_moved_callback_list_.Notify(final_moved_node);
 }
 
@@ -258,11 +266,26 @@ void RootTabCollectionNode::OnTabGroupFocusChanged(
     return;
   }
 
+  auto animate_layout = GetController()->ScopedAnimateLayout();
   tab_strip_controller_->TabGroupFocusChanged(new_focused_group_id,
                                               old_focused_group_id);
 
   if (view()) {
     view()->InvalidateLayout();
+  }
+}
+
+void RootTabCollectionNode::OnTabGroupPromoted(
+    const tab_groups::TabGroupId& group_id) {
+  if (tab_strip_model_->closing_all()) {
+    return;
+  }
+
+  // Ephemeral groups do not theme the browser, so the focused group needs its
+  // focus mode theme applied once it is promoted. The theme change also
+  // refreshes the group's views, which cache whether the group is ephemeral.
+  if (tab_strip_model_->GetFocusedGroup() == group_id) {
+    GetController()->UpdateFocusModeTheme(group_id);
   }
 }
 
@@ -298,4 +321,24 @@ void RootTabCollectionNode::NotifyTabSelectionChanged(
   for (auto* node : nodes_to_notify) {
     node->NotifyTabSelectionChanged();
   }
+}
+
+void RootTabCollectionNode::UpdateAccessibleTabIndices() {
+  if (tab_strip_model_->closing_all()) {
+    return;
+  }
+
+  const int num_tabs = tab_strip_model_->count();
+  int pos_in_set = 0;
+  auto update_indices = [&](this const auto& self,
+                            TabCollectionNode& node) -> void {
+    if (node.type() == TabCollectionNode::Type::TAB) {
+      node.UpdateAccessibleTabIndex(++pos_in_set, num_tabs);
+      return;
+    }
+    for (const auto& child : node.children()) {
+      self(*child);
+    }
+  };
+  update_indices(*this);
 }

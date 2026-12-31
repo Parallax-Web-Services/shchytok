@@ -41,7 +41,6 @@
 #include "components/viz/common/features.h"
 #include "content/browser/bad_message.h"
 #include "content/browser/dom_storage/session_storage_namespace_handle_impl.h"
-#include "content/browser/fenced_frame/fenced_frame.h"
 #include "content/browser/global_privacy_control_util.h"
 #include "content/browser/gpu/compositor_util.h"
 #include "content/browser/gpu/gpu_data_manager_impl.h"
@@ -287,8 +286,11 @@ void RenderViewHostImpl::GetPlatformSpecificPrefs(
       ui::Clipboard::IsSupportedClipboardBuffer(
           ui::ClipboardBuffer::kSelection);
 #endif
-  prefs->is_global_privacy_control_setting_enabled =
-      IsGlobalPrivacyControlSettingEnabled();
+  // Set the DevTools GPC override, if one is set. This takes precedence
+  // over the embedder's profile setting (see
+  // `IsGlobalPrivacyControlFeatureAndSettingEnabled()`).
+  prefs->global_privacy_control_devtools_override =
+      GetGlobalPrivacyControlDevToolsOverride();
 }
 
 // static
@@ -765,6 +767,28 @@ void RenderViewHostImpl::SetBackgroundOpaque(bool opaque) {
 
 bool RenderViewHostImpl::IsMainFrameActive() {
   return is_active();
+}
+
+bool RenderViewHostImpl::EvictIfInBackForwardCache(uint64_t reason) {
+  if (!is_in_back_forward_cache_) {
+    return false;
+  }
+  // Query the WebContents-level BackForwardCache via `render_frame_delegate()`
+  // rather than `frame_tree_->controller().GetBackForwardCache()` (which
+  // CHECKs `frame_tree_->is_primary()`) so inner FrameTrees stored in a
+  // BFCached page (such as fenced frames) as well as OOPIF RenderViewHosts
+  // also evict the owning BFCache entry.
+  if (!frame_tree_->render_frame_delegate()) {
+    return false;
+  }
+  for (auto* entry : frame_tree_->render_frame_delegate()
+                         ->GetBackForwardCache()
+                         .GetEntriesForRenderViewHostImpl(this)) {
+    if (RenderFrameHostImpl* rfh = entry->render_frame_host()) {
+      rfh->IsInactiveAndDisallowActivation(reason);
+    }
+  }
+  return true;
 }
 
 blink::web_pref::WebPreferences

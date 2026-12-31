@@ -41,7 +41,8 @@ class CrxUpdateService : public ComponentUpdateService,
   CrxUpdateService(scoped_refptr<Configurator> config,
                    std::unique_ptr<UpdateScheduler> scheduler,
                    scoped_refptr<update_client::UpdateClient> update_client,
-                   const std::string& brand);
+                   const std::string& brand,
+                   bool update_checks_disabled);
 
   CrxUpdateService(const CrxUpdateService&) = delete;
   CrxUpdateService& operator=(const CrxUpdateService&) = delete;
@@ -60,6 +61,7 @@ class CrxUpdateService : public ComponentUpdateService,
                      base::OnceClosure callback) override;
   bool GetComponentDetails(const std::string& id,
                            CrxUpdateItem* item) const override;
+  bool Cancel(const std::string& id) override;
   base::Version GetRegisteredVersion(const std::string& app_id) override;
   base::Version GetMaxPreviousProductVersion(
       const std::string& app_id) override;
@@ -110,6 +112,9 @@ class CrxUpdateService : public ComponentUpdateService,
   scoped_refptr<update_client::UpdateClient> update_client_;
 
   std::string brand_;
+
+  // If true, components are registered but never checked for updates.
+  const bool update_checks_disabled_;
 
   // A collection of every registered component.
   using Components = base::flat_map<std::string, ComponentRegistration>;

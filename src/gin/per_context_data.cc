@@ -22,15 +22,17 @@ constexpr int kGinPerContextDataIndex =
 PerContextData::PerContextData(ContextHolder* context_holder,
                                v8::Local<v8::Context> context)
     : context_holder_(context_holder) {
-  context->SetAlignedPointerInEmbedderData(
+  context->SetAlignedPointerInEmbedderDataV2(
       kGinPerContextDataIndex, this,
       static_cast<v8::CppHeapPointerTag>(gin::kGinPerContextData));
 }
 
+PerContextData::~PerContextData() = default;
+
 void PerContextData::Detach() {
   ClearAllUserData();
   CHECK(context_holder_ != nullptr);
-  context_holder_->context()->SetAlignedPointerInEmbedderData(
+  context_holder_->context()->SetAlignedPointerInEmbedderDataV2(
       kGinPerContextDataIndex, static_cast<PerContextData*>(nullptr),
       static_cast<v8::CppHeapPointerTag>(gin::kGinPerContextData));
   context_holder_ = nullptr;
@@ -43,9 +45,14 @@ PerContextData* PerContextData::From(v8::Local<v8::Context> context) {
   if (context->GetNumberOfEmbedderDataFields() <= kGinPerContextDataIndex) {
     return nullptr;
   }
-  return context->GetAlignedPointerFromEmbedderData<PerContextData>(
-      v8::Isolate::GetCurrent(), kGinPerContextDataIndex,
-      static_cast<v8::CppHeapPointerTag>(gin::kGinPerContextData));
+  PerContextData* data =
+      context->GetAlignedPointerFromEmbedderData<PerContextData>(
+          v8::Isolate::GetCurrent(), kGinPerContextDataIndex,
+          static_cast<v8::CppHeapPointerTag>(gin::kGinPerContextData));
+  if (data) {
+    data->context_holder_->CheckContext(context);
+  }
+  return data;
 }
 
 }  // namespace gin

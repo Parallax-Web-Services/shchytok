@@ -6,10 +6,12 @@ package org.chromium.chrome.browser.webapps;
 
 import static org.chromium.components.webapk.lib.common.WebApkConstants.WEBAPK_PACKAGE_PREFIX;
 import static org.chromium.webapk.lib.common.WebApkConstants.EXTRA_WEBAPK_PACKAGE_NAME;
+import static org.chromium.webapk.lib.common.WebApkConstants.WEBAPK_ID_PREFIX;
 
 import android.content.Intent;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.text.TextUtils;
 
@@ -28,7 +30,6 @@ import org.chromium.chrome.browser.browserservices.intents.WebappConstants;
 import org.chromium.chrome.browser.browserservices.intents.WebappInfo;
 import org.chromium.chrome.browser.browserservices.intents.WebappIntentUtils;
 import org.chromium.chrome.browser.customtabs.BaseCustomTabActivity;
-import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.components.browser_ui.util.motion.MotionEventInfo;
 import org.chromium.ui.util.ColorUtils;
 
@@ -57,6 +58,12 @@ public class WebappActivity extends BaseCustomTabActivity {
             }
         }
 
+        // Fail closed when a WebAPK-targeted launch is missing EXTRA_WEBAPK_PACKAGE_NAME rather
+        // than falling back to the homescreen-shortcut provider factory.
+        if (TextUtils.isEmpty(webApkPackageName) && isWebApkTarget(intent)) {
+            return null;
+        }
+
         if (TextUtils.isEmpty(IntentUtils.safeGetStringExtra(intent, WebappConstants.EXTRA_URL))
                 && intent.getData() != null) {
             intent.putExtra(WebappConstants.EXTRA_URL, intent.getDataString());
@@ -67,31 +74,26 @@ public class WebappActivity extends BaseCustomTabActivity {
                 : WebApkIntentDataProviderFactory.create(intent);
     }
 
+    private boolean isWebApkTarget(Intent intent) {
+        if (this instanceof SameTaskWebApkActivity) {
+            return true;
+        }
+        String id = WebappIntentUtils.getIdForHomescreenShortcut(intent);
+        if (id != null && id.startsWith(WEBAPK_ID_PREFIX)) {
+            return true;
+        }
+        Uri data = intent.getData();
+        if (data == null || !WEBAPP_SCHEME.equalsIgnoreCase(data.getScheme())) {
+            return false;
+        }
+        String authority = data.getAuthority();
+        return authority != null && authority.startsWith(WEBAPK_ID_PREFIX);
+    }
+
     public static void setIntentDataProviderForTesting(
             BrowserServicesIntentDataProvider intentDataProvider) {
         sIntentDataProviderForTesting = intentDataProvider;
         ResettersForTesting.register(() -> sIntentDataProviderForTesting = null);
-    }
-
-    // When sWebAppShortEdgesCutoutMode is enabled, intentionally skip the activity-level
-    // edge-to-edge token at creation time and let DisplayCutoutController acquire it later,
-    // only after the page declares viewport-fit=cover. Drawing edge-to-edge unconditionally on
-    // create would push standalone PWAs under the status bar even when the page never opted in.
-    @Override
-    protected boolean shouldDrawEdgeToEdgeOnCreate() {
-        return !ChromeFeatureList.sWebAppShortEdgesCutoutMode.isEnabled()
-                && super.shouldDrawEdgeToEdgeOnCreate();
-    }
-
-    @Override
-    protected boolean canColorStatusBarWithEdgeToEdgeHelper() {
-        return ChromeFeatureList.sWebAppShortEdgesCutoutMode.isEnabled()
-                || super.canColorStatusBarWithEdgeToEdgeHelper();
-    }
-
-    @Override
-    protected boolean canSetTransparentStatusBarWithoutDelegate() {
-        return ChromeFeatureList.sWebAppShortEdgesCutoutMode.isEnabled();
     }
 
     @Override

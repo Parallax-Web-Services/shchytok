@@ -14,6 +14,7 @@ import android.os.Build;
 import org.jni_zero.CalledByNative;
 import org.jni_zero.CalledByNativeForTesting;
 import org.jni_zero.JNINamespace;
+import org.jni_zero.JniRawPtr;
 import org.jni_zero.NativeMethods;
 
 import org.chromium.base.ApiCompatibilityUtils;
@@ -52,10 +53,12 @@ import java.util.UUID;
 // Session Manager: Each createSession() call creates a new session. All created sessions are
 // managed in mSessionManager except for mMediaCryptoSession.
 //
-// Error Handling: Whenever an unexpected error occurred, we'll call release() to release all
-// resources immediately, clear all states and fail all pending operations. After that all calls to
-// this object will fail (e.g. return null or reject the promise). All public APIs and callbacks
-// should check mMediaBridge to make sure release() hasn't been called.
+// Error Handling: If an error occurs during createMediaCrypto(), we'll call release() to release
+// all resources immediately, clear all states and fail all pending operations, after which all
+// calls to this object will fail (e.g. return null or reject the promise). Errors in individual
+// session operations only reject the promise for the affected session so that other active
+// sessions on this bridge remain intact. All public APIs and callbacks should check mMediaDrm to
+// make sure release() hasn't been called.
 
 /**
  * A wrapper of the android MediaDrm class. Each MediaDrmBridge manages multiple sessions for
@@ -279,7 +282,8 @@ public class MediaDrmBridge {
             int securityLevel,
             boolean requiresMediaCrypto,
             long nativeMediaDrmBridge,
-            long nativeMediaDrmStorageBridge)
+            @Nullable JniRawPtr<MediaDrmStorageBridge.NativeMediaDrmStorageBridge>
+                    nativeMediaDrmStorageBridge)
             throws android.media.UnsupportedSchemeException {
         mKeySystemUuid = keySystemUuid;
         mSecurityLevel = securityLevel;
@@ -347,8 +351,8 @@ public class MediaDrmBridge {
 
         if (mediaCryptoSessionDrmId == null) {
             Log.e(TAG, "Cannot create MediaCrypto Session.");
-            // No need to release() here since openSession() does so on failure.
             onCreateError(MediaDrmCreateError.FAILED_MEDIA_CRYPTO_SESSION);
+            release();
             return false;
         }
 
@@ -393,18 +397,17 @@ public class MediaDrmBridge {
                             : mMediaDrm.openSession(mSecurityLevel);
             // Make a clone here in case the underlying byte[] is modified.
             return sessionId.clone();
-        } catch (java.lang.RuntimeException e) { // TODO(xhwang): Drop this?
+        } catch (java.lang.RuntimeException e) {
             Log.e(TAG, "Cannot open a new session", e);
-            release();
             return null;
         } catch (android.media.NotProvisionedException e) {
             // Throw NotProvisionedException so that we can startProvisioning().
             throw e;
         } catch (android.media.MediaDrmException e) {
             // Other MediaDrmExceptions (e.g. ResourceBusyException) are not
-            // recoverable.
+            // recoverable for this single session attempt, but should not release
+            // the entire MediaDrm instance.
             Log.e(TAG, "Cannot open a new session", e);
-            release();
             return null;
         }
     }
@@ -429,15 +432,19 @@ public class MediaDrmBridge {
                 return MediaDrm.isCryptoSchemeSupported(cryptoScheme);
             }
             if (securityLevel != MediaDrm.SECURITY_LEVEL_UNKNOWN) {
-                return MediaDrm.isCryptoSchemeSupported(
-                        cryptoScheme, containerMimeType, securityLevel);
+                try {
+                    return MediaDrm.isCryptoSchemeSupported(
+                            cryptoScheme, containerMimeType, securityLevel);
+                } catch (UnsupportedOperationException e) {
+                    // DRM HAL < 1.2 does not support querying with a security level; fall back
+                    // to the container-only check and validate the level in setSecurityLevel().
+                }
             }
             return MediaDrm.isCryptoSchemeSupported(cryptoScheme, containerMimeType);
-        } catch (IllegalArgumentException | UnsupportedOperationException e) {
-            // A few devices have broken DRM HAL configs and throw an exception here regardless of
-            // the arguments; just assume this means the scheme is not supported.
-            // In addition, MediaDrm.isCryptoSchemeSupported throws UnsupportedOperationException if
-            // the DRM HAL cannot handle the requested security level.
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            // A few devices have broken DRM HAL configs or throw MediaDrmResetException /
+            // MediaDrmStateException when the DRM HAL service resets; assume the scheme is not
+            // supported.
             Log.e(TAG, "Exception in isCryptoSchemeSupported", e);
             return false;
         }
@@ -470,14 +477,15 @@ public class MediaDrmBridge {
      * @param nativeMediaDrmStorageBridge Native C++ object of persistent storage.
      */
     @CalledByNative
-    private static @Nullable MediaDrmBridge create(
+    static @Nullable MediaDrmBridge create(
             byte[] keySystemBytes,
             String securityOrigin,
             int securityLevel,
             String message,
             boolean requiresMediaCrypto,
             long nativeMediaDrmBridge,
-            long nativeMediaDrmStorageBridge) {
+            @Nullable JniRawPtr<MediaDrmStorageBridge.NativeMediaDrmStorageBridge>
+                    nativeMediaDrmStorageBridge) {
         Log.i(
                 TAG,
                 "Create MediaDrmBridge with level %d and origin %s for %s",
@@ -485,62 +493,82 @@ public class MediaDrmBridge {
                 securityOrigin,
                 message);
 
-        MediaDrmBridge mediaDrmBridge;
-        // MediaDrm.isCryptoSchemeSupported reads from disk
-        try (StrictModeContext ignored = StrictModeContext.allowDiskReads()) {
-            UUID keySystemUuid = getUuidFromBytes(keySystemBytes);
-            if (keySystemUuid == null || !MediaDrm.isCryptoSchemeSupported(keySystemUuid)) {
+        @Nullable JniRawPtr<MediaDrmStorageBridge.NativeMediaDrmStorageBridge> storagePtrToRelease =
+                nativeMediaDrmStorageBridge;
+        try {
+            MediaDrmBridge mediaDrmBridge;
+            // MediaDrm.isCryptoSchemeSupported reads from disk
+            try (StrictModeContext ignored = StrictModeContext.allowDiskReads()) {
+                UUID keySystemUuid = getUuidFromBytes(keySystemBytes);
+                if (keySystemUuid == null || !MediaDrm.isCryptoSchemeSupported(keySystemUuid)) {
+                    MediaDrmBridgeJni.get()
+                            .onCreateError(
+                                    nativeMediaDrmBridge,
+                                    MediaDrmCreateError.UNSUPPORTED_DRM_SCHEME);
+                    return null;
+                }
+
+                mediaDrmBridge =
+                        new MediaDrmBridge(
+                                assumeNonNull(keySystemUuid),
+                                securityLevel,
+                                requiresMediaCrypto,
+                                nativeMediaDrmBridge,
+                                nativeMediaDrmStorageBridge);
+            } catch (android.media.UnsupportedSchemeException e) {
+                Log.e(TAG, "Unsupported DRM scheme", e);
                 MediaDrmBridgeJni.get()
                         .onCreateError(
                                 nativeMediaDrmBridge, MediaDrmCreateError.UNSUPPORTED_DRM_SCHEME);
                 return null;
+            } catch (java.lang.IllegalArgumentException e) {
+                Log.e(TAG, "Failed to create MediaDrmBridge", e);
+                MediaDrmBridgeJni.get()
+                        .onCreateError(
+                                nativeMediaDrmBridge,
+                                MediaDrmCreateError.MEDIADRM_ILLEGAL_ARGUMENT);
+                return null;
+            } catch (java.lang.IllegalStateException e) {
+                Log.e(TAG, "Failed to create MediaDrmBridge", e);
+                MediaDrmBridgeJni.get()
+                        .onCreateError(
+                                nativeMediaDrmBridge, MediaDrmCreateError.MEDIADRM_ILLEGAL_STATE);
+                return null;
             }
 
-            mediaDrmBridge =
-                    new MediaDrmBridge(
-                            assumeNonNull(keySystemUuid),
-                            securityLevel,
-                            requiresMediaCrypto,
-                            nativeMediaDrmBridge,
-                            nativeMediaDrmStorageBridge);
-        } catch (android.media.UnsupportedSchemeException e) {
-            Log.e(TAG, "Unsupported DRM scheme", e);
-            MediaDrmBridgeJni.get()
-                    .onCreateError(
-                            nativeMediaDrmBridge, MediaDrmCreateError.UNSUPPORTED_DRM_SCHEME);
-            return null;
-        } catch (java.lang.IllegalArgumentException e) {
-            Log.e(TAG, "Failed to create MediaDrmBridge", e);
-            MediaDrmBridgeJni.get()
-                    .onCreateError(
-                            nativeMediaDrmBridge, MediaDrmCreateError.MEDIADRM_ILLEGAL_ARGUMENT);
-            return null;
-        } catch (java.lang.IllegalStateException e) {
-            Log.e(TAG, "Failed to create MediaDrmBridge", e);
-            MediaDrmBridgeJni.get()
-                    .onCreateError(
-                            nativeMediaDrmBridge, MediaDrmCreateError.MEDIADRM_ILLEGAL_STATE);
-            return null;
-        }
+            if (mediaDrmBridge.isWidevine() && !mediaDrmBridge.setSecurityLevel(securityLevel)) {
+                MediaDrmBridgeJni.get()
+                        .onCreateError(
+                                nativeMediaDrmBridge, MediaDrmCreateError.FAILED_SECURITY_LEVEL);
+                mediaDrmBridge.release();
+                return null;
+            }
 
-        if (!securityOrigin.isEmpty() && !mediaDrmBridge.setOrigin(securityOrigin)) {
-            MediaDrmBridgeJni.get()
-                    .onCreateError(
-                            nativeMediaDrmBridge, MediaDrmCreateError.FAILED_SECURITY_ORIGIN);
-            mediaDrmBridge.release();
-            return null;
-        }
+            if (!securityOrigin.isEmpty() && !mediaDrmBridge.setOrigin(securityOrigin)) {
+                MediaDrmBridgeJni.get()
+                        .onCreateError(
+                                nativeMediaDrmBridge, MediaDrmCreateError.FAILED_SECURITY_ORIGIN);
+                mediaDrmBridge.release();
+                return null;
+            }
 
-        // When session support is required, we need to create MediaCrypto to
-        // finish the CDM creation process. This may trigger the provisioning
-        // process, in which case MediaCrypto will be created after provision
-        // is finished.
-        if (requiresMediaCrypto && !mediaDrmBridge.createMediaCrypto()) {
-            // No need to call release() or onCreateError() as createMediaCrypto() does if it fails.
-            return null;
-        }
+            // When session support is required, we need to create MediaCrypto to
+            // finish the CDM creation process. This may trigger the provisioning
+            // process, in which case MediaCrypto will be created after provision
+            // is finished.
+            if (requiresMediaCrypto && !mediaDrmBridge.createMediaCrypto()) {
+                // No need to call release() or onCreateError() as createMediaCrypto() does if it
+                // fails.
+                return null;
+            }
 
-        return mediaDrmBridge;
+            storagePtrToRelease = null;
+            return mediaDrmBridge;
+        } finally {
+            if (storagePtrToRelease != null) {
+                storagePtrToRelease.release();
+            }
+        }
     }
 
     @CalledByNative
@@ -558,6 +586,29 @@ public class MediaDrmBridge {
         }
 
         return true;
+    }
+
+    private boolean setSecurityLevel(int securityLevel) {
+        if (securityLevel == MediaDrm.SECURITY_LEVEL_UNKNOWN) {
+            return true;
+        }
+        String level = (securityLevel == MediaDrm.SECURITY_LEVEL_SW_SECURE_CRYPTO) ? "L3" : "L1";
+        String currentLevel = getPropertyString("securityLevel");
+        if (currentLevel.isEmpty()) {
+            return false;
+        }
+        if (level.equals(currentLevel)) {
+            // Setting the same securityLevel again throws in Widevine MediaDrm.
+            return true;
+        }
+        assert mMediaDrm != null;
+        try {
+            mMediaDrm.setPropertyString("securityLevel", level);
+            return true;
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            Log.e(TAG, "Failed to set security level %s", level, e);
+            return false;
+        }
     }
 
     /**
@@ -650,12 +701,15 @@ public class MediaDrmBridge {
             // This will throw a NotProvisionedException if provisioning needed. If it succeeds,
             // assume this origin ID is already provisioned.
             byte[] drmId = openSession();
+            if (drmId == null) {
+                Log.e(TAG, "Cannot open session to check provisioning.");
+                onProvisioningComplete(false);
+                return;
+            }
 
             // Provisioning is not required. If a session was actually opened, close it.
-            if (drmId != null) {
-                SessionId sessionId = SessionId.createTemporarySessionId(drmId);
-                closeSessionNoException(sessionId);
-            }
+            SessionId sessionId = SessionId.createTemporarySessionId(drmId);
+            closeSessionNoException(sessionId);
 
             // Indicate that provisioning succeeded.
             onProvisioningComplete(true);
@@ -706,6 +760,7 @@ public class MediaDrmBridge {
                 Log.e(TAG, "Failed to destroy MediaDrmBridge properly", e);
             }
         }
+        mStorage.release();
     }
 
     /** Release all allocated resources and finish all pending operations. */
@@ -714,15 +769,14 @@ public class MediaDrmBridge {
 
         assert mMediaDrm != null;
 
-        if (mMediaCrypto != null) {
-            mMediaCrypto.release();
-            mMediaCrypto = null;
-        } else {
-            // MediaCrypto never notified. Notify a null one now.
-            onMediaCryptoReady(null);
-        }
+        // 1. Detach MediaDrm listeners before closing sessions/DRM (MediaDrm.close() does not clear
+        // mListenerMap).
+        mMediaDrm.clearOnEventListener();
+        mMediaDrm.clearOnExpirationUpdateListener();
+        mMediaDrm.clearOnKeyStatusChangeListener();
+        mMediaDrm.clearOnSessionLostStateListener();
 
-        // Close all open sessions.
+        // 2. Close open application sessions while native ICryptoPlugin is still valid.
         for (SessionId sessionId : mSessionManager.getAllSessionIds()) {
             Log.i(TAG, "Force closing session %s", sessionId);
 
@@ -731,12 +785,23 @@ public class MediaDrmBridge {
         }
         mSessionManager = new MediaDrmSessionManager(mStorage);
 
-        // Close mMediaCryptoSession if it's open.
+        // 3. Release MediaCrypto (calls JCrypto::mCrypto->destroyPlugin()) before closing its
+        // underlying session so the HAL session handle does not leak.
+        if (mMediaCrypto != null) {
+            mMediaCrypto.release();
+            mMediaCrypto = null;
+        } else {
+            // MediaCrypto never notified. Notify a null one now.
+            onMediaCryptoReady(null);
+        }
+
+        // 4. Close mMediaCryptoSession after MediaCrypto has dropped its reference to it.
         if (mMediaCryptoSession != null) {
             closeSessionNoException(mMediaCryptoSession);
             mMediaCryptoSession = null;
         }
 
+        // 5. Close MediaDrm last after all sessions and crypto plugins have been torn down.
         if (mMediaDrm != null) {
             try {
                 mMediaDrm.close();
@@ -747,6 +812,8 @@ public class MediaDrmBridge {
 
             mMediaDrm = null;
         }
+
+        mStorage.release();
     }
 
     /**
@@ -778,7 +845,10 @@ public class MediaDrmBridge {
         try {
             byte[] scopeId =
                     keyType == MediaDrm.KEY_TYPE_RELEASE ? sessionId.keySetId() : sessionId.drmId();
-            assert scopeId != null;
+            if (scopeId == null) {
+                Log.e(TAG, "getKeyRequest(%s): scopeId is null for keyType %d", sessionId, keyType);
+                return null;
+            }
             request = mMediaDrm.getKeyRequest(scopeId, data, mime, keyType, optionalParameters);
         } catch (android.media.NotProvisionedException e) {
             Log.e(
@@ -792,10 +862,13 @@ public class MediaDrmBridge {
             // We just catch and log it, and let the player retry if they would like to.
             // Refer to crbug.com/537329064 for details.
             Log.e(TAG, "Failed to getKeyRequest().", e);
-        } catch (java.lang.IllegalStateException e) {
-            // We've seen both MediaDrmStateException and MediaDrmResetException happening.
-            // Since both are IllegalStateExceptions, so they will be handled here.
-            // See b/21307186 and crbug.com/1169050 for details.
+        } catch (Exception e) {
+            // In addition to IllegalStateException (MediaDrmStateException /
+            // MediaDrmResetException), getKeyRequestNative can throw undeclared checked
+            // MediaDrmExceptions such as ResourceBusyException via JNI when the DRM HAL returns
+            // ERROR_DRM_RESOURCE_BUSY (e.g. during KEY_TYPE_RELEASE when all OEMCrypto sessions
+            // are in use). Catch Exception since javac rejects catching checked exceptions not
+            // declared by MediaDrm.getKeyRequest(). See crbug.com/575562215.
             Log.e(TAG, "Failed to getKeyRequest().", e);
         }
 
@@ -1070,7 +1143,6 @@ public class MediaDrmBridge {
             systemCode = MediaDrmSystemCode.UPDATE_FAILED;
         }
         onPromiseRejected(promiseId, systemCode, "Update session failed.");
-        release();
     }
 
     /** Load persistent license from storage. */
@@ -1102,6 +1174,7 @@ public class MediaDrmBridge {
         try {
             drmId = openSession();
             if (drmId == null) {
+                mSessionManager.remove(sessionId);
                 onPromiseRejected(
                         promiseId,
                         MediaDrmSystemCode.OPEN_SESSION_FAILED,
@@ -1156,7 +1229,7 @@ public class MediaDrmBridge {
         } catch (android.media.NotProvisionedException e) {
             // If device isn't provisioned, storage loading should fail.
             onPersistentLicenseLoadFail(sessionId, promiseId, e);
-        } catch (java.lang.IllegalStateException e) {
+        } catch (java.lang.IllegalStateException | java.lang.IllegalArgumentException e) {
             assert sessionId.drmId() != null;
             onPersistentLicenseLoadFail(sessionId, promiseId, e);
         }
@@ -1174,7 +1247,9 @@ public class MediaDrmBridge {
     private void onPersistentLicenseLoadFail(
             SessionId sessionId, final long promiseId, Exception e) {
         Log.w(TAG, "Persistent license load failed for session %s", sessionId, e);
+        mSessionEventDeferrer = null;
         closeSessionNoException(sessionId);
+        mSessionManager.remove(sessionId);
         mSessionManager.clearPersistentSessionInfo(
                 sessionId,
                 success -> {
@@ -1220,7 +1295,16 @@ public class MediaDrmBridge {
             return;
         }
 
-        assert sessionId.keySetId() != null;
+        if (sessionId.keySetId() == null) {
+            // A persistent-license session only gets a key set ID once update() has delivered a
+            // persistable license, and loses it again once the license has been released. In
+            // both cases there is no persisted license to release, so per the EME spec remove()
+            // simply resolves without a license-release message. Persisting the RELEASE key type
+            // below would pass a null key set ID to native. See crbug.com/574137610.
+            Log.w(TAG, "removeSession(%s): no persistent license to release", sessionId);
+            onPromiseResolved(promiseId);
+            return;
+        }
 
         // Persist the key type before removing the keys completely.
         // 1. If we fails to persist the key type, both the persistent storage and MediaDrm think

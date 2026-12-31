@@ -31,7 +31,6 @@
 #include "remoting/host/mojom/remoting_host.mojom.h"
 #include "remoting/protocol/desktop_capturer.h"
 #include "remoting/protocol/mouse_cursor_monitor.h"
-#include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
 #include "third_party/webrtc/modules/desktop_capture/desktop_capture_types.h"
 
 namespace base {
@@ -83,6 +82,8 @@ class IpcDesktopEnvironment : public DesktopEnvironment {
   std::unique_ptr<FileOperations> CreateFileOperations() override;
   std::unique_ptr<UrlForwarderConfigurator> CreateUrlForwarderConfigurator()
       override;
+  std::unique_ptr<AgentIntegrationConfigurator>
+  CreateAgentIntegrationConfigurator() override;
   std::string GetCapabilities() const override;
   void SetCapabilities(const std::string& capabilities) override;
   std::unique_ptr<RemoteWebAuthnStateChangeNotifier>

@@ -14,8 +14,8 @@
 
 #include "base/files/file_path.h"
 #include "base/functional/callback_forward.h"
-#include "base/memory/advanced_memory_safety_checks.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/sanitized_object.h"
 #include "base/memory/weak_ptr.h"
 #include "base/observer_list.h"
 #include "base/threading/thread_checker.h"
@@ -46,7 +46,7 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadItemImpl
     : public DownloadItem,
       public DownloadDestinationObserver {
   // TODO(crbug.com/422045023): Remove this macro once the bug gets fixed.
-  ADVANCED_MEMORY_SAFETY_CHECKS();
+  SANITIZED_OBJECT();
 
  public:
   // Information about the initial request that triggers the download. Most of
@@ -68,6 +68,7 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadItemImpl
                 const std::string& remote_address,
                 base::Time start_time,
                 ::network::mojom::CredentialsMode credentials_mode,
+                ::network::mojom::RequestMode fetch_request_mode,
                 const std::optional<net::IsolationInfo>& isolation_info,
                 int64_t range_request_from,
                 int64_t range_request_to);
@@ -122,6 +123,10 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadItemImpl
     ::network::mojom::CredentialsMode credentials_mode =
         ::network::mojom::CredentialsMode::kInclude;
 
+    // The fetch request mode of the request.
+    ::network::mojom::RequestMode fetch_request_mode =
+        ::network::mojom::RequestMode::kNavigate;
+
     // Isolation info for the request.
     std::optional<net::IsolationInfo> isolation_info;
 
@@ -135,6 +140,10 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadItemImpl
     // one-shot full bodies), so resumption forces a restart and re-dispatches
     // the fetch event from offset 0.
     bool fetched_via_service_worker = false;
+
+    // True if the original HTTP request used a non-GET method (e.g., POST).
+    // Such downloads must not be resumed because resumption issues a GET.
+    bool is_non_get_method = false;
   };
 
   // Information about the current state of the download destination.
@@ -297,6 +306,8 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadItemImpl
   const GURL& GetTabUrl() const override;
   const GURL& GetTabReferrerUrl() const override;
   const std::optional<url::Origin>& GetRequestInitiator() const override;
+  void SetRequestInitiator(
+      const std::optional<url::Origin>& request_initiator) override;
   std::string GetSuggestedFilename() const override;
   const scoped_refptr<const net::HttpResponseHeaders>& GetResponseHeaders()
       const override;
@@ -354,7 +365,10 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadItemImpl
   bool IsParallelDownload() const override;
   DownloadCreationType GetDownloadCreationType() const override;
   ::network::mojom::CredentialsMode GetCredentialsMode() const override;
+  ::network::mojom::RequestMode GetFetchRequestMode() const override;
   const std::optional<net::IsolationInfo>& GetIsolationInfo() const override;
+  void SetIsolationInfo(
+      const std::optional<net::IsolationInfo>& isolation_info) override;
   void OnContentCheckCompleted(DownloadDangerType danger_type,
                                DownloadInterruptReason reason) override;
   void OnAsyncScanningCompleted(DownloadDangerType danger_type) override;

@@ -63,9 +63,6 @@ gfx::GpuMemoryBufferHandle CreatePixmapHandle(const gfx::Size& size,
       SharedImageFormatToVideoPixelFormat(format);
   CHECK(video_pixel_format);
 
-  auto data = std::vector<uint8_t>(
-      VideoFrame::AllocationSize(*video_pixel_format, size));
-
   gfx::NativePixmapHandle native_pixmap_handle;
   for (size_t i = 0; i < VideoFrame::NumPlanes(*video_pixel_format); i++) {
     const gfx::Size plane_size_in_bytes =
@@ -147,7 +144,7 @@ class MockSharedImageInterface : public gpu::SharedImageInterface {
                     std::unique_ptr<gfx::GpuFence> acquire_fence,
                     const gpu::Mailbox& mailbox));
   MOCK_METHOD2(DestroySharedImage,
-               void(const gpu::SyncToken& sync_token,
+               void(std::vector<gpu::SyncToken> sync_tokens,
                     const gpu::Mailbox& mailbox));
   MOCK_METHOD2(DestroySharedImage,
                void(const gpu::SyncToken& sync_token,

@@ -20,6 +20,7 @@
 #include "net/http/http_status_code.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
+#include "net/url_request/redirect_info.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
 #include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
@@ -109,10 +110,14 @@ class UpdateManifestFetcherTest : public ::testing::Test {
   }
 
  protected:
-  void AddJsonResponse(std::string_view url, std::string content) {
+  void AddJsonResponse(std::string_view url,
+                       std::string content,
+                       network::mojom::IPAddressSpace response_address_space =
+                           network::mojom::IPAddressSpace::kPublic) {
     network::mojom::URLResponseHeadPtr head =
         network::CreateURLResponseHead(net::HttpStatusCode::HTTP_OK);
     head->mime_type = "application/json";
+    head->response_address_space = response_address_space;
     network::URLLoaderCompletionStatus status;
     test_factory_.AddResponse(GURL(url), std::move(head), std::move(content),
                               status);
@@ -123,8 +128,8 @@ class UpdateManifestFetcherTest : public ::testing::Test {
         url, PARTIAL_TRAFFIC_ANNOTATION_FOR_TESTS, shared_url_loader_factory_,
         &fake_network_context_);
 
-    base::test::TestFuture<
-        base::expected<UpdateManifest, UpdateManifestFetcher::Error>>
+    base::test::TestFuture<base::expected<UpdateManifestWithAddressSpace,
+                                          UpdateManifestFetcher::Error>>
         future;
     fetcher.FetchUpdateManifest(future.GetCallback());
     EXPECT_TRUE(
@@ -145,24 +150,24 @@ TEST_F(UpdateManifestFetcherTest, FetchesValidManifest) {
       GURL(kValidManifestUrl), PARTIAL_TRAFFIC_ANNOTATION_FOR_TESTS,
       shared_url_loader_factory_, &fake_network_context_);
 
-  base::test::TestFuture<
-      base::expected<UpdateManifest, UpdateManifestFetcher::Error>>
+  base::test::TestFuture<base::expected<UpdateManifestWithAddressSpace,
+                                        UpdateManifestFetcher::Error>>
       future;
   fetcher.FetchUpdateManifest(future.GetCallback());
-  auto update_manifest = future.Take();
+  ASSERT_OK_AND_ASSIGN(auto fetch_result, future.Take());
 
+  EXPECT_EQ(fetch_result.address_space,
+            network::mojom::IPAddressSpace::kPublic);
   EXPECT_THAT(
-      update_manifest,
-      ValueIs(Property("versions", &UpdateManifest::versions,
-                       ElementsAre(
-                           UpdateManifest::VersionEntry{
-                               GURL("https://other.com/bundle.swbn"),
-                               *IwaVersion::Create("1.2.3"),
-                               {*UpdateChannel::Create("default")}},
-                           UpdateManifest::VersionEntry{
-                               GURL("https://example.com/foo/bundle.swbn"),
-                               *IwaVersion::Create("3.2.1"),
-                               {*UpdateChannel::Create("default")}}))));
+      fetch_result.manifest.versions(),
+      ElementsAre(
+          UpdateManifest::VersionEntry{GURL("https://other.com/bundle.swbn"),
+                                       *IwaVersion::Create("1.2.3"),
+                                       {*UpdateChannel::Create("default")}},
+          UpdateManifest::VersionEntry{
+              GURL("https://example.com/foo/bundle.swbn"),
+              *IwaVersion::Create("3.2.1"),
+              {*UpdateChannel::Create("default")}}));
 }
 
 TEST_F(UpdateManifestFetcherTest, SucceedsWhenManifestHasNoVersions) {
@@ -170,13 +175,15 @@ TEST_F(UpdateManifestFetcherTest, SucceedsWhenManifestHasNoVersions) {
       GURL(kManifestWithoutVersionsUrl), PARTIAL_TRAFFIC_ANNOTATION_FOR_TESTS,
       shared_url_loader_factory_, &fake_network_context_);
 
-  base::test::TestFuture<
-      base::expected<UpdateManifest, UpdateManifestFetcher::Error>>
+  base::test::TestFuture<base::expected<UpdateManifestWithAddressSpace,
+                                        UpdateManifestFetcher::Error>>
       future;
   fetcher.FetchUpdateManifest(future.GetCallback());
-  ASSERT_OK_AND_ASSIGN(auto update_manifest, future.Take());
+  ASSERT_OK_AND_ASSIGN(auto fetch_result, future.Take());
 
-  EXPECT_THAT(update_manifest.versions(), IsEmpty());
+  EXPECT_EQ(fetch_result.address_space,
+            network::mojom::IPAddressSpace::kPublic);
+  EXPECT_THAT(fetch_result.manifest.versions(), IsEmpty());
 }
 
 TEST_F(UpdateManifestFetcherTest, FailsWhenManifestIsInvalid) {
@@ -184,13 +191,12 @@ TEST_F(UpdateManifestFetcherTest, FailsWhenManifestIsInvalid) {
       GURL(kInvalidManifestUrl), PARTIAL_TRAFFIC_ANNOTATION_FOR_TESTS,
       shared_url_loader_factory_, &fake_network_context_);
 
-  base::test::TestFuture<
-      base::expected<UpdateManifest, UpdateManifestFetcher::Error>>
+  base::test::TestFuture<base::expected<UpdateManifestWithAddressSpace,
+                                        UpdateManifestFetcher::Error>>
       future;
   fetcher.FetchUpdateManifest(future.GetCallback());
-  auto update_manifest = future.Take();
 
-  EXPECT_THAT(update_manifest,
+  EXPECT_THAT(future.Take(),
               ErrorIs(UpdateManifestFetcher::Error::kInvalidManifest));
 }
 
@@ -199,13 +205,12 @@ TEST_F(UpdateManifestFetcherTest, FailsWhenJsonIsInvalid) {
       GURL(kInvalidJsonUrl), PARTIAL_TRAFFIC_ANNOTATION_FOR_TESTS,
       shared_url_loader_factory_, &fake_network_context_);
 
-  base::test::TestFuture<
-      base::expected<UpdateManifest, UpdateManifestFetcher::Error>>
+  base::test::TestFuture<base::expected<UpdateManifestWithAddressSpace,
+                                        UpdateManifestFetcher::Error>>
       future;
   fetcher.FetchUpdateManifest(future.GetCallback());
-  auto update_manifest = future.Take();
 
-  EXPECT_THAT(update_manifest,
+  EXPECT_THAT(future.Take(),
               ErrorIs(UpdateManifestFetcher::Error::kInvalidJson));
 }
 
@@ -214,14 +219,111 @@ TEST_F(UpdateManifestFetcherTest, FailedDownload) {
       UpdateManifestFetcher(GURL(k404Url), PARTIAL_TRAFFIC_ANNOTATION_FOR_TESTS,
                             shared_url_loader_factory_, &fake_network_context_);
 
-  base::test::TestFuture<
-      base::expected<UpdateManifest, UpdateManifestFetcher::Error>>
+  base::test::TestFuture<base::expected<UpdateManifestWithAddressSpace,
+                                        UpdateManifestFetcher::Error>>
       future;
   fetcher.FetchUpdateManifest(future.GetCallback());
-  auto update_manifest = future.Take();
 
-  EXPECT_THAT(update_manifest,
+  EXPECT_THAT(future.Take(),
               ErrorIs(UpdateManifestFetcher::Error::kDownloadFailed));
+}
+
+TEST_F(UpdateManifestFetcherTest, ReturnsLoopbackAddressSpaceForLocalhost) {
+  test_factory_.AddResponse("http://127.0.0.1:8080/manifest.json",
+                            "{\"versions\":[]}", net::HttpStatusCode::HTTP_OK);
+  auto fetcher =
+      UpdateManifestFetcher(GURL("http://127.0.0.1:8080/manifest.json"),
+                            PARTIAL_TRAFFIC_ANNOTATION_FOR_TESTS,
+                            shared_url_loader_factory_, &fake_network_context_);
+
+  base::test::TestFuture<base::expected<UpdateManifestWithAddressSpace,
+                                        UpdateManifestFetcher::Error>>
+      future;
+  fetcher.FetchUpdateManifest(future.GetCallback());
+  ASSERT_OK_AND_ASSIGN(auto fetch_result, future.Take());
+
+  EXPECT_EQ(fetch_result.address_space,
+            network::mojom::IPAddressSpace::kLoopback);
+}
+
+// Responses received through a proxy have an unknown address space. This must
+// not crash in production and must be treated as public for hostnames.
+TEST_F(UpdateManifestFetcherTest, UnknownAddressSpaceFallsBackToPublic) {
+  constexpr char kProxiedManifestUrl[] =
+      "https://proxied.example.com/manifest.json";
+  AddJsonResponse(kProxiedManifestUrl, R"({ "versions": [] })",
+                  network::mojom::IPAddressSpace::kUnknown);
+  auto fetcher = UpdateManifestFetcher(
+      GURL(kProxiedManifestUrl), PARTIAL_TRAFFIC_ANNOTATION_FOR_TESTS,
+      shared_url_loader_factory_, &fake_network_context_);
+
+  base::test::TestFuture<base::expected<UpdateManifestWithAddressSpace,
+                                        UpdateManifestFetcher::Error>>
+      future;
+  fetcher.FetchUpdateManifest(future.GetCallback());
+  ASSERT_OK_AND_ASSIGN(auto fetch_result, future.Take());
+
+  EXPECT_EQ(fetch_result.address_space,
+            network::mojom::IPAddressSpace::kPublic);
+}
+
+TEST_F(UpdateManifestFetcherTest,
+       UnknownAddressSpaceFallsBackToIpLiteralAddressSpace) {
+  constexpr char kProxiedManifestUrl[] = "http://192.168.1.1/manifest.json";
+  AddJsonResponse(kProxiedManifestUrl, R"({ "versions": [] })",
+                  network::mojom::IPAddressSpace::kUnknown);
+  auto fetcher = UpdateManifestFetcher(
+      GURL(kProxiedManifestUrl), PARTIAL_TRAFFIC_ANNOTATION_FOR_TESTS,
+      shared_url_loader_factory_, &fake_network_context_);
+
+  base::test::TestFuture<base::expected<UpdateManifestWithAddressSpace,
+                                        UpdateManifestFetcher::Error>>
+      future;
+  fetcher.FetchUpdateManifest(future.GetCallback());
+  ASSERT_OK_AND_ASSIGN(auto fetch_result, future.Take());
+
+  EXPECT_EQ(fetch_result.address_space, network::mojom::IPAddressSpace::kLocal);
+}
+
+// A public manifest URL that redirects (through a proxy, so with an unknown
+// response address space) to a non-public URL must not escalate the address
+// space beyond that of the initial request.
+TEST_F(UpdateManifestFetcherTest,
+       UnknownAddressSpaceAfterRedirectToNonPublicUrlStaysPublic) {
+  constexpr char kPublicManifestUrl[] =
+      "https://public.example.com/manifest.json";
+  for (std::string_view redirect_target :
+       {"http://192.168.1.1/manifest.json", "http://10.0.0.1/manifest.json",
+        "http://localhost/manifest.json", "http://127.0.0.1/manifest.json"}) {
+    SCOPED_TRACE(redirect_target);
+    net::RedirectInfo redirect_info;
+    redirect_info.new_url = GURL(redirect_target);
+    redirect_info.status_code = net::HTTP_FOUND;
+    network::TestURLLoaderFactory::Redirects redirects;
+    redirects.emplace_back(redirect_info,
+                           network::mojom::URLResponseHead::New());
+
+    network::mojom::URLResponseHeadPtr head =
+        network::CreateURLResponseHead(net::HttpStatusCode::HTTP_OK);
+    head->mime_type = "application/json";
+    head->response_address_space = network::mojom::IPAddressSpace::kUnknown;
+    test_factory_.AddResponse(
+        GURL(kPublicManifestUrl), std::move(head), R"({ "versions": [] })",
+        network::URLLoaderCompletionStatus(), std::move(redirects));
+
+    auto fetcher = UpdateManifestFetcher(
+        GURL(kPublicManifestUrl), PARTIAL_TRAFFIC_ANNOTATION_FOR_TESTS,
+        shared_url_loader_factory_, &fake_network_context_);
+
+    base::test::TestFuture<base::expected<UpdateManifestWithAddressSpace,
+                                          UpdateManifestFetcher::Error>>
+        future;
+    fetcher.FetchUpdateManifest(future.GetCallback());
+    ASSERT_OK_AND_ASSIGN(auto fetch_result, future.Take());
+
+    EXPECT_EQ(fetch_result.address_space,
+              network::mojom::IPAddressSpace::kPublic);
+  }
 }
 
 TEST_F(UpdateManifestFetcherTest, SetsCorrectClientSecurityState) {

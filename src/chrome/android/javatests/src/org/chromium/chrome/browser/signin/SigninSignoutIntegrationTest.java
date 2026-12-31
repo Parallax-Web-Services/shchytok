@@ -8,6 +8,7 @@ import static androidx.test.espresso.Espresso.onView;
 import static androidx.test.espresso.action.ViewActions.click;
 import static androidx.test.espresso.contrib.RecyclerViewActions.scrollTo;
 import static androidx.test.espresso.matcher.ViewMatchers.hasDescendant;
+import static androidx.test.espresso.matcher.ViewMatchers.isDescendantOfA;
 import static androidx.test.espresso.matcher.ViewMatchers.withId;
 import static androidx.test.espresso.matcher.ViewMatchers.withParent;
 import static androidx.test.espresso.matcher.ViewMatchers.withText;
@@ -32,14 +33,10 @@ import org.mockito.junit.MockitoRule;
 import org.mockito.quality.Strictness;
 
 import org.chromium.base.ThreadUtils;
-import org.chromium.base.test.util.CommandLineFlags;
+import org.chromium.base.test.util.Batch;
 import org.chromium.base.test.util.CriteriaHelper;
-import org.chromium.base.test.util.DoNotBatch;
-import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.chrome.R;
-import org.chromium.chrome.browser.flags.ChromeFeatureList;
-import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.settings.MainSettings;
 import org.chromium.chrome.browser.settings.SettingsTestRule;
 import org.chromium.chrome.browser.signin.services.IdentityServicesProvider;
@@ -60,12 +57,7 @@ import org.chromium.ui.test.util.MockitoHelper;
 
 /** Test the lifecycle of sign-in and sign-out. */
 @RunWith(ChromeJUnit4ClassRunner.class)
-@CommandLineFlags.Add({ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE})
-@DisableFeatures(ChromeFeatureList.SETTINGS_MULTI_COLUMN)
-@DoNotBatch(
-        reason =
-                "This test suite tests sign-in and sign-out which modifies account and sign-in"
-                        + " state at the process level.")
+@Batch(Batch.PER_CLASS)
 public class SigninSignoutIntegrationTest {
     @Rule
     public final SettingsTestRule<AccountManagementFragment> mSettingsActivityTestRule =
@@ -77,7 +69,7 @@ public class SigninSignoutIntegrationTest {
     private final FreshCtaTransitTestRule mActivityTestRule =
             ChromeTransitTestRules.freshChromeTabbedActivityRule();
 
-    private final SigninTestRule mSigninTestRule = new SigninTestRule();
+    private final SigninTestRule mSigninTestRule = SigninTestRule.createWithCleanups();
 
     // Mock sign-in environment needs to be destroyed after ChromeActivity in case there are
     // observers registered in the AccountManagerFacade mock.
@@ -131,7 +123,7 @@ public class SigninSignoutIntegrationTest {
         mSigninTestRule.addAccount(TestAccounts.ACCOUNT1);
         mMainSettingsActivityTestRule.startSettingsActivity();
 
-        onView(withId(R.id.recycler_view))
+        onView(allOf(withId(R.id.recycler_view), isDescendantOfA(withId(R.id.preferences_header))))
                 .perform(scrollTo(hasDescendant(withText(R.string.signin_settings_title))));
         onView(withText(R.string.signin_settings_title)).perform(click());
         onView(
@@ -139,6 +131,7 @@ public class SigninSignoutIntegrationTest {
                                 withId(R.id.account_picker_continue_as_button),
                                 withParent(withId(R.id.account_picker_state_collapsed))))
                 .perform(click());
+        mSigninTestRule.completeDeviceLockIfOnAutomotive();
 
         CriteriaHelper.pollUiThread(() -> mSigninManager.getIdentityManager().hasPrimaryAccount());
         verify(mSignInStateObserverMock).onSignedIn();

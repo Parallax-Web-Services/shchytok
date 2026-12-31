@@ -129,8 +129,10 @@ class GPU_GLES2_EXPORT D3DImageBacking final
   bool BeginAccessD3D(const D3DAccessObject& access_object,
                       bool write_access,
                       bool is_overlay_access = false);
-  void EndAccessD3D(const D3DAccessObject& access_object,
-                    bool is_overlay_access = false);
+  void EndAccessD3D(
+      const D3DAccessObject& access_object,
+      bool is_overlay_access = false,
+      scoped_refptr<gfx::D3DSharedFence> external_fence = nullptr);
 
   wgpu::Texture BeginAccessDawn(const wgpu::Device& device,
                                 wgpu::BackendType backend_type,
@@ -342,6 +344,11 @@ class GPU_GLES2_EXPORT D3DImageBacking final
       const std::vector<wgpu::TextureFormat>& view_formats)
       EXCLUSIVE_LOCKS_REQUIRED(lock_);
   void NotifyGraphiteAboutInitializedStatus() EXCLUSIVE_LOCKS_REQUIRED(lock_);
+
+  // Marks the whole backing cleared after a successful UploadFromMemory().
+  // Graphite/Dawn is only notified if Dawn doesn't already consider the texture
+  // initialized, since notifying ends and restarts Dawn's persistent access.
+  void MarkClearedAfterUpload() EXCLUSIVE_LOCKS_REQUIRED(lock_);
 
   // Flush pending graphite submits. It will call Graphite's Context::submit.
   void FlushGraphiteCommandsIfNeeded() EXCLUSIVE_LOCKS_REQUIRED(lock_);

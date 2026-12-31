@@ -274,12 +274,14 @@ ci.thin_tester(
                 mixins = [
                     "15-desktop-x64-emulator",
                     "emulator-8-cores",
+                    "force-desktop-android",
                 ],
             ),
             targets.bundle(
                 targets = "android_desktop_isolated_script_tests",
                 mixins = [
                     "15-desktop-x64-emulator",
+                    "android_desktop_wpt_args",
                     "emulator-8-cores",
                 ],
             ),
@@ -293,13 +295,17 @@ ci.thin_tester(
                     "--test-launcher-filter-file=../../testing/buildbot/filters/android.desktop.emulator_15.android_browsertests.filter",
                     "--emulator-debug-tags=all",
                 ],
+                enable_rts_filtering = True,
                 swarming = targets.swarming(
                     shards = 50,
                 ),
             ),
             "chrome_public_test_apk_desktop": targets.mixin(
+                args = [
+                    "--annotation=Restriction=Desktop,Restriction=TabletOrDesktop,ImportantFormFactors=Desktop,ImportantFormFactors=TabletOrDesktop",
+                ],
                 swarming = targets.swarming(
-                    shards = 3,
+                    shards = 6,
                 ),
             ),
             "chrome_public_unit_test_apk": targets.mixin(
@@ -310,10 +316,6 @@ ci.thin_tester(
                 ci_only = True,
             ),
             "android_chrome_wpt_tests": targets.mixin(
-                args = [
-                    # https://crbug.com/557344239: ChromeDriver hangs navigating from WebUI NTP on Android.
-                    "--additional-driver-flag=--disable-features=UseWebUiNtpAndroid",
-                ],
                 ci_only = True,
             ),
             "unit_tests": targets.mixin(

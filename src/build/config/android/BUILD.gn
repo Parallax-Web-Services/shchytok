@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/config/android/config.gni")
 import("//build/config/android/rules.gni")
 import("//build/config/c++/c++.gni")
 import("//build/config/compiler/compiler.gni")
@@ -70,12 +71,6 @@ config("compiler") {
   # currently has it disabled. This can likely be removed in NDK r28.
   if (current_cpu == "riscv64") {
     cflags += [ "-mtls-dialect=trad" ]
-  }
-
-  if (current_cpu == "arm64" || current_cpu == "x86" || current_cpu == "x64" ||
-      current_cpu == "riscv64") {
-    # TODO(crbug.com/556790370): Evaluate and decide if we want to use this.
-    cflags += [ "-fno-stack-clash-protection" ]
   }
 
   cflags += [ "--target=$android_abi_target$android_ndk_api_level" ]

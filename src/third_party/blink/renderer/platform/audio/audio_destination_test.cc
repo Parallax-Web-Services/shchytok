@@ -6,6 +6,7 @@
 
 #include <array>
 #include <memory>
+#include <vector>
 
 #include "base/run_loop.h"
 #include "base/synchronization/lock.h"
@@ -30,6 +31,7 @@
 #include "third_party/blink/renderer/platform/audio/audio_io_callback.h"
 #include "third_party/blink/renderer/platform/audio/audio_utilities.h"
 #include "third_party/blink/renderer/platform/scheduler/public/non_main_thread.h"
+#include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/testing_platform_support.h"
 
 namespace blink {
@@ -147,7 +149,7 @@ class AudioCallback : public AudioIOCallback {
               const media::AudioGlitchInfo& glitch_info) override {
     audio_bus->Zero();
     frames_processed_ += frames_to_process;
-    last_latency_ = delay;
+    latencies_.push_back(delay);
     glitch_accumulator_.Add(glitch_info);
     render_call_count_++;
   }
@@ -158,7 +160,8 @@ class AudioCallback : public AudioIOCallback {
   int frames_processed_ = 0;
   int render_call_count_ = 0;
   media::AudioGlitchInfo::Accumulator glitch_accumulator_;
-  base::TimeDelta last_latency_;
+  // Playout delay of each rendered quantum, in render order.
+  std::vector<base::TimeDelta> latencies_;
 };
 
 // A custom TaskRunner that intercepts posted tasks and allows the test to
@@ -327,7 +330,7 @@ TEST_P(AudioDestinationTest, GlitchAndDelay) {
       WebAudioLatencyHint(WebAudioLatencyHint::kCategoryInteractive));
   const int requested_frames = audio_destination->FramesPerBuffer();
 
-  const int kRenderCount = 3;
+  constexpr int kRenderCount = 3;
 
   auto glitches = std::to_array<media::AudioGlitchInfo>({
       {.duration = base::Milliseconds(120), .count = 3},
@@ -351,8 +354,12 @@ TEST_P(AudioDestinationTest, GlitchAndDelay) {
   // delay.
   const int priming_frames = RoundUpToRenderQuantum(requested_frames);
 #endif
-  base::TimeDelta priming_delay = media::AudioTimestampHelper::FramesToTime(
-      priming_frames, Platform::Current()->AudioHardwareSampleRate());
+  const double hardware_sample_rate =
+      Platform::Current()->AudioHardwareSampleRate();
+  const auto priming_delay = media::AudioTimestampHelper::FramesToTime(
+      priming_frames, hardware_sample_rate);
+  const auto buffer_duration = media::AudioTimestampHelper::FramesToTime(
+      requested_frames, hardware_sample_rate);
 
   auto audio_bus = media::AudioBus::Create(kDefaultHardwareOutputChannelNumber,
                                            requested_frames);
@@ -360,19 +367,30 @@ TEST_P(AudioDestinationTest, GlitchAndDelay) {
   audio_destination->Start();
 
   for (int i = 0; i < kRenderCount; ++i) {
+    callback_.latencies_.clear();
     audio_destination->Render(delays[i], base::TimeTicks::Now(), glitches[i],
                               audio_bus.get());
 
     EXPECT_EQ(callback_.glitch_accumulator_.GetAndReset(), glitches[i]);
 
-    if (audio_destination->SampleRate() !=
-        Platform::Current()->AudioHardwareSampleRate()) {
-      // Resampler kernel adds a bit of a delay.
-      EXPECT_GE(callback_.last_latency_, delays[i] + priming_delay);
-      EXPECT_LE(callback_.last_latency_,
-                delays[i] + base::Milliseconds(1) + priming_delay);
+    ASSERT_FALSE(callback_.latencies_.empty());
+    if (audio_destination->SampleRate() != hardware_sample_rate) {
+      // The resampler can pull during any quantum in the callback buffer, and
+      // its kernel adds a bit of delay.
+      for (const auto latency : callback_.latencies_) {
+        EXPECT_GE(latency, delays[i] + priming_delay);
+        EXPECT_LE(latency, delays[i] + priming_delay + buffer_duration +
+                               base::Milliseconds(1));
+      }
     } else {
-      EXPECT_EQ(callback_.last_latency_, delays[i] + priming_delay);
+      ASSERT_EQ(callback_.latencies_.size(),
+                static_cast<size_t>(requested_frames / kWebAudioRenderQuantum));
+      for (size_t q = 0; q < callback_.latencies_.size(); ++q) {
+        const auto quantum_offset = media::AudioTimestampHelper::FramesToTime(
+            q * kWebAudioRenderQuantum, hardware_sample_rate);
+        EXPECT_EQ(callback_.latencies_[q],
+                  delays[i] + priming_delay + quantum_offset);
+      }
     }
   }
 
@@ -700,6 +718,109 @@ TEST_F(AudioDestinationTest,
 
   // Clean up.
   audio_destination->Stop();
+}
+
+TEST_F(AudioDestinationTest, SetWorkletTaskRunnerRestartsDevice) {
+  ScopedTestingPlatformSupport<TestPlatform> platform;
+  platform->CreateMockWebAudioDevice(kDefaultHardwareSampleRate,
+                                     kDefaultHardwareBufferSize);
+  {
+    ::testing::InSequence sequence;
+    EXPECT_CALL(platform->web_audio_device(), Start);
+    EXPECT_CALL(platform->web_audio_device(), Stop);
+    EXPECT_CALL(platform->web_audio_device(), Start);
+    EXPECT_CALL(platform->web_audio_device(), Stop);
+  }
+
+  scoped_refptr<AudioDestination> audio_destination = CreateAudioDestination(
+      kDefaultHardwareSampleRate,
+      WebAudioLatencyHint(WebAudioLatencyHint::kCategoryInteractive));
+  auto worklet_task_runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
+
+  audio_destination->Start();
+  audio_destination->SetWorkletTaskRunner(worklet_task_runner);
+  EXPECT_TRUE(audio_destination->IsPlaying());
+
+  // Setting the same task runner again is a no-op.
+  audio_destination->SetWorkletTaskRunner(worklet_task_runner);
+
+  audio_destination->Stop();
+}
+
+TEST_F(AudioDestinationTest, SetWorkletTaskRunnerAppliesOnResume) {
+  ScopedWebAudioBypassOutputBufferingForTest bypass_output_buffering(false);
+  ScopedTestingPlatformSupport<TestPlatform> platform;
+  platform->CreateMockWebAudioDevice(kDefaultHardwareSampleRate,
+                                     kDefaultHardwareBufferSize);
+  EXPECT_CALL(platform->web_audio_device(), Resume).Times(0);
+  {
+    ::testing::InSequence sequence;
+    EXPECT_CALL(platform->web_audio_device(), Start);
+    EXPECT_CALL(platform->web_audio_device(), Pause);
+    EXPECT_CALL(platform->web_audio_device(), Stop);
+    EXPECT_CALL(platform->web_audio_device(), Start);
+    EXPECT_CALL(platform->web_audio_device(), Stop);
+  }
+
+  scoped_refptr<AudioDestination> audio_destination = CreateAudioDestination(
+      kDefaultHardwareSampleRate,
+      WebAudioLatencyHint(WebAudioLatencyHint::kCategoryInteractive));
+  auto worklet_task_runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  auto audio_bus = media::AudioBus::Create(
+      Platform::Current()->AudioHardwareOutputChannels(),
+      audio_destination->FramesPerBuffer());
+
+  audio_destination->Start();
+  audio_destination->Pause();
+  audio_destination->SetWorkletTaskRunner(worklet_task_runner);
+  audio_destination->SetWorkletTaskRunner(worklet_task_runner);
+  EXPECT_FALSE(audio_destination->IsPlaying());
+  audio_destination->Render(base::TimeDelta(), base::TimeTicks::Now(), {},
+                            audio_bus.get());
+  EXPECT_FALSE(worklet_task_runner->HasPendingTask());
+
+  audio_destination->Resume();
+  EXPECT_TRUE(audio_destination->IsPlaying());
+  audio_destination->Render(base::TimeDelta(), base::TimeTicks::Now(), {},
+                            audio_bus.get());
+  EXPECT_TRUE(worklet_task_runner->HasPendingTask());
+
+  audio_destination->Stop();
+  worklet_task_runner->ClearPendingTasks();
+}
+
+TEST_F(AudioDestinationTest, SetWorkletTaskRunnerClearedOnStop) {
+  ScopedWebAudioBypassOutputBufferingForTest bypass_output_buffering(false);
+  ScopedTestingPlatformSupport<TestPlatform> platform;
+  platform->CreateMockWebAudioDevice(kDefaultHardwareSampleRate,
+                                     kDefaultHardwareBufferSize);
+  EXPECT_CALL(platform->web_audio_device(), Start).Times(2);
+  EXPECT_CALL(platform->web_audio_device(), Pause).Times(2);
+  EXPECT_CALL(platform->web_audio_device(), Resume).Times(1);
+  EXPECT_CALL(platform->web_audio_device(), Stop).Times(2);
+
+  scoped_refptr<AudioDestination> audio_destination = CreateAudioDestination(
+      kDefaultHardwareSampleRate,
+      WebAudioLatencyHint(WebAudioLatencyHint::kCategoryInteractive));
+  auto worklet_task_runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  auto audio_bus = media::AudioBus::Create(
+      Platform::Current()->AudioHardwareOutputChannels(),
+      audio_destination->FramesPerBuffer());
+
+  audio_destination->Start();
+  audio_destination->Pause();
+  audio_destination->SetWorkletTaskRunner(worklet_task_runner);
+  audio_destination->Stop();
+
+  audio_destination->Start();
+  audio_destination->Pause();
+  audio_destination->Resume();
+  audio_destination->Render(base::TimeDelta(), base::TimeTicks::Now(), {},
+                            audio_bus.get());
+  EXPECT_FALSE(worklet_task_runner->HasPendingTask());
+
+  audio_destination->Stop();
+  worklet_task_runner->ClearPendingTasks();
 }
 
 TEST_F(AudioDestinationTest, DestructOnMainThread) {

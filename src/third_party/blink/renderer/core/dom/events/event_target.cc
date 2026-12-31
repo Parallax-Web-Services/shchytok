@@ -35,6 +35,7 @@
 #include <optional>
 
 #include "base/format_macros.h"
+#include "base/memory/raw_ptr_exclusion.h"
 #include "base/time/time.h"
 #include "third_party/blink/renderer/bindings/core/v8/js_based_event_listener.h"
 #include "third_party/blink/renderer/bindings/core/v8/js_event_listener.h"
@@ -78,6 +79,7 @@
 #include "third_party/blink/renderer/platform/wtf/casting.h"
 #include "third_party/blink/renderer/platform/wtf/functional.h"
 #include "third_party/blink/renderer/platform/wtf/std_lib_extras.h"
+#include "third_party/blink/renderer/platform/wtf/text/format.h"
 #include "third_party/blink/renderer/platform/wtf/text/strcat.h"
 #include "third_party/blink/renderer/platform/wtf/threading.h"
 #include "third_party/blink/renderer/platform/wtf/vector.h"
@@ -139,11 +141,11 @@ void ReportBlockedEvent(EventTarget& target,
   if (!listener)
     return;
 
-  String message_text =
-      StrCat({"Handling of '", event.type(), "' input event was delayed for ",
-              String::Number(delayed.InMilliseconds()),
-              " ms due to main thread being busy. Consider marking event "
-              "handler as 'passive' to make the page more responsive."});
+  String message_text = Format(
+      "Handling of '{}' input event was delayed for {} ms due to main thread "
+      "being busy. Consider marking event handler as 'passive' to make the "
+      "page more responsive.",
+      event.type(), delayed.InMilliseconds());
   PerformanceMonitor::ReportGenericViolation(
       target.GetExecutionContext(), PerformanceMonitor::kBlockedEvent,
       message_text, delayed, listener->GetSourceLocation(target));
@@ -192,7 +194,8 @@ void CountFiringEventListeners(const Event& event,
   }
 
   struct CountedEvent {
-    const AtomicString& event_type;
+    // RAW_PTR_EXCLUSION: #global-scope
+    RAW_PTR_EXCLUSION const AtomicString& event_type;
     const WebFeature feature;
   };
   static const CountedEvent counted_events[] = {
@@ -223,7 +226,8 @@ void CountFiringEventListeners(const Event& event,
 class ObservableEventListener final : public NativeEventListener {
  public:
   ObservableEventListener(Subscriber*,
-                          ScriptState*,
+                          ScriptState* script_state,
+                          ScriptState* incumbent_script_state,
                           const AtomicString&,
                           EventTarget*,
                           const ObservableEventListenerOptions*);
@@ -242,19 +246,26 @@ class ObservableEventListener final : public NativeEventListener {
   // transform the events into `ScriptValue` objects (which requires a
   // `ScriptState`) and forward them to `subscriber_` above.
   const Member<ScriptState> script_state_;
+  // The incumbent `ScriptState` when the subscription was created, used to
+  // establish the backup incumbent settings object during `Invoke()`.
+  const Member<ScriptState> incumbent_script_state_;
 };
 
 ObservableEventListener::ObservableEventListener(
     Subscriber* subscriber,
     ScriptState* script_state,
+    ScriptState* incumbent_script_state,
     const AtomicString& event_type,
     EventTarget* event_target,
     const ObservableEventListenerOptions* options)
-    : subscriber_(subscriber), script_state_(script_state) {
+    : subscriber_(subscriber),
+      script_state_(script_state),
+      incumbent_script_state_(incumbent_script_state) {
   // `event_target_` is non-null here. If the event target were null (i.e.,
   // garbage collected before this gets called), then this constructor would not
   // be invoked with it.
   CHECK(event_target);
+  CHECK(incumbent_script_state_);
 
   // `this` only gets constructed if `subscriber_` is active. If the subscriber
   // becomes inactive immediately upon subscription (i.e., an already-aborted
@@ -281,7 +292,42 @@ void ObservableEventListener::Invoke(ExecutionContext* execution_context,
   // `EventTarget::FireEventListeners()` early-returns if its `ExecutionContext`
   // is detached.
   DCHECK(script_state_->ContextIsValid());
+
+  // TODO(crbug.com/579285865): Share these script-listener guards and event
+  // wrapping with `JSBasedEventListener::Invoke()` via a common helper.
+  // Don't re-enter V8 if script is forbidden, execution is being terminated in
+  // this isolate (e.g., worker termination or DevTools TerminateExecution,
+  // matching `JSBasedEventListener::Invoke()`), or the incumbent context is
+  // invalid.
+  if (ScriptForbiddenScope::IsScriptForbidden() ||
+      script_state_->GetIsolate()->IsExecutionTerminating() ||
+      !incumbent_script_state_->ContextIsValid()) {
+    return;
+  }
+
+  // Some events are bound to the `DOMWrapperWorld` they were created in (see
+  // `Event::CanBeDispatchedInWorld()`), and must not be surfaced to script in
+  // any other world. Ordinary event listeners enforce this in
+  // `JSBasedEventListener::Invoke()`; since `this` is a `NativeEventListener`,
+  // it does not go through that path and must perform the same check itself.
+  //
+  // This must happen before `ScriptValue::From()` below: creating the wrapper
+  // in the subscriber's world is itself the leak, not merely invoking the
+  // subscriber. Note that this filters in both directions, since
+  // `script_state_` is the *subscriber's* script state.
+  if (!event->CanBeDispatchedInWorld(script_state_->World())) {
+    return;
+  }
+
   ScriptState::Scope scope(script_state_);
+  // Establish the subscription-time incumbent realm before invoking
+  // `subscriber_->next()`. Even when the downstream observer is a native
+  // promise-producing operator (e.g., `first()`), resolving a promise with an
+  // object synchronously accesses its `"then"` property before any promise
+  // reaction runs, which can invoke arbitrary getters (including bound
+  // built-ins that push no JS frame onto the stack).
+  v8::Context::BackupIncumbentScope backup_incumbent_scope(
+      incumbent_script_state_->GetContext());
   ScriptValue script_value = ScriptValue::From(script_state_, event);
 
   subscriber_->next(script_value);
@@ -290,6 +336,7 @@ void ObservableEventListener::Invoke(ExecutionContext* execution_context,
 void ObservableEventListener::Trace(Visitor* visitor) const {
   visitor->Trace(subscriber_);
   visitor->Trace(script_state_);
+  visitor->Trace(incumbent_script_state_);
 
   NativeEventListener::Trace(visitor);
 }
@@ -306,7 +353,9 @@ class ObservableSubscribeDelegate final : public Observable::SubscribeDelegate {
                               const ObservableEventListenerOptions*);
 
   // Observable::SubscribeDelegate overrides:
-  void OnSubscribe(Subscriber*, ScriptState*) final;
+  void OnSubscribe(Subscriber*,
+                   ScriptState* script_state,
+                   ScriptState* incumbent_script_state) final;
 
   void Trace(Visitor*) const override;
 
@@ -335,8 +384,10 @@ ObservableSubscribeDelegate::ObservableSubscribeDelegate(
     const ObservableEventListenerOptions* options)
     : event_target_(event_target), event_type_(event_type), options_(options) {}
 
-void ObservableSubscribeDelegate::OnSubscribe(Subscriber* subscriber,
-                                              ScriptState* script_state) {
+void ObservableSubscribeDelegate::OnSubscribe(
+    Subscriber* subscriber,
+    ScriptState* script_state,
+    ScriptState* incumbent_script_state) {
   // This should have already been checked by `Observable::subscribe()` before
   // getting here.
   CHECK(script_state->ContextIsValid());
@@ -367,7 +418,8 @@ void ObservableSubscribeDelegate::OnSubscribe(Subscriber* subscriber,
   // `event_target_`'s event listener vector. `this` does not need to hold onto
   // any of the event listeners created here.
   MakeGarbageCollected<ObservableEventListener>(
-      subscriber, script_state, event_type_, event_target_, options_);
+      subscriber, script_state, incumbent_script_state, event_type_,
+      event_target_, options_);
 }
 
 void ObservableSubscribeDelegate::Trace(Visitor* visitor) const {

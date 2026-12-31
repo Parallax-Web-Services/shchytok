@@ -17,11 +17,9 @@
 #import "components/metrics/metrics_service.h"
 #import "components/metrics/metrics_state_manager.h"
 #import "components/metrics/metrics_switches.h"
-#import "components/metrics/private_metrics/private_metrics_features.h"
 #import "components/metrics/test/test_enabled_state_provider.h"
 #import "components/metrics/unsent_log_store.h"
 #import "components/prefs/testing_pref_service.h"
-#import "components/regional_capabilities/regional_capabilities_switches.h"
 #import "components/sync/test/test_sync_service.h"
 #import "components/ukm/ukm_service.h"
 #import "components/ukm/ukm_test_helper.h"
@@ -154,28 +152,6 @@ TEST_F(IOSChromeMetricsServiceClientTest, TestDwaServiceInitialized) {
   EXPECT_NE(chrome_metrics_service_client->GetDwaService(), nullptr);
 }
 
-TEST_F(IOSChromeMetricsServiceClientTest, TestPumaServiceNotInitialized) {
-  base::test::ScopedFeatureList local_feature;
-  local_feature.InitAndDisableFeature(
-      metrics::private_metrics::kPrivateMetricsPuma);
-
-  std::unique_ptr<IOSChromeMetricsServiceClient> chrome_metrics_service_client =
-      IOSChromeMetricsServiceClient::Create(metrics_state_manager_.get(),
-                                            synthetic_trial_registry_.get());
-  EXPECT_EQ(chrome_metrics_service_client->GetPumaService(), nullptr);
-}
-
-TEST_F(IOSChromeMetricsServiceClientTest, TestPumaServiceInitialized) {
-  base::test::ScopedFeatureList local_feature;
-  local_feature.InitAndEnableFeature(
-      metrics::private_metrics::kPrivateMetricsPuma);
-
-  std::unique_ptr<IOSChromeMetricsServiceClient> chrome_metrics_service_client =
-      IOSChromeMetricsServiceClient::Create(metrics_state_manager_.get(),
-                                            synthetic_trial_registry_.get());
-  EXPECT_NE(chrome_metrics_service_client->GetPumaService(), nullptr);
-}
-
 TEST_F(IOSChromeMetricsServiceClientTest,
        TestRegisterUkmProvidersWhenUKMFeatureEnabled) {
   base::test::ScopedFeatureList local_feature;
@@ -191,7 +167,7 @@ TEST_F(IOSChromeMetricsServiceClientTest,
 
   // The number of providers registered in
   // IOSChromeMetricsServiceClient::RegisterMetricsServiceProviders().
-  const size_t expected_providers = 6;
+  const size_t expected_providers = 5;
 
   EXPECT_EQ(expected_providers,
             ukmService->metrics_providers_.GetProviders().size());

@@ -4,12 +4,17 @@
 
 #include "third_party/blink/renderer/core/paint/paint_layer_scrollable_area.h"
 
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "build/build_config.h"
+#include "cc/input/scroll_snap_data.h"
 #include "cc/layers/picture_layer.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/renderer/core/animation/scroll_timeline.h"
 #include "third_party/blink/renderer/core/css/css_numeric_literal_value.h"
+#include "third_party/blink/renderer/core/dom/shadow_root.h"
+#include "third_party/blink/renderer/core/event_type_names.h"
 #include "third_party/blink/renderer/core/frame/frame_test_helpers.h"
 #include "third_party/blink/renderer/core/frame/local_frame_view.h"
 #include "third_party/blink/renderer/core/frame/visual_viewport.h"
@@ -24,7 +29,11 @@
 #include "third_party/blink/renderer/core/scroll/scroll_types.h"
 #include "third_party/blink/renderer/core/scroll/scrollbar_theme.h"
 #include "third_party/blink/renderer/core/testing/color_scheme_helper.h"
+#include "third_party/blink/renderer/core/testing/dummy_page_holder.h"
+#include "third_party/blink/renderer/platform/bindings/exception_state.h"
 #include "third_party/blink/renderer/platform/graphics/compositing/paint_artifact_compositor.h"
+#include "third_party/blink/renderer/platform/graphics/compositor_element_id.h"
+#include "third_party/blink/renderer/platform/heap/process_heap.h"
 #include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "ui/display/screen_info.h"
 
@@ -125,6 +134,12 @@ class PaintLayerScrollableAreaTest : public PaintControllerPaintTest {
     EXPECT_EQ(area->ScrollCornerNeedsPaintInvalidation(), expectation);
   }
 
+  Node* GetSnapEventTargetAlongAxis(const PaintLayerScrollableArea& area,
+                                    const AtomicString& event_type,
+                                    cc::SnapAxis axis) const {
+    return area.GetSnapEventTargetAlongAxis(event_type, axis);
+  }
+
  private:
   void SetUp() override {
     EnableCompositing();
@@ -192,7 +207,7 @@ TEST_P(PaintLayerScrollableAreaTest, OpaqueLayersDepromotedOnStyleChange) {
     <div id="scroller"><div id="scrolled"></div></div>
   )HTML");
 
-  Element* scroller = GetDocument().getElementById(AtomicString("scroller"));
+  Element* scroller = GetElementById("scroller");
   EXPECT_TRUE(UsesCompositedScrolling(scroller->GetLayoutBox()));
 
   // Change the background to transparent
@@ -213,7 +228,7 @@ TEST_P(PaintLayerScrollableAreaTest, OpaqueLayersPromotedOnStyleChange) {
     <div id="scroller"><div id="scrolled"></div></div>
   )HTML");
 
-  Element* scroller = GetDocument().getElementById(AtomicString("scroller"));
+  Element* scroller = GetElementById("scroller");
   EXPECT_FALSE(UsesCompositedScrolling(scroller->GetLayoutBox()));
 
   // Change the background to opaque
@@ -238,8 +253,8 @@ TEST_P(PaintLayerScrollableAreaTest,
     </div>
   )HTML");
 
-  Element* parent = GetDocument().getElementById(AtomicString("parent"));
-  Element* scroller = GetDocument().getElementById(AtomicString("scroller"));
+  Element* parent = GetElementById("parent");
+  Element* scroller = GetElementById("scroller");
   EXPECT_TRUE(UsesCompositedScrolling(scroller->GetLayoutBox()));
 
   // Change the parent to have a transform.
@@ -273,8 +288,8 @@ TEST_P(PaintLayerScrollableAreaTest,
     </div>
   )HTML");
 
-  Element* parent = GetDocument().getElementById(AtomicString("parent"));
-  Element* scroller = GetDocument().getElementById(AtomicString("scroller"));
+  Element* parent = GetElementById("parent");
+  Element* scroller = GetElementById("scroller");
   EXPECT_TRUE(UsesCompositedScrolling(scroller->GetLayoutBox()));
 
   // Change the parent to be partially translucent.
@@ -304,7 +319,7 @@ TEST_P(PaintLayerScrollableAreaTest, CompositedScrollOnWillChangeTransform) {
     <div id="scroller"><div id="scrolled"></div></div>
   )HTML");
 
-  Element* scroller = GetDocument().getElementById(AtomicString("scroller"));
+  Element* scroller = GetElementById("scroller");
   EXPECT_FALSE(UsesCompositedScrolling(scroller->GetLayoutBox()));
 
   scroller->setAttribute(html_names::kStyleAttr,
@@ -329,7 +344,7 @@ TEST_P(PaintLayerScrollableAreaTest, ScrollLayerOnPointerEvents) {
     <div id="scroller"><div id="scrolled"></div></div>
   )HTML");
 
-  Element* scroller = GetDocument().getElementById(AtomicString("scroller"));
+  Element* scroller = GetElementById("scroller");
   EXPECT_TRUE(UsesCompositedScrolling(scroller->GetLayoutBox()));
 
   // pointer-events: none does not affect whether composited scrolling is
@@ -363,7 +378,7 @@ TEST_P(PaintLayerScrollableAreaTest, InputElementPromotionTest) {
     <input id='input' width=10 style='font-size:40pt;'/>
   )HTML");
 
-  Element* element = GetDocument().getElementById(AtomicString("input"));
+  Element* element = GetElementById("input");
   EXPECT_FALSE(HasDirectCompositingReasons(element->GetLayoutObject()));
   EXPECT_FALSE(UsesCompositedScrolling(element->GetLayoutBox()));
 
@@ -389,7 +404,7 @@ TEST_P(PaintLayerScrollableAreaTest, SelectElementPromotionTest) {
     </select>
   )HTML");
 
-  Element* element = GetDocument().getElementById(AtomicString("select"));
+  Element* element = GetElementById("select");
   EXPECT_FALSE(HasDirectCompositingReasons(element->GetLayoutObject()));
   EXPECT_FALSE(UsesCompositedScrolling(element->GetLayoutBox()));
 
@@ -524,7 +539,7 @@ TEST_P(PaintLayerScrollableAreaTest, HideTooltipWhenScrollPositionChanges) {
     <div id="scroller"><div id="scrolled"></div></div>
   )HTML");
 
-  Element* scroller = GetDocument().getElementById(AtomicString("scroller"));
+  Element* scroller = GetElementById("scroller");
   PaintLayerScrollableArea* scrollable_area =
       scroller->GetLayoutBox()->GetScrollableArea();
   ASSERT_TRUE(scrollable_area);
@@ -557,7 +572,7 @@ TEST_P(PaintLayerScrollableAreaTest, IncludeOverlayScrollbarsInVisibleWidth) {
     <div id="scroller"><div id="scrolled"></div></div>
   )HTML");
 
-  Element* scroller = GetDocument().getElementById(AtomicString("scroller"));
+  Element* scroller = GetElementById("scroller");
   ASSERT_TRUE(scroller);
   PaintLayerScrollableArea* scrollable_area =
       scroller->GetLayoutBox()->GetScrollableArea();
@@ -589,7 +604,7 @@ TEST_P(PaintLayerScrollableAreaTest, ShowAutoScrollbarsForVisibleContent) {
     </div>
   )HTML");
 
-  Element* outer_div = GetDocument().getElementById(AtomicString("outerDiv"));
+  Element* outer_div = GetElementById("outerDiv");
   ASSERT_TRUE(outer_div);
   outer_div->GetLayoutBox()->SetNeedsLayout("test");
   UpdateAllLifecyclePhasesForTest();
@@ -619,7 +634,7 @@ TEST_P(PaintLayerScrollableAreaTest, FloatOverflowInRtlContainer) {
     </div>
   )HTML");
 
-  Element* container = GetDocument().getElementById(AtomicString("container"));
+  Element* container = GetElementById("container");
   ASSERT_TRUE(container);
   PaintLayerScrollableArea* scrollable_area =
       container->GetLayoutBox()->GetScrollableArea();
@@ -647,7 +662,7 @@ TEST_P(PaintLayerScrollableAreaTest, ScrollOriginInRtlContainer) {
     </div>
   )HTML");
 
-  Element* container = GetDocument().getElementById(AtomicString("container"));
+  Element* container = GetElementById("container");
   ASSERT_TRUE(container);
   PaintLayerScrollableArea* scrollable_area =
       container->GetLayoutBox()->GetScrollableArea();
@@ -1336,15 +1351,149 @@ TEST_P(PaintLayerScrollableAreaTest, IgnoreDelayedScrollOnDestroyedLayer) {
       <div style="height: 1000px;"></div>
     </div>
   )HTML");
-  Element* scroller = GetDocument().getElementById(AtomicString("scroller"));
+  Element* scroller = GetElementById("scroller");
   {
-    PaintLayerScrollableArea::DelayScrollOffsetClampScope scope;
+    PaintLayerScrollableArea::DelayScrollOffsetClampScope scope(
+        *GetDocument().View());
     PaintLayerScrollableArea::DelayScrollOffsetClampScope::SetNeedsClamp(
         scroller->GetLayoutBox()->GetScrollableArea());
     scroller->SetInlineStyleProperty(CSSPropertyID::kDisplay,
                                      CSSValueID::kNone);
     UpdateAllLifecyclePhasesForTest();
   }
+}
+
+// Clamping #target lays out an SVG image, whose nested
+// DelayScrollOffsetClampScope used to walk and clear NeedsClampList() while
+// the outer walk was still iterating it. With HeapVectorPromptlyFree, clear()
+// freed the backing store under the outer loop (crbug.com/589094220). This
+// test can be removed when prompt freeing of HeapVector backings is removed.
+TEST_P(PaintLayerScrollableAreaTest,
+       NestedDelayScrollOffsetClampScopeDuringScrollbarFetch) {
+  const bool was_enabled = ProcessHeap::IsHeapVectorPromptlyFreeEnabled();
+  ProcessHeap::SetHeapVectorPromptlyFreeEnabledForTesting(true);
+  base::ScopedClosureRunner restore_promptly_free(base::BindOnce(
+      &ProcessHeap::SetHeapVectorPromptlyFreeEnabledForTesting, was_enabled));
+
+  GetDocument().GetSettings()->SetLoadsImagesAutomatically(true);
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #flex { display: flex; }
+      #container { container-type: size; width: 100px; }
+      #tall {
+        height: 100px;
+      }
+      .scroller { height: 50px; overflow: auto; }
+      .content { height: 300px; }
+      #target { height: 50px; overflow: auto; scrollbar-gutter: stable; }
+      #target::-webkit-scrollbar { width: 10px; }
+      @container (height > 200px) {
+        #target::-webkit-scrollbar {
+          width: 15px;
+          background:
+              url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'><style>@import 'data:text/css,';@font-face{font-family:a;src:url(data:text/css,)}%3C/style><foreignObject width='20' height='20'><div xmlns='http://www.w3.org/1999/xhtml' style='height:10px;overflow:auto'><div style='height:40px'></div></div></foreignObject></svg>");
+        }
+      }
+    </style>
+    <div id="flex">
+      <div id="container">
+        <div id="first" class="scroller"><div id="first_content" class="content"></div></div>
+        <div id="target"></div>
+        <div id="second" class="scroller"><div id="second_content" class="content"></div></div>
+      </div>
+      <div id="tall"></div>
+    </div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  auto* first_area = GetLayoutBoxByElementId("first")->GetScrollableArea();
+  auto* target_area = GetLayoutBoxByElementId("target")->GetScrollableArea();
+  auto* second_area = GetLayoutBoxByElementId("second")->GetScrollableArea();
+  ASSERT_TRUE(first_area);
+  ASSERT_TRUE(target_area);
+  ASSERT_TRUE(second_area);
+  EXPECT_EQ(target_area->HypotheticalScrollbarThickness(kVerticalScrollbar),
+            10);
+
+  first_area->SetScrollOffset(ScrollOffset(0, 200),
+                              mojom::blink::ScrollType::kProgrammatic,
+                              cc::ScrollSourceType::kAbsoluteScroll);
+  second_area->SetScrollOffset(ScrollOffset(0, 200),
+                               mojom::blink::ScrollType::kProgrammatic,
+                               cc::ScrollSourceType::kAbsoluteScroll);
+  ASSERT_EQ(first_area->GetScrollOffset().y(), 200);
+  ASSERT_EQ(second_area->GetScrollOffset().y(), 200);
+
+  // Shrink scrollable content while stretching #container > 200px so that
+  // clamping #target resolves the @container custom scrollbar rule and
+  // synchronously lays out the SVG image inside ~DelayScrollOffsetClampScope().
+  GetElementById("first_content")
+      ->SetInlineStyleProperty(CSSPropertyID::kHeight, "80px");
+  GetElementById("second_content")
+      ->SetInlineStyleProperty(CSSPropertyID::kHeight, "90px");
+  GetElementById("target")->SetInlineStyleProperty(CSSPropertyID::kHeight,
+                                                   "60px");
+  GetElementById("tall")->SetInlineStyleProperty(CSSPropertyID::kHeight,
+                                                 "400px");
+  UpdateAllLifecyclePhasesForTest();
+
+  EXPECT_FALSE(
+      PaintLayerScrollableArea::DelayScrollOffsetClampScope::ClampingIsDelayed(
+          *target_area));
+  EXPECT_FALSE(first_area->NeedsScrollOffsetClamp());
+  EXPECT_FALSE(target_area->NeedsScrollOffsetClamp());
+  EXPECT_FALSE(second_area->NeedsScrollOffsetClamp());
+  EXPECT_EQ(target_area->HypotheticalScrollbarThickness(kVerticalScrollbar),
+            15);
+  EXPECT_EQ(first_area->GetScrollOffset().y(), 30);
+  EXPECT_EQ(second_area->GetScrollOffset().y(), 40);
+}
+
+class DelayScrollOffsetClampScopeTest : public RenderingTest {
+ public:
+  DelayScrollOffsetClampScopeTest()
+      : RenderingTest(MakeGarbageCollected<SingleChildLocalFrameClient>()) {}
+};
+
+// A DelayScrollOffsetClampScope only delays clamping for its own frame view.
+// Another frame's lifecycle (e.g. an SVGImage's) can run inside this frame's
+// scope, and its scrollable areas must still be clamped when its own scope
+// ends. crbug.com/589094220
+TEST_F(DelayScrollOffsetClampScopeTest, ScopeIsPerFrameView) {
+  SetBodyInnerHTML("<iframe></iframe>");
+  SetChildFrameHTML(R"HTML(
+    <div id="scroller" style="overflow: auto; height: 50px">
+      <div style="height: 200px"></div>
+    </div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  using ClampScope = PaintLayerScrollableArea::DelayScrollOffsetClampScope;
+  LocalFrameView& main_view = *GetDocument().View();
+  LocalFrameView& child_view = *ChildDocument().View();
+  PaintLayerScrollableArea* child_area =
+      ChildDocument()
+          .getElementById(AtomicString("scroller"))
+          ->GetLayoutBox()
+          ->GetScrollableArea();
+  ASSERT_TRUE(child_area);
+  PaintLayerScrollableArea* main_area =
+      GetDocument().GetLayoutView()->GetScrollableArea();
+  ASSERT_TRUE(main_area);
+
+  ClampScope main_scope(main_view);
+  EXPECT_TRUE(ClampScope::ClampingIsDelayed(*main_area));
+  EXPECT_FALSE(ClampScope::ClampingIsDelayed(*child_area));
+  {
+    ClampScope child_scope(child_view);
+    EXPECT_TRUE(ClampScope::ClampingIsDelayed(*child_area));
+    ClampScope::SetNeedsClamp(child_area);
+    EXPECT_TRUE(child_area->NeedsScrollOffsetClamp());
+  }
+  // The child frame's scope has ended, so its area is clamped even though
+  // the main frame's scope is still alive.
+  EXPECT_FALSE(child_area->NeedsScrollOffsetClamp());
+  EXPECT_TRUE(ClampScope::ClampingIsDelayed(*main_area));
 }
 
 TEST_P(PaintLayerScrollableAreaTest, ScrollbarMaximum) {
@@ -1406,6 +1555,149 @@ TEST_P(PaintLayerScrollableAreaTest, ScrollingBackgroundVisualRect) {
             GetLayoutBoxByElementId("scroller")
                 ->GetScrollableArea()
                 ->ScrollingBackgroundVisualRect(PhysicalOffset()));
+}
+
+TEST_P(PaintLayerScrollableAreaTest,
+       SnapEventTargetRequiresSameDocumentElement) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #scroller {
+        overflow: auto;
+        width: 100px;
+        height: 100px;
+        scroll-snap-type: y mandatory;
+      }
+      #target {
+        height: 50px;
+        scroll-snap-align: start;
+      }
+      #spacer {
+        height: 200px;
+      }
+    </style>
+    <div id="scroller">
+      <div id="target"></div>
+      <div id="spacer"></div>
+    </div>
+  )HTML");
+  auto* area = GetLayoutBoxByElementId("scroller")->GetScrollableArea();
+  Element* target = GetElementById("target");
+  ASSERT_TRUE(area && target);
+  ASSERT_TRUE(area->GetSnapContainerData());
+  const cc::ElementId target_id =
+      CompositorElementIdFromDOMNodeId(target->GetDomNodeId());
+  EXPECT_EQ(target_id,
+            area->GetSnapContainerData()->GetTargetSnapAreaElementIds().y);
+  EXPECT_EQ(target, GetSnapEventTargetAlongAxis(
+                        *area, event_type_names::kScrollsnapchange,
+                        cc::SnapAxis::kBlock));
+
+  DummyPageHolder other_page;
+  Document& other_doc = other_page.GetDocument();
+  other_doc.adoptNode(target, ASSERT_NO_EXCEPTION);
+  other_doc.body()->AppendChild(target);
+  EXPECT_TRUE(target->isConnected());
+  EXPECT_EQ(&other_doc, &target->GetDocument());
+  EXPECT_EQ(target_id,
+            area->GetSnapContainerData()->GetTargetSnapAreaElementIds().y);
+  EXPECT_EQ(nullptr, GetSnapEventTargetAlongAxis(
+                         *area, event_type_names::kScrollsnapchange,
+                         cc::SnapAxis::kBlock));
+}
+
+TEST_P(PaintLayerScrollableAreaTest,
+       SnapEventTargetRetargetsClosedShadowElement) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #scroller {
+        overflow: auto;
+        width: 100px;
+        height: 100px;
+        scroll-snap-type: y mandatory;
+      }
+      #spacer {
+        height: 300px;
+      }
+    </style>
+    <div id="scroller">
+      <div id="shadow-host"></div>
+      <div id="spacer"></div>
+    </div>
+  )HTML");
+
+  Element* shadow_host = GetElementById("shadow-host");
+  ShadowRoot& closed_root =
+      shadow_host->AttachShadowRootForTesting(ShadowRootMode::kClosed);
+  closed_root.SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      #inner {
+        height: 50px;
+        scroll-snap-align: start;
+      }
+    </style>
+    <div id="inner"></div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  auto* area = GetLayoutBoxByElementId("scroller")->GetScrollableArea();
+  Element* inner = closed_root.getElementById(AtomicString("inner"));
+  ASSERT_TRUE(area && inner);
+  ASSERT_TRUE(area->GetSnapContainerData());
+  EXPECT_EQ(CompositorElementIdFromDOMNodeId(inner->GetDomNodeId()),
+            area->GetSnapContainerData()->GetTargetSnapAreaElementIds().y);
+  EXPECT_EQ(shadow_host, GetSnapEventTargetAlongAxis(
+                             *area, event_type_names::kScrollsnapchange,
+                             cc::SnapAxis::kBlock));
+}
+
+TEST_P(PaintLayerScrollableAreaTest,
+       SnapEventTargetDoesNotRetargetSlottedLightDomElement) {
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #slotted {
+        height: 50px;
+        scroll-snap-align: start;
+      }
+    </style>
+    <div id="slot-host">
+      <div id="slotted"></div>
+    </div>
+  )HTML");
+
+  Element* slot_host = GetElementById("slot-host");
+  ShadowRoot& slot_root =
+      slot_host->AttachShadowRootForTesting(ShadowRootMode::kClosed);
+  slot_root.SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      #shadow-scroller {
+        overflow: auto;
+        width: 100px;
+        height: 100px;
+        scroll-snap-type: y mandatory;
+      }
+      #spacer {
+        height: 300px;
+      }
+    </style>
+    <div id="shadow-scroller">
+      <slot></slot>
+      <div id="spacer"></div>
+    </div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  auto* shadow_area = slot_root.getElementById(AtomicString("shadow-scroller"))
+                          ->GetLayoutBox()
+                          ->GetScrollableArea();
+  Element* slotted = GetElementById("slotted");
+  ASSERT_TRUE(shadow_area && slotted);
+  ASSERT_TRUE(shadow_area->GetSnapContainerData());
+  EXPECT_EQ(
+      CompositorElementIdFromDOMNodeId(slotted->GetDomNodeId()),
+      shadow_area->GetSnapContainerData()->GetTargetSnapAreaElementIds().y);
+  EXPECT_EQ(slotted, GetSnapEventTargetAlongAxis(
+                         *shadow_area, event_type_names::kScrollsnapchange,
+                         cc::SnapAxis::kBlock));
 }
 
 TEST_P(PaintLayerScrollableAreaTest, RtlScrollOriginSnapping) {
@@ -1710,7 +2002,7 @@ TEST_P(PaintLayerScrollableAreaTest,
     </div>
   )HTML");
 
-  auto* scroller = GetDocument().getElementById(AtomicString("scroller"));
+  auto* scroller = GetElementById("scroller");
   auto* scrollable_area = scroller->GetLayoutBox()->GetScrollableArea();
   ASSERT_TRUE(scrollable_area);
   EXPECT_FALSE(scrollable_area->HasScrollbar());
@@ -1739,7 +2031,7 @@ TEST_P(PaintLayerScrollableAreaTest, RemoveAddResizerWithoutScrollbars) {
     </div>
   )HTML");
 
-  auto* target = GetDocument().getElementById(AtomicString("target"));
+  auto* target = GetElementById("target");
   auto* scrollable_area = target->GetLayoutBox()->GetScrollableArea();
   ASSERT_TRUE(scrollable_area);
   EXPECT_FALSE(scrollable_area->HasScrollbar());
@@ -2464,11 +2756,11 @@ TEST_P(PaintLayerScrollableAreaTest, SingleAxisScrollableAxes) {
 }
 
 TEST_P(PaintLayerScrollableAreaTest,
-       CanvasLayoutSubtreeOverlayScrollbarShowHide) {
+       CanvasContentDrawableOverlayScrollbarShowHide) {
   ScopedCanvasDrawElementForTest forced_canvas_draw_element_feature(true);
   SetBodyInnerHTML(R"HTML(
-    <canvas id="canvas" style="width: 200px; height: 200px" layoutsubtree>
-      <div id="scroller" style="width: 100px; height: 100px; overflow: scroll">
+    <canvas id="canvas" style="width: 200px; height: 200px" content=drawable>
+      <div id="scroller" drawable style="width: 100px; height: 100px; overflow: scroll">
         <div style="width: 200px; height: 200px; background: white"></div>
       </div>
     </canvas>

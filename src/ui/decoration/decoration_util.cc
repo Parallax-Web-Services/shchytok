@@ -4,161 +4,78 @@
 
 #include "ui/decoration/decoration_util.h"
 
+#include <algorithm>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "base/check.h"
-#include "base/containers/flat_map.h"
-#include "base/lazy_instance.h"
-#include "base/memory/ptr_util.h"
+#include "base/check_op.h"
+#include "base/export_template.h"
 #include "base/numerics/safe_conversions.h"
+#include "cc/paint/paint_flags.h"
+#include "third_party/skia/include/core/SkPath.h"
 #include "third_party/skia/include/core/SkRRect.h"
+#include "ui/decoration/highlight_border_value.h"
 #include "ui/gfx/canvas.h"
+#include "ui/gfx/geometry/dip_util.h"
 #include "ui/gfx/geometry/insets.h"
+#include "ui/gfx/geometry/outsets.h"
+#include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/rect_f.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/gfx/geometry/skia_conversions.h"
-#include "ui/gfx/image/canvas_image_source.h"
+#include "ui/gfx/scoped_canvas.h"
 #include "ui/gfx/shadow_value.h"
 #include "ui/gfx/skia_paint_util.h"
 
 namespace ui::decoration {
+
 namespace {
 
-// Creates an image with the given shadows painted around a round rect with
-// the given corner radius. The image will be just large enough to paint the
-// shadows appropriately with a 1px square region reserved for "content".
-class NineboxImageSource : public gfx::CanvasImageSource {
- public:
-  NineboxImageSource(const std::vector<gfx::ShadowValue>& shadows,
-                     gfx::RoundedCornersF& rounded_corners)
-      : gfx::CanvasImageSource(CalculateSize(shadows, rounded_corners)),
-        shadows_(shadows),
-        rounded_corners_(rounded_corners) {
-    DCHECK(!shadows.empty());
-  }
-
-  NineboxImageSource(const NineboxImageSource&) = delete;
-  NineboxImageSource& operator=(const NineboxImageSource&) = delete;
-
-  ~NineboxImageSource() override = default;
-
-  // CanvasImageSource overrides:
-  void Draw(gfx::Canvas* canvas) override {
-    cc::PaintFlags flags;
-    flags.setLooper(gfx::CreateShadowDrawLooper(shadows_));
-    gfx::Insets insets = -gfx::ShadowValue::GetMargin(shadows_);
-    gfx::Rect bounds(size());
-    bounds.Inset(insets);
-
-    SkVector radii[4] = {
-        {rounded_corners_.upper_left(), rounded_corners_.upper_left()},
-        {rounded_corners_.upper_right(), rounded_corners_.upper_right()},
-        {rounded_corners_.lower_right(), rounded_corners_.lower_right()},
-        {rounded_corners_.lower_left(), rounded_corners_.lower_left()}};
-    SkRRect r_rect;
-    r_rect.setRectRadii(gfx::RectToSkRect(bounds), radii);
-
-    // Clip out the center so it's not painted with the shadow.
-    canvas->sk_canvas()->clipRRect(r_rect, SkClipOp::kDifference, true);
-    // Clipping alone is not enough --- due to anti aliasing there will still be
-    // some of the fill color in the rounded corners. We must make the fill
-    // color transparent.
-    flags.setColor(SK_ColorTRANSPARENT);
-    canvas->sk_canvas()->drawRRect(r_rect, flags);
-  }
-
- private:
-  static gfx::Size CalculateSize(const std::vector<gfx::ShadowValue>& shadows,
-                                 const gfx::RoundedCornersF& rounded_corners) {
-    // The "content" area (the middle tile in the 3x3 grid) is a single pixel.
-    gfx::Rect bounds(0, 0, 1, 1);
-
-    // Add enough space to render the full range of blur and the corner
-    // rounding.
-    bounds.Inset(-GetNineboxApertureInsetsForShadows(shadows, rounded_corners));
-    return bounds.size();
-  }
-
-  const std::vector<gfx::ShadowValue> shadows_;
-
-  const gfx::RoundedCornersF rounded_corners_;
-};
-
-// A shadow's appearance is determined by its rounded corner radius and shadow
-// values. Make these attributes as the key for shadow details.
-struct ShadowDetailsKey {
-  bool operator==(const ShadowDetailsKey& other) const {
-    return (rounded_corners == other.rounded_corners) &&
-           (values == other.values);
-  }
-
-  bool operator<(const ShadowDetailsKey& other) const {
-    if (rounded_corners != other.rounded_corners) {
-      return gfx::RoundedCornersF::Compare(rounded_corners,
-                                           other.rounded_corners);
-    }
-    return values < other.values;
-  }
-
-  gfx::RoundedCornersF rounded_corners;
-  gfx::ShadowValues values;
-};
-
-// Map from shadow details key to a cached shadow.
-using ShadowDetailsMap = base::flat_map<ShadowDetailsKey, ShadowDetails>;
-base::LazyInstance<ShadowDetailsMap>::DestructorAtExit g_shadow_cache =
-    LAZY_INSTANCE_INITIALIZER;
+gfx::RoundedCornersF InsetRoundedCorners(const gfx::RoundedCornersF& corners,
+                                         float inset) {
+  return gfx::RoundedCornersF(std::max(0.0f, corners.upper_left() - inset),
+                              std::max(0.0f, corners.upper_right() - inset),
+                              std::max(0.0f, corners.lower_right() - inset),
+                              std::max(0.0f, corners.lower_left() - inset));
+}
 
 }  // namespace
 
-ShadowDetails::ShadowDetails(const gfx::ShadowValues& values,
-                             const gfx::ImageSkia& nine_patch_image)
-    : values(values), nine_patch_image(nine_patch_image) {}
-
-ShadowDetails::ShadowDetails(const ShadowDetails& other) = default;
-ShadowDetails& ShadowDetails::operator=(const ShadowDetails& other) = default;
-
-ShadowDetails::ShadowDetails(ShadowDetails&& other) = default;
-ShadowDetails& ShadowDetails::operator=(ShadowDetails&& other) = default;
-
-ShadowDetails::~ShadowDetails() = default;
-
-bool ShadowDetails::operator==(const ShadowDetails& other) const {
-  return values == other.values &&
-         nine_patch_image.BackedBySameObjectAs(other.nine_patch_image);
+// static
+gfx::Outsets ShadowGenerator::GetMargins(const gfx::ShadowValues& shadows) {
+  return gfx::ShadowValue::GetMargin(shadows).ToOutsets();
 }
 
-const ShadowDetails& ShadowDetails::Get(
-    const gfx::RoundedCornersF& rounded_corners,
-    const gfx::ShadowValues& values) {
-  ShadowDetailsKey key{rounded_corners, values};
-  auto iter = g_shadow_cache.Get().find(key);
-  if (iter != g_shadow_cache.Get().end()) {
-    return iter->second;
-  }
+// static
+void ShadowGenerator::Draw(gfx::Canvas* canvas,
+                           const gfx::ShadowValues& shadows,
+                           const gfx::RoundedCornersF& rounded_corners,
+                           const gfx::Rect& content_rect) {
+  CHECK(!shadows.empty());
 
-  // Evict the details whose ninebox image does not have any shadow owners.
-  base::EraseIf(g_shadow_cache.Get(), [](auto& pair) {
-    return pair.second.nine_patch_image.IsUniquelyOwned();
-  });
+  gfx::ScopedCanvas scoped_canvas(canvas);
 
-  auto source =
-      std::make_unique<NineboxImageSource>(values, key.rounded_corners);
-  const gfx::Size image_size = source->size();
-  auto nine_patch_image = gfx::ImageSkia(std::move(source), image_size);
-  auto [inserted_iter, success] =
-      g_shadow_cache.Get().try_emplace(key, values, nine_patch_image);
-  DCHECK(success);
-  return inserted_iter->second;
+  cc::PaintFlags flags;
+  flags.setLooper(gfx::CreateShadowDrawLooper(shadows));
+
+  SkRRect r_rect = gfx::RoundedRectToSkRRect(content_rect, rounded_corners);
+
+  // Clip out the center so it's not painted with the shadow.
+  canvas->sk_canvas()->clipRRect(r_rect, SkClipOp::kDifference, true);
+  // Clipping alone is not enough --- due to anti aliasing there will still be
+  // some of the fill color in the rounded corners. We must make the fill
+  // color transparent.
+  flags.setColor(SK_ColorTRANSPARENT);
+  canvas->sk_canvas()->drawRRect(r_rect, flags);
 }
 
-size_t ShadowDetails::GetDetailsCacheSizeForTest() {
-  return g_shadow_cache.Get().size();
-}
-
-gfx::Insets GetNineboxApertureInsetsForShadows(
+// static
+gfx::Insets ShadowGenerator::GetNineboxApertureInsets(
     const gfx::ShadowValues& shadows,
     const gfx::RoundedCornersF& rounded_corners) {
-  DCHECK(!shadows.empty());
+  CHECK(!shadows.empty(), base::NotFatalUntil::M163);
 
   // We need enough space to render the full range of blur and the corner
   // rounding.
@@ -168,7 +85,8 @@ gfx::Insets GetNineboxApertureInsetsForShadows(
   // `is_pill_shaped` describes the shape of the content around which the
   // shadows are drawn, so their values must match.
   for (const auto& shadow : shadows) {
-    DCHECK_EQ(is_pill_shaped, shadow.is_pill_shaped());
+    CHECK_EQ(is_pill_shaped, shadow.is_pill_shaped(),
+             base::NotFatalUntil::M163);
   }
 #endif  // DCHECK_IS_ON()
   const gfx::Insets corner_insets = GetInsetsForRoundedCorners(rounded_corners);
@@ -211,5 +129,104 @@ gfx::Insets GetInsetsForRoundedCorners(
       base::ClampRound(std::max(rounded_corners.upper_right(),
                                 rounded_corners.lower_right())));
 }
+
+void DrawHighlightBorder(gfx::Canvas* canvas,
+                         const HighlightBorderValue& value,
+                         const gfx::RoundedCornersF& rounded_corners,
+                         const gfx::Rect& bounds) {
+  const int thickness = value.thickness();
+  CHECK_GT(thickness, 0, base::NotFatalUntil::M163);
+
+  cc::PaintFlags flags;
+  flags.setStrokeWidth(thickness);
+  flags.setColor(value.border_color());
+  flags.setStyle(cc::PaintFlags::kStroke_Style);
+  flags.setAntiAlias(true);
+
+  const float half_thickness = thickness / 2.0f;
+
+  // Scale bounds and corner radii with the device scale factor so the border
+  // matches the content, but keep the stroke width in physical pixels.
+  gfx::ScopedCanvas scoped_canvas(canvas);
+  const float dsf = canvas->UndoDeviceScaleFactor();
+  const gfx::RectF pixel_bounds = gfx::ConvertRectToPixels(bounds, dsf);
+  const gfx::RoundedCornersF scaled_radii =
+      gfx::ScaleRoundedCorners(rounded_corners, dsf);
+
+  // When rasterizing a pill into a ninebox image, `bounds` includes a 1 DIP
+  // center aperture on top of `2 * radius`. Insetting the radii by each ring's
+  // centerline inset matches the radii Skia scales a pill to at its true size
+  // and keeps the 1 DIP center aperture a straight segment rather than an arc.
+  const gfx::RoundedCornersF outer_radii =
+      value.is_pill_shaped() ? InsetRoundedCorners(scaled_radii, half_thickness)
+                             : scaled_radii;
+  const gfx::RoundedCornersF inner_radii =
+      value.is_pill_shaped()
+          ? InsetRoundedCorners(scaled_radii, thickness + half_thickness)
+          : scaled_radii;
+
+  gfx::RectF outer_border_bounds(pixel_bounds);
+  outer_border_bounds.Inset(half_thickness);
+  canvas->DrawPath(SkPath::RRect(gfx::RoundedRectFToSkRRect(outer_border_bounds,
+                                                            outer_radii)),
+                   flags);
+
+  gfx::RectF inner_border_bounds(pixel_bounds);
+  inner_border_bounds.Inset(thickness + half_thickness);
+  flags.setColor(value.highlight_color());
+  canvas->DrawPath(SkPath::RRect(gfx::RoundedRectFToSkRRect(inner_border_bounds,
+                                                            inner_radii)),
+                   flags);
+}
+
+// static
+gfx::Outsets HighlightBorderGenerator::GetMargins(
+    const HighlightBorderValue& value) {
+  CHECK_GT(value.thickness(), 0, base::NotFatalUntil::M163);
+  return gfx::Outsets();
+}
+
+// static
+gfx::Insets HighlightBorderGenerator::GetNineboxApertureInsets(
+    const HighlightBorderValue& value,
+    const gfx::RoundedCornersF& rounded_corners) {
+  CHECK_GT(value.thickness(), 0, base::NotFatalUntil::M163);
+
+  const gfx::Insets ring_insets(2 * value.thickness());
+  const gfx::Insets corner_insets = GetInsetsForRoundedCorners(rounded_corners);
+  if (!value.is_pill_shaped()) {
+    // Both rings' corner arcs end within two thicknesses plus the radius.
+    return ring_insets + corner_insets;
+  }
+
+  // For pill-shaped content, instead of allocating space separately for the
+  // rings and rounded corners, both rings can be drawn within the space already
+  // occupied by the corner's curvature (with their radii inset to stay
+  // concentric; see DrawHighlightBorder) so the patches do not overlap in
+  // NinePatchLayer.
+  return gfx::Insets::TLBR(
+      std::max(ring_insets.top(), corner_insets.top()),
+      std::max(ring_insets.left(), corner_insets.left()),
+      std::max(ring_insets.bottom(), corner_insets.bottom()),
+      std::max(ring_insets.right(), corner_insets.right()));
+}
+
+// static
+void HighlightBorderGenerator::Draw(gfx::Canvas* canvas,
+                                    const HighlightBorderValue& value,
+                                    const gfx::RoundedCornersF& rounded_corners,
+                                    const gfx::Rect& content_rect) {
+  DrawHighlightBorder(canvas, value, rounded_corners, content_rect);
+}
+
+template class EXPORT_TEMPLATE_DEFINE(COMPONENT_EXPORT(UI_DECORATION))
+    internal::DecorationCache<gfx::ShadowValues, ShadowGenerator>;
+
+template class EXPORT_TEMPLATE_DEFINE(COMPONENT_EXPORT(UI_DECORATION))
+    internal::DecorationCache<HighlightBorderValue, HighlightBorderGenerator>;
+
+template class EXPORT_TEMPLATE_DEFINE(COMPONENT_EXPORT(UI_DECORATION))
+    internal::DecorationCache<ShadowWithHighlightBorderValue,
+                              ShadowWithHighlightBorderGenerator>;
 
 }  // namespace ui::decoration

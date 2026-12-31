@@ -15,10 +15,10 @@
 #include "chrome/browser/glic/public/glic_enabling.h"
 #include "chrome/browser/glic/public/glic_keyed_service.h"
 #include "chrome/browser/glic/public/glic_keyed_service_factory.h"
+#include "chrome/browser/glic/public/glic_provider_spec.h"
 #include "chrome/browser/pdf/pdf_pref_names.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/user_education/browser_user_education_interface.h"
-#include "chrome/common/chrome_features.h"
 #include "chrome/common/extensions/api/pdf_viewer_private.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/grit/generated_resources.h"
@@ -28,6 +28,7 @@
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
+#include "extensions/browser/api/constants.h"
 #include "extensions/browser/guest_view/mime_handler_view/mime_handler_view_guest.h"
 #include "extensions/browser/mime_handler/mime_handler_stream_manager.h"
 #include "extensions/browser/mime_handler/stream_container.h"
@@ -205,7 +206,7 @@ PdfViewerPrivateSaveToDriveFunction::RunSaveToDriveFlow(
   // It is possible the tab associated with this call has been closed.
   if (!SaveToDriveFlow::HasValidTabId(render_frame_host())) {
     return RespondNow(Error(ErrorUtils::FormatErrorMessage(
-        ExtensionTabUtil::kTabNotFoundError,
+        kTabNotFoundError,
         base::NumberToString(save_to_drive::GetTabId(render_frame_host())))));
   }
 
@@ -340,8 +341,8 @@ ExtensionFunction::ResponseAction PdfViewerPrivateGlicSummarizeFunction::Run() {
     return RespondNow(Error("No tab."));
   }
 
-  if (!glic::GlicEnabling::IsEnabledForProfile(
-          Profile::FromBrowserContext(contents->GetBrowserContext()))) {
+  Profile* profile = Profile::FromBrowserContext(contents->GetBrowserContext());
+  if (!glic::GlicEnabling::IsPdfSummarizeEnabled(profile)) {
     return RespondNow(Error("Glic is not enabled."));
   }
 
@@ -350,7 +351,8 @@ ExtensionFunction::ResponseAction PdfViewerPrivateGlicSummarizeFunction::Run() {
           contents->GetBrowserContext());
   CHECK(glic_service);
 
-  int arm = features::kPdfGlicSummarizeArm.Get();
+  int arm =
+      glic::GetGlicProviderSpec(profile).GetPdfSummarizeFeatureParams().arm;
   bool has_consented = glic::GlicEnabling::HasConsentedForProfile(
       Profile::FromBrowserContext(contents->GetBrowserContext()));
 

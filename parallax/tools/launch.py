@@ -15,7 +15,7 @@ OUTPUTS = {"release": "Parallax", "development": "ParallaxDevelopment",
 PROFILES = {"release": "parallax", "development": "parallax-development",
             "os-development": "parallax-station-development"}
 REMOTE_DESKTOP_URLS = {
-    "access": "https://remotedesktop.google.com/access",
+    "access": "https://slipstream.codes/station/computers",
     "support": "https://remotedesktop.google.com/support",
 }
 UNSAFE_FLAGS = {
@@ -46,7 +46,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--configuration", choices=tuple(OUTPUTS), default="release")
     parser.add_argument("--remote-desktop", choices=tuple(REMOTE_DESKTOP_URLS),
-                        help="Open Chrome Remote Desktop in a regular tab in the selected profile")
+                        help="Open your Parallax computers or Google remote support in this profile")
     parser.add_argument("browser_args", nargs=argparse.REMAINDER, help="Browser arguments after --")
     args = parser.parse_args(argv)
     browser_args = args.browser_args[1:] if args.browser_args[:1] == ["--"] else args.browser_args

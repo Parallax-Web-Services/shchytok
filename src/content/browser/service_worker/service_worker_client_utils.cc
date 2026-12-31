@@ -50,7 +50,7 @@
 #include "services/network/public/mojom/network_context.mojom.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/mojom/loader/request_context_frame_type.mojom.h"
-#include "ui/base/window_open_disposition.h"
+#include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 
@@ -181,7 +181,12 @@ void DidOpenURL(OpenURLCallback callback, WebContents* web_contents) {
   // the active application (https://crbug.com/470830). Since OpenWindow is
   // always called from a user gesture (e.g. notification click), we should
   // explicitly activate the window, which brings Chrome to the front.
+  base::WeakPtr<WebContents> weak_web_contents = web_contents->GetWeakPtr();
   static_cast<WebContentsImpl*>(web_contents)->Activate();
+  if (!weak_web_contents) {
+    std::move(callback).Run(GlobalRenderFrameHostId());
+    return;
+  }
 
   RenderFrameHostImpl* rfhi =
       static_cast<RenderFrameHostImpl*>(web_contents->GetPrimaryMainFrame());
@@ -474,6 +479,12 @@ void FocusWindowClient(
   CHECK(service_worker_client->IsContainerForWindowClient(),
         base::NotFatalUntil::M159);
 
+  auto fail_not_found = [&]() {
+    auto result = blink::mojom::FocusResult::NewErrorCode(
+        blink::mojom::FocusError::CLIENT_NOT_FOUND);
+    std::move(callback).Run(std::move(result));
+  };
+
   GlobalRenderFrameHostId rfh_id =
       service_worker_client->GetRenderFrameHostId();
   auto* render_frame_host = RenderFrameHostImpl::FromID(rfh_id);
@@ -481,9 +492,7 @@ void FocusWindowClient(
       WebContents::FromRenderFrameHost(render_frame_host));
 
   if (!render_frame_host || !web_contents) {
-    auto result = blink::mojom::FocusResult::NewErrorCode(
-        blink::mojom::FocusError::CLIENT_NOT_FOUND);
-    std::move(callback).Run(std::move(result));
+    fail_not_found();
     return;
   }
 
@@ -494,22 +503,51 @@ void FocusWindowClient(
     return;
   }
 
+  base::WeakPtr<ServiceWorkerClient> weak_service_worker_client =
+      service_worker_client->AsWeakPtr();
+  base::WeakPtr<RenderFrameHostImpl> weak_render_frame_host =
+      render_frame_host->GetWeakPtr();
+  base::WeakPtr<WebContents> weak_web_contents = web_contents->GetWeakPtr();
+
   FrameTreeNode* frame_tree_node = render_frame_host->frame_tree_node();
 
   // Focus the frame in the frame tree node, in case it has changed.
   frame_tree_node->frame_tree().SetFocusedFrame(
       frame_tree_node, render_frame_host->GetSiteInstance()->group());
+  if (!weak_render_frame_host || !weak_web_contents ||
+      !weak_service_worker_client) {
+    fail_not_found();
+    return;
+  }
 
   // Focus the frame's view to make sure the frame is now considered as focused.
-  render_frame_host->GetView()->Focus();
+  if (RenderWidgetHostView* view = render_frame_host->GetView()) {
+    // Focusing the view can synchronously invoke platform or delegate callbacks
+    // that destroy the WebContents, frame, or client.
+    view->Focus();
+    if (!weak_render_frame_host || !weak_web_contents ||
+        !weak_service_worker_client) {
+      fail_not_found();
+      return;
+    }
+  }
 
   // Move the web contents to the foreground.
   web_contents->Activate();
+  if (!weak_render_frame_host || !weak_web_contents ||
+      !weak_service_worker_client) {
+    fail_not_found();
+    return;
+  }
 
   blink::mojom::ServiceWorkerClientInfoPtr info =
-      GetWindowClientInfo(service_worker_client->creation_url(), rfh_id,
-                          service_worker_client->create_time(),
-                          service_worker_client->client_uuid());
+      GetWindowClientInfo(weak_service_worker_client->creation_url(), rfh_id,
+                          weak_service_worker_client->create_time(),
+                          weak_service_worker_client->client_uuid());
+  if (!info) {
+    fail_not_found();
+    return;
+  }
   auto result = blink::mojom::FocusResult::NewClient(std::move(info));
   std::move(callback).Run(std::move(result));
 }
@@ -579,13 +617,14 @@ void OpenWindow(
       Referrer::SanitizeForRequest(
           url, Referrer(script_url, network::mojom::ReferrerPolicy::kDefault)),
       type == WindowType::PAYMENT_HANDLER_WINDOW
-          ? WindowOpenDisposition::NEW_POPUP
-          : WindowOpenDisposition::NEW_FOREGROUND_TAB,
+          ? ui::mojom::WindowOpenDisposition::kNewPopup
+          : ui::mojom::WindowOpenDisposition::kNewForegroundTab,
       ui::PAGE_TRANSITION_AUTO_TOPLEVEL, true /* is_renderer_initiated */);
 
-  // Technically this field is equivalent to (disposition == NEW_FOREGROUND_TAB)
-  // && (transition == AUTO_TOPLEVEL) && is_renderer_initiated; this
-  // constellation of params is unique to just service worker navigations.
+  // Technically this field is equivalent to
+  // (disposition == `kNewForegroundTab`) && (transition == AUTO_TOPLEVEL) &&
+  // is_renderer_initiated; this constellation of params is unique to just
+  // service worker navigations.
   params.is_service_worker_open_window = type == WindowType::NEW_TAB_WINDOW;
   params.initiator_origin =
       url::Origin::Create(script_url.DeprecatedGetOriginAsURL());
@@ -690,7 +729,7 @@ void NavigateClient(
       std::string() /* extra_headers */,
       Referrer::SanitizeForRequest(
           url, Referrer(script_url, network::mojom::ReferrerPolicy::kDefault)),
-      WindowOpenDisposition::CURRENT_TAB,
+      ui::mojom::WindowOpenDisposition::kCurrentTab,
       false /* should_replace_current_entry */, false /* user_gesture */,
       blink::mojom::TriggeringEventInfo::kUnknown,
       std::string() /* href_translate */, nullptr /* blob_url_loader_factory */,

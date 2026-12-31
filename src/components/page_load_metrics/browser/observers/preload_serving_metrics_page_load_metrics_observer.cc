@@ -15,10 +15,10 @@
 #include "base/strings/strcat.h"
 #include "components/google/core/common/google_util.h"
 #include "components/page_load_metrics/browser/navigation_handle_user_data.h"
+#include "components/page_load_metrics/browser/navigation_initiator.h"
 #include "components/page_load_metrics/browser/page_load_metrics_util.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/common/content_features.h"
-#include "ui/base/page_transition_types.h"
 
 namespace {
 
@@ -31,15 +31,19 @@ enum class UsedInstantLoadUma {
   kPrefetch = 1,
   kPrerender = 2,
   kBFCache = 3,
-  kMaxValue = kBFCache,
+  kNoInstantLoadDiskCache = 4,
+  kMaxValue = kNoInstantLoadDiskCache,
 };
 // LINT.ThenChange(//tools/metrics/histograms/enums.xml:UsedInstantLoadUma)
 
 UsedInstantLoadUma ToUsedInstantLoadUma(
-    content::UsedInstantLoad used_instant_load) {
+    content::UsedInstantLoad used_instant_load,
+    bool is_served_by_disk_cache) {
   switch (used_instant_load) {
     case content::UsedInstantLoad::kNoInstantLoad:
-      return UsedInstantLoadUma::kNoInstantLoad;
+      return is_served_by_disk_cache
+                 ? UsedInstantLoadUma::kNoInstantLoadDiskCache
+                 : UsedInstantLoadUma::kNoInstantLoad;
     case content::UsedInstantLoad::kPrefetchWithoutPrePrefetch:
     case content::UsedInstantLoad::kPrefetchWithPrePrefetch:
       return UsedInstantLoadUma::kPrefetch;
@@ -61,6 +65,8 @@ const char* ToString(UsedInstantLoadUma used_instant_load_uma) {
       return "Prerender";
     case UsedInstantLoadUma::kBFCache:
       return "BFCache";
+    case UsedInstantLoadUma::kNoInstantLoadDiskCache:
+      return "NoInstantLoadDiskCache";
   }
   NOTREACHED();
 }
@@ -101,47 +107,11 @@ bool IsPrefetch(content::UsedInstantLoad used_instant_load) {
 
 std::string GetNavigationInitiatorString(
     content::NavigationHandle& navigation_handle) {
-  if (ui::PageTransitionCoreTypeIs(navigation_handle.GetPageTransition(),
-                                   ui::PAGE_TRANSITION_RELOAD)) {
-    return "Reload";
-  }
-
-  if ((navigation_handle.GetPageTransition() &
-       ui::PAGE_TRANSITION_FORWARD_BACK) ||
-      navigation_handle.IsServedFromBackForwardCache()) {
-    int history_offset = navigation_handle.GetNavigationEntryOffset();
-    if (history_offset > 0) {
-      return "Forward";
-    }
-
-    if (history_offset < 0) {
-      return "Backward";
-    }
-
-    return "Other";
-  }
-
-  auto* user_data =
-      page_load_metrics::NavigationHandleUserData::GetForNavigationHandle(
-          navigation_handle);
-  if (user_data) {
-    return user_data->navigation_type_string();
-  }
-
-  if (navigation_handle.IsRendererInitiated() &&
-      navigation_handle.HasUserGesture()) {
-    if (ui::PageTransitionCoreTypeIs(navigation_handle.GetPageTransition(),
-                                     ui::PAGE_TRANSITION_LINK)) {
-      return "LinkClick";
-    }
-
-    if (ui::PageTransitionCoreTypeIs(navigation_handle.GetPageTransition(),
-                                     ui::PAGE_TRANSITION_FORM_SUBMIT)) {
-      return "FormSubmission";
-    }
-  }
-
-  return "Other";
+  // TODO(https://crbug.com/517725655): Hold the `NavigationInitiator` itself
+  // in `NavigationData` and drop this function. `name()` points to a static
+  // string, so the `std::string` copy is unnecessary.
+  return std::string(
+      page_load_metrics::GetNavigationInitiator(navigation_handle).name());
 }
 
 bool GetServedByLegacySearchPrefetch(
@@ -172,10 +142,11 @@ namespace page_load_metrics_internal {
 
 void RecordPreloadServingMetricsByNavigationInitiator(
     content::UsedInstantLoad used_instant_load,
+    bool is_served_by_disk_cache,
     std::string_view navigation_initiator_string,
     bool is_url_srp) {
   UsedInstantLoadUma used_instant_load_uma =
-      ToUsedInstantLoadUma(used_instant_load);
+      ToUsedInstantLoadUma(used_instant_load, is_served_by_disk_cache);
 
   base::UmaHistogramEnumeration(
       base::StrCat(
@@ -193,6 +164,7 @@ void RecordFirstContentfulPaint(
     base::TimeDelta corrected_first_contentful_paint,
     bool is_in_foreground,
     content::UsedInstantLoad used_instant_load,
+    bool is_served_by_disk_cache,
     std::string_view navigation_initiator_string,
     bool is_url_srp) {
   // BFCache restores are filtered out in `OnFirstContentfulPaintInPage()`, but
@@ -203,8 +175,8 @@ void RecordFirstContentfulPaint(
   }
 
   const char* obsolete_suffix = GetObsoleteSuffix(used_instant_load);
-  const char* used_instant_load_string =
-      ToString(ToUsedInstantLoadUma(used_instant_load));
+  const char* used_instant_load_string = ToString(
+      ToUsedInstantLoadUma(used_instant_load, is_served_by_disk_cache));
 
   PAGE_LOAD_HISTOGRAM(
       base::StrCat({"PreloadServingMetrics.PageLoad.Clients.PaintTiming."
@@ -280,6 +252,7 @@ void RecordFirstContentfulPaint(
 void RecordLargestContentfulPaint(
     base::TimeDelta corrected_largest_contentful_paint,
     content::UsedInstantLoad used_instant_load,
+    bool is_served_by_disk_cache,
     std::string_view navigation_initiator_string,
     bool is_url_srp) {
   // BFCache restores are filtered out in `MaybeRecord()`, but unit tests can
@@ -289,8 +262,8 @@ void RecordLargestContentfulPaint(
     return;
   }
 
-  const char* used_instant_load_string =
-      ToString(ToUsedInstantLoadUma(used_instant_load));
+  const char* used_instant_load_string = ToString(
+      ToUsedInstantLoadUma(used_instant_load, is_served_by_disk_cache));
 
   const std::array<std::string_view, 2> navigation_initiators = {
       "All", navigation_initiator_string};
@@ -350,7 +323,8 @@ PreloadServingMetricsPageLoadMetricsObserver::NavigationData::NavigationData(
           GetNavigationInitiatorString(navigation_handle)),
       is_url_srp(google_util::IsGoogleSearchUrl(navigation_handle.GetURL())),
       is_served_by_legacy_search_prefetch(
-          GetServedByLegacySearchPrefetch(navigation_handle)) {
+          GetServedByLegacySearchPrefetch(navigation_handle)),
+      is_served_by_disk_cache(navigation_handle.WasResponseCached()) {
   CHECK(preload_serving_metrics_capsule);
 }
 
@@ -447,6 +421,7 @@ void PreloadServingMetricsPageLoadMetricsObserver::OnFirstContentfulPaintInPage(
 
   page_load_metrics_internal::RecordFirstContentfulPaint(
       corrected, is_in_foreground, used_instant_load,
+      navigation_data_->is_served_by_disk_cache,
       navigation_data_->navigation_initiator_string,
       navigation_data_->is_url_srp);
 }
@@ -497,7 +472,8 @@ void PreloadServingMetricsPageLoadMetricsObserver::MaybeRecord() {
           navigation_data_->is_served_by_legacy_search_prefetch);
 
   page_load_metrics_internal::RecordPreloadServingMetricsByNavigationInitiator(
-      used_instant_load, navigation_data_->navigation_initiator_string,
+      used_instant_load, navigation_data_->is_served_by_disk_cache,
+      navigation_data_->navigation_initiator_string,
       navigation_data_->is_url_srp);
 
   if (!navigation_data_->used_bfcache) {
@@ -516,6 +492,7 @@ void PreloadServingMetricsPageLoadMetricsObserver::MaybeRecord() {
                 all_frames_largest_contentful_paint.Time().value());
         page_load_metrics_internal::RecordLargestContentfulPaint(
             corrected, used_instant_load,
+            navigation_data_->is_served_by_disk_cache,
             navigation_data_->navigation_initiator_string,
             navigation_data_->is_url_srp);
       }

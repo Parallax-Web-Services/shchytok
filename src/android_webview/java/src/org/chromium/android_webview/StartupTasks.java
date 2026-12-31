@@ -32,7 +32,6 @@ import org.chromium.base.FieldTrialList;
 import org.chromium.base.PowerMonitor;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.library_loader.LibraryLoader;
-import org.chromium.base.library_loader.LibraryPrefetcher;
 import org.chromium.base.library_loader.LibraryProcessType;
 import org.chromium.base.metrics.RecordHistogram;
 import org.chromium.base.task.PostTask;
@@ -40,10 +39,8 @@ import org.chromium.base.task.TaskTraits;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.components.policy.CombinedPolicyProvider;
 import org.chromium.content_public.browser.BrowserStartupController;
-import org.chromium.content_public.browser.ChildProcessCreationParams;
 import org.chromium.content_public.browser.ChildProcessLauncherHelper;
 import org.chromium.net.NetworkChangeNotifier;
-import org.chromium.ui.base.ResourceBundle;
 import org.chromium.ui.display.DisplayAndroidManager;
 
 import java.util.UUID;
@@ -97,15 +94,7 @@ public final class StartupTasks {
         // NOTE: Finished writing Java resources. From this point on, it's safe
         // to use them.
 
-        ChildProcessCreationParams.set(
-                AwBrowserProcess.getWebViewPackageName(),
-                AwBrowserProcess.getWebViewPackageName(),
-                /* isExternalSandboxedService= */ true,
-                LibraryProcessType.PROCESS_WEBVIEW_CHILD,
-                /* bindToCallerCheck= */ true,
-                /* ignoreVisibilityForImportance= */ true,
-                delegate.shouldForceNativeSandboxedServices());
-        ChildProcessLauncherHelper.initialize();
+        delegate.configureChildProcessLauncher();
 
         // finishInit() must precede native initialization so
         // the seed is available when AwFeatureListCreator::SetUpFieldTrials()
@@ -212,8 +201,6 @@ public final class StartupTasks {
      */
     public static void runNonUiThreadCapableStartupTasks(StartupController.Delegate delegate) {
         try {
-            ResourceBundle.setAvailablePakLocales(AwLocaleConfig.getWebViewSupportedPakLocales());
-
             try (DualTraceEvent ignored =
                     DualTraceEvent.scoped("LibraryLoader.ensureInitialized")) {
                 LibraryLoader.getInstance().ensureInitialized();
@@ -226,8 +213,7 @@ public final class StartupTasks {
             }
 
             AwContentsStatics.setCheckClearTextPermitted(
-                    ContextUtils.getApplicationContext().getApplicationInfo().targetSdkVersion
-                            >= Build.VERSION_CODES.O);
+                    !CompatQuirks.isEnabled(CompatQuirks.Quirk.ALLOW_ALL_CLEARTEXT_TRAFFIC));
         } finally {
             sNonUiThreadCapableStartupTasksLatch.countDown();
         }
@@ -302,19 +288,6 @@ public final class StartupTasks {
                 () -> {
                     WebViewCachedFlags.get().onStartupCompleted();
                 });
-
-        if (AwFeatureMap.isEnabled(AwFeatures.WEBVIEW_PREFETCH_NATIVE_LIBRARY)
-                && !AwFeatureMap.getInstance()
-                        .getFieldTrialParamByFeatureAsBoolean(
-                                AwFeatures.WEBVIEW_PREFETCH_NATIVE_LIBRARY,
-                                "WebViewPrefetchFromRenderer",
-                                true)) {
-            PostTask.postTask(
-                    TaskTraits.BEST_EFFORT,
-                    () -> {
-                        LibraryPrefetcher.prefetchNativeLibraryForWebView();
-                    });
-        }
 
         if (AwFeatureMap.isEnabled(AwFeatures.WEBVIEW_RECORD_APP_CACHE_HISTOGRAMS)) {
             PostTask.postDelayedTask(

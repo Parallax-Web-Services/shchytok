@@ -218,8 +218,8 @@ TEST_F(InlineLayoutAlgorithmTest, BreakToken) {
   ConstraintSpace constraint_space = builder.ToConstraintSpace();
 
   BoxFragmentBuilder container_builder(
-      block_flow, &block_flow->StyleRef(), constraint_space,
-      block_flow->StyleRef().GetWritingDirection());
+      block_flow, &block_flow->Style(), constraint_space,
+      block_flow->Style().GetWritingDirection());
   SimpleInlineChildLayoutContext context(inline_node, &container_builder);
   const LayoutResult* layout_result =
       inline_node.Layout(constraint_space, nullptr, nullptr, &context);
@@ -1206,8 +1206,6 @@ TEST_F(InlineLayoutAlgorithmTest, TextEmphasisAsRuby) {
 
 void InlineLayoutAlgorithmTest::TestRubyTextEmphasisAnnotationMetricsVertical(
     WritingMode writing_mode) {
-  ScopedTextEmphasisWithRubyForTest enable_text_emphasis_with_ruby(true);
-
   LoadAhem();
 
   String writing_mode_str = (writing_mode == WritingMode::kVerticalRl)
@@ -1280,8 +1278,6 @@ TEST_F(InlineLayoutAlgorithmTest, RubyTextEmphasisAnnotationMetricsVerticalRl) {
 }
 
 TEST_F(InlineLayoutAlgorithmTest, RubyTextEmphasisAnnotationMetricsHorizontal) {
-  ScopedTextEmphasisWithRubyForTest enable_text_emphasis_with_ruby(true);
-
   LoadAhem();
 
   constexpr LayoutUnit kBaseSize = LayoutUnit(20);
@@ -1426,28 +1422,72 @@ TEST_F(InlineLayoutAlgorithmTest, TextBoxTrimOnInlineBox) {
   LayoutObject* target = GetLayoutObjectByElementId("target");
   ASSERT_NE(target, nullptr);
 
-  {
+  for (const char* writing_mode :
+       {"horizontal-tb", "vertical-rl", "vertical-lr", "sideways-rl",
+        "sideways-lr"}) {
+    GetElementById("container")
+        ->SetInlineStyleProperty(CSSPropertyID::kWritingMode, writing_mode);
+    const bool is_horizontal = StringView(writing_mode) == "horizontal-tb";
+    PhysicalOffset untrimmed_offset;
+    {
+      ScopedTextBoxTrimOnInlineBoxForTest enable_text_box_trim_on_inline_box(
+          false);
+      container->SetNeedsLayout("test");
+      UpdateAllLifecyclePhasesForTest();
+
+      InlineCursor cursor(*container);
+      cursor.MoveTo(*target);
+      ASSERT_TRUE(cursor);
+      const PhysicalSize size = cursor.Current().Size();
+      EXPECT_EQ(is_horizontal ? size.height : size.width, LayoutUnit(100))
+          << writing_mode;
+      untrimmed_offset = cursor.Current()->ContentOffsetInContainerFragment();
+    }
+
     ScopedTextBoxTrimOnInlineBoxForTest enable_text_box_trim_on_inline_box(
-        false);
+        true);
     container->SetNeedsLayout("test");
     UpdateAllLifecyclePhasesForTest();
 
     InlineCursor cursor(*container);
     cursor.MoveTo(*target);
     ASSERT_TRUE(cursor);
-    EXPECT_EQ(cursor.Current().Size().height, LayoutUnit(100));
+    // In Ahem at 100px, cap-height is 80px and alphabetic baseline is 0px.
+    // Trimming to cap-to-alphabetic results in block size of 80px.
+    const PhysicalSize size = cursor.Current().Size();
+    EXPECT_EQ(is_horizontal ? size.height : size.width, LayoutUnit(80))
+        << writing_mode;
+    EXPECT_EQ(
+        cursor.Current()->ContentOffsetInContainerFragmentIgnoringTextBoxTrim(),
+        untrimmed_offset)
+        << writing_mode;
   }
+}
 
-  ScopedTextBoxTrimOnInlineBoxForTest enable_text_box_trim_on_inline_box(true);
-  container->SetNeedsLayout("test");
-  UpdateAllLifecyclePhasesForTest();
+TEST_F(InlineLayoutAlgorithmTest, LeadingFloatWithRuby) {
+  SetBodyInnerHTML(R"HTML(
+    <div id="container">
+      <div id="f0" style="float: left; width: 20px; height: 20px"></div><ruby><div id="f" style="float: left; width: 50px; height: 50px"></div><rt></rt></ruby><div id="h" style="float: left; width: 100px; height: 100px"></div>text
+    </div>
+  )HTML");
+  const LayoutBox* f0 = GetLayoutBoxByElementId("f0");
+  const LayoutBox* f = GetLayoutBoxByElementId("f");
+  const LayoutBox* h = GetLayoutBoxByElementId("h");
+  ASSERT_TRUE(f0);
+  ASSERT_TRUE(f);
+  ASSERT_TRUE(h);
+  EXPECT_EQ(f0->StitchedSize(), PhysicalSize(20, 20));
+  EXPECT_EQ(f->StitchedSize(), PhysicalSize(50, 50));
+  EXPECT_EQ(h->StitchedSize(), PhysicalSize(100, 100));
 
-  InlineCursor cursor(*container);
-  cursor.MoveTo(*target);
-  ASSERT_TRUE(cursor);
-  // In Ahem at 100px, cap-height is 80px and alphabetic baseline is 0px.
-  // Trimming to cap-to-alphabetic results in height of 80px.
-  EXPECT_EQ(cursor.Current().Size().height, LayoutUnit(80));
+  // Test `f0` and `h` are placed in the `container` IFC.
+  const LayoutBlockFlow* container =
+      To<LayoutBlockFlow>(GetLayoutObjectByElementId("container"));
+  for (const LayoutBox* target : {f0, h}) {
+    InlineCursor cursor(*container);
+    cursor.MoveTo(*target);
+    EXPECT_TRUE(cursor);
+  }
 }
 
 }  // namespace

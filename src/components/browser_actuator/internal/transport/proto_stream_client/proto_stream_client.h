@@ -29,7 +29,7 @@ class URLResponseHead;
 }  // namespace mojom
 }  // namespace network
 
-namespace browser_actuator {
+namespace browser_actuator::transport {
 
 class StreamConnectionDelegate;
 
@@ -165,12 +165,9 @@ class ProtoStreamClient : public MessageStreamClient,
   // True while waiting for the delegate's PrepareRequest callback.
   bool preparing_request_ = false;
 
-  // A terminal `status` field arrived: the RPC completed, so the stream's
-  // end must not trigger a reconnect.
-  bool status_received_ = false;
-
-  // Number of consecutive connection attempts that failed before producing
-  // a valid stream; drives exponential backoff.
+  // Number of consecutive connection attempts that failed or ended without
+  // delivering any framed message or terminal status; drives exponential
+  // backoff.
   int consecutive_failed_attempts_ = 0;
 
   // Live while a request is in flight or streaming.
@@ -190,6 +187,6 @@ class ProtoStreamClient : public MessageStreamClient,
   base::WeakPtrFactory<ProtoStreamClient> weak_ptr_factory_{this};
 };
 
-}  // namespace browser_actuator
+}  // namespace browser_actuator::transport
 
 #endif  // COMPONENTS_BROWSER_ACTUATOR_INTERNAL_TRANSPORT_PROTO_STREAM_CLIENT_PROTO_STREAM_CLIENT_H_

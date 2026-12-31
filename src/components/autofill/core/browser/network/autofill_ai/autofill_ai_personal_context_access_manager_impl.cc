@@ -21,6 +21,7 @@
 #include "base/strings/strcat.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
+#include "components/autofill/core/browser/data_model/autofill_ai/entity_instance.h"
 #include "components/autofill/core/browser/data_model/autofill_ai/entity_type.h"
 #include "components/autofill/core/browser/data_model/autofill_ai/entity_type_names.h"
 #include "components/autofill/core/browser/data_model/data_model_util.h"
@@ -84,12 +85,15 @@ CreateAmbientAutofillRequest(DenseSet<EntityType> types,
     request.add_requested_types(
         AutofillEntityTypeToPersonalContextEntityType(type));
   }
-  // Do not request presence if spii cache is enabled.
-  if (!base::FeatureList::IsEnabled(
+
+  if (base::FeatureList::IsEnabled(
           features::kAutofillAmbientAutofillSpiiCache)) {
+    request.set_client_id(std::move(client_id));
+  } else {
+    // Do not request presence if spii cache is enabled.
     request.set_return_spii_presence(return_spii_presence);
   }
-  request.set_client_id(std::move(client_id));
+
   return request;
 }
 
@@ -185,7 +189,24 @@ PersonalContextPrefetchEntityValidationResult ValidateAmbientAutofillEntity(
         kFailedImportConstraints;
   }
 
-  return ValidateTtl(entity);
+  PersonalContextPrefetchEntityValidationResult ttl_result =
+      ValidateTtl(entity);
+  if (ttl_result != PersonalContextPrefetchEntityValidationResult::kValid) {
+    return ttl_result;
+  }
+
+  if (base::FeatureList::IsEnabled(
+          features::kAutofillAmbientAutofillFilterEntitiesWithoutSource)) {
+    const auto& payload =
+        std::get<EntityInstance::PersonalContextRecordTypePayload>(
+            entity.record_type_data());
+    if (payload.sources.empty()) {
+      return PersonalContextPrefetchEntityValidationResult::
+          kFailedMissingSource;
+    }
+  }
+
+  return PersonalContextPrefetchEntityValidationResult::kValid;
 }
 
 // Logs the request latency of a personal context network request.
@@ -236,11 +257,9 @@ AutofillAiPersonalContextAccessManagerImpl::
         personal_context::PersonalContextService* personal_context_service,
         personal_context::PersonalContextEligibilityService*
             personal_context_eligibility_service,
-        subscription_eligibility::SubscriptionEligibilityService*
-            subscription_eligibility_service,
         PrefService* pref_service,
         syncer::DeviceInfoSyncService* device_info_sync_service,
-        EntitySuppressionManager* suppression_manager)
+        PersonalContextEntityMetadataManager* entity_metadata_manager)
     : personal_context_service_(CHECK_DEREF(personal_context_service)),
       personal_context_eligibility_service_(
           CHECK_DEREF(personal_context_eligibility_service)),
@@ -248,12 +267,8 @@ AutofillAiPersonalContextAccessManagerImpl::
       device_info_sync_service_(device_info_sync_service) {
   eligibility_service_observation_.Observe(
       personal_context_eligibility_service);
-  if (subscription_eligibility_service) {
-    subscription_eligibility_observation_.Observe(
-        subscription_eligibility_service);
-  }
-  if (suppression_manager) {
-    suppression_observation_.Observe(suppression_manager);
+  if (entity_metadata_manager) {
+    entity_metadata_observation_.Observe(entity_metadata_manager);
   }
   if (pref_service_) {
     pref_registrar_.Init(pref_service_);
@@ -418,17 +433,31 @@ AutofillAiPersonalContextAccessManagerImpl::ExtractEntitiesFromResponse(
               ToEntityType(entity.sensitive_pii_presence().type())) {
         entities.push_back({*type, entity});
       }
-    } else if (std::optional<EntityInstance> converted =
-                   ConvertProtoToEntityInstance(entity, /*mask_spii=*/true)) {
-      PersonalContextPrefetchEntityValidationResult validation_result =
-          ValidateAmbientAutofillEntity(*converted, supported_types);
-      LogPersonalContextPrefetchEntityValidationResult(converted->type(),
-                                                       validation_result);
-      if (validation_result ==
-          PersonalContextPrefetchEntityValidationResult::kValid) {
-        entities.push_back({std::move(*converted), entity});
-      }
+      continue;
     }
+
+    std::optional<EntityInstance> converted =
+        ConvertProtoToEntityInstance(entity, /*mask_spii=*/true);
+    if (!converted) {
+      LogPersonalContextPrefetchEntityFunnelOutcome(
+          /*type=*/std::nullopt,
+          PersonalContextPrefetchEntityFunnelOutcome::kParsingFailed);
+      continue;
+    }
+
+    PersonalContextPrefetchEntityValidationResult validation_result =
+        ValidateAmbientAutofillEntity(*converted, supported_types);
+    LogPersonalContextPrefetchEntityValidationResult(converted->type(),
+                                                     validation_result);
+    if (validation_result !=
+        PersonalContextPrefetchEntityValidationResult::kValid) {
+      LogPersonalContextPrefetchEntityFunnelOutcome(
+          converted->type(),
+          PersonalContextPrefetchEntityFunnelOutcome::kInvalid);
+      continue;
+    }
+
+    entities.push_back({std::move(*converted), entity});
   }
   return entities;
 }
@@ -475,7 +504,9 @@ void AutofillAiPersonalContextAccessManagerImpl::GetUnmaskedSpiiEntity(
   const base::TimeTicks request_start_time = base::TimeTicks::Now();
 
   if (base::FeatureList::IsEnabled(
-          features::kAutofillAmbientAutofillSpiiCache)) {
+          features::kAutofillAmbientAutofillSpiiCache) &&
+      proto_entity->entity_case() ==
+          personal_context::proto::Entity::kEncryptedEntity) {
     if (std::optional<EntityInstance> unmasked_entity =
             ConvertProtoToEntityInstance(*proto_entity,
                                          /*mask_spii=*/false)) {
@@ -620,8 +651,9 @@ void AutofillAiPersonalContextAccessManagerImpl::ProcessPrefetchedEntities(
   // Also cache presence signals.
   std::vector<EntityInstance> entities;
   entities.reserve(parsed_entities.size());
-  const EntitySuppressionManager* suppression_manager =
-      suppression_observation_.GetSource();
+  const PersonalContextEntityMetadataManager* entity_metadata_manager =
+      entity_metadata_observation_.GetSource();
+  size_t suppressed_count = 0;
   for (ParsedEntity& entity : parsed_entities) {
     if (const auto* signal =
             std::get_if<SpiiEntityPresenceSignal>(&entity.instance)) {
@@ -633,15 +665,32 @@ void AutofillAiPersonalContextAccessManagerImpl::ProcessPrefetchedEntities(
 
     EntityInstance& instance = std::get<EntityInstance>(entity.instance);
     if (!requested_types.contains(instance.type())) {
+      LogPersonalContextPrefetchEntityFunnelOutcome(
+          instance.type(),
+          PersonalContextPrefetchEntityFunnelOutcome::kInvalid);
       continue;
     }
 
     prefetched_proto_cache_.emplace(instance.guid(), std::move(entity.proto));
-    if (!suppression_manager || !suppression_manager->IsSuppressed(instance)) {
+    if (!entity_metadata_manager ||
+        !entity_metadata_manager->IsSuppressed(instance)) {
+      const auto& payload =
+          std::get<EntityInstance::PersonalContextRecordTypePayload>(
+              instance.record_type_data());
+      LogPersonalContextPrefetchEntitySourceCount(instance.type(),
+                                                  payload.sources.size());
       entities.push_back(std::move(instance));
+    } else {
+      LogPersonalContextPrefetchEntityFunnelOutcome(
+          instance.type(),
+          PersonalContextPrefetchEntityFunnelOutcome::kSuppressed);
+      suppressed_count++;
     }
   }
 
+  LogEntitySuppressionEntitiesFilteredPerPrefetch(suppressed_count);
+  // The funnel outcome of the remaining `entities` is logged by the
+  // `EntityDataManager` when it deduplicates them.
   NotifyPrefetchStatusObservers(entities);
 }
 
@@ -714,9 +763,8 @@ void AutofillAiPersonalContextAccessManagerImpl::OnEligibilityStateChanged(
   }
 }
 
-void AutofillAiPersonalContextAccessManagerImpl::OnAiSubscriptionTierUpdated(
-    int32_t /*new_subscription_tier*/) {
-  ComputeAndMaybeLogNonEligibilityReason();
+void AutofillAiPersonalContextAccessManagerImpl::OnContextSourceDisabled() {
+  WipeCache();
 }
 
 void AutofillAiPersonalContextAccessManagerImpl::
@@ -739,14 +787,6 @@ void AutofillAiPersonalContextAccessManagerImpl::
 
   std::optional<PersonalContextNonEligibilityReason> non_eligibility_reason =
       personal_context_eligibility_service_->GetNonEligibilityReason();
-
-  if (non_eligibility_reason ==
-          PersonalContextNonEligibilityReason::kEligible &&
-      !IsDeviceOrSubscriptionTierEligibleForAmbientAutofill(
-          subscription_eligibility_observation_.GetSource())) {
-    non_eligibility_reason = PersonalContextNonEligibilityReason::
-        kNotG1SubscriberOrAndroidPremiumDevice;
-  }
 
   if (non_eligibility_reason ==
           PersonalContextNonEligibilityReason::kEligible &&
@@ -862,8 +902,8 @@ void AutofillAiPersonalContextAccessManagerImpl::OnEntitySuppressionsChanged() {
 
   DenseSet<EntityType> cached_types;
   std::vector<EntityInstance> unsuppressed_entities;
-  const EntitySuppressionManager* suppression_manager =
-      suppression_observation_.GetSource();
+  const PersonalContextEntityMetadataManager* entity_metadata_manager =
+      entity_metadata_observation_.GetSource();
   for (const auto& [id, proto] : prefetched_proto_cache_) {
     std::optional<EntityInstance> converted =
         ConvertProtoToEntityInstance(proto, /*mask_spii=*/true);
@@ -872,7 +912,8 @@ void AutofillAiPersonalContextAccessManagerImpl::OnEntitySuppressionsChanged() {
     }
     EntityInstance entity = converted->CopyWithNewEntityId(id);
     cached_types.insert(entity.type());
-    if (!suppression_manager || !suppression_manager->IsSuppressed(entity)) {
+    if (!entity_metadata_manager ||
+        !entity_metadata_manager->IsSuppressed(entity)) {
       unsuppressed_entities.push_back(std::move(entity));
     }
   }

@@ -30,6 +30,7 @@
 #include "third_party/blink/public/mojom/favicon/favicon_url.mojom.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/gfx/codec/png_codec.h"
+#include "ui/gfx/geometry/size.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 #include "url/url_constants.h"
@@ -121,14 +122,21 @@ void ProcessFaviconInBackground(
   }
 
   int min_size = GetMinimumFaviconForPrimaryIconSizeInPx();
-  if (decoded.isNull() || decoded.width() < min_size ||
-      decoded.height() < min_size) {
+  if (decoded.isNull() ||
+      !content::ManifestIconDownloader::IsUsableIconSize(
+          gfx::Size(decoded.width(), decoded.height()), min_size,
+          /*pad_to_square=*/true)) {
     ui_thread_task_runner->PostTask(
         FROM_HERE, base::BindOnce(std::move(failed_callback),
                                   InstallableStatusCode::NO_ACCEPTABLE_ICON));
     return;
   }
 
+  if (decoded.width() != decoded.height()) {
+    decoded = content::ManifestIconDownloader::PadIconToSquare(
+        decoded, std::min(std::max(decoded.width(), decoded.height()),
+                          InstallableEvaluator::kMaximumIconSizeInPx));
+  }
   ui_thread_task_runner->PostTask(
       FROM_HERE, base::BindOnce(std::move(success_callback), decoded));
 }
@@ -160,9 +168,14 @@ bool IsIconSvg(const GURL& icon_url) {
 }
 
 bool IsCandidateBigEnough(const blink::mojom::FaviconURL& favicon_url,
-                          int ideal_size) {
+                          int min_required_size,
+                          bool allow_unsized_favicon) {
   if (favicon_url.icon_type == blink::mojom::FaviconIconType::kInvalid ||
-      !favicon_url.icon_url.is_valid() || favicon_url.is_default_icon) {
+      !favicon_url.icon_url.is_valid()) {
+    return false;
+  }
+
+  if (favicon_url.is_default_icon && !allow_unsized_favicon) {
     return false;
   }
 
@@ -174,17 +187,14 @@ bool IsCandidateBigEnough(const blink::mojom::FaviconURL& favicon_url,
     if (size.IsEmpty()) {
       return true;
     }
-    if (size.width() >= ideal_size && size.height() >= ideal_size) {
+    if (content::ManifestIconDownloader::IsUsableIconSize(
+            size, min_required_size, /*pad_to_square=*/true)) {
       return true;
     }
   }
 
-  if (favicon_url.icon_sizes.empty() &&
-      (favicon_url.icon_type == blink::mojom::FaviconIconType::kTouchIcon ||
-       favicon_url.icon_type ==
-           blink::mojom::FaviconIconType::kTouchPrecomposedIcon)) {
-    constexpr int kEstimatedTouchIconSize = 180;
-    return kEstimatedTouchIconSize >= ideal_size;
+  if (allow_unsized_favicon && favicon_url.icon_sizes.empty()) {
+    return true;
   }
 
   return false;
@@ -290,13 +300,14 @@ void InstallableIconFetcher::FetchFavicon() {
       GetIdealPrimaryIconSizeInPx(IconPurpose::ANY),
       /*size_in_pixel_to_resize_to=*/std::nullopt,
       favicon::LargeIconService::NoBigEnoughIconBehavior::kReturnBitmap,
+      favicon::LargeIconService::NonSquareIconBehavior::kReturnBitmap,
       base::BindOnce(&InstallableIconFetcher::OnFaviconFetched,
                      weak_ptr_factory_.GetWeakPtr()),
       &favicon_task_tracker_);
 }
 
 void InstallableIconFetcher::OnFaviconFetched(
-    const favicon_base::LargeIconResult& result) {
+    favicon_base::LargeIconResult result) {
   if (!result.bitmap.is_valid()) {
     FetchFaviconFromCandidates();
     return;
@@ -333,22 +344,32 @@ void InstallableIconFetcher::FetchFaviconFromCandidates() {
   const int max_size =
       std::max(InstallableEvaluator::kMaximumIconSizeInPx, ideal_size);
 
-  for (const auto& favicon_url : web_contents_->GetFaviconURLs()) {
-    if (!IsCandidateBigEnough(*favicon_url, ideal_size)) {
-      continue;
-    }
+  auto try_download = [&](int min_required_size, bool allow_unsized_favicon) {
+    for (const auto& favicon_url : web_contents_->GetFaviconURLs()) {
+      if (!IsCandidateBigEnough(*favicon_url, min_required_size,
+                                allow_unsized_favicon)) {
+        continue;
+      }
 
-    bool can_download_icon = content::ManifestIconDownloader::Download(
-        web_contents_.get(), favicon_url->icon_url, ideal_size, min_size,
-        max_size,
-        base::BindOnce(&InstallableIconFetcher::OnFaviconCandidateDownloaded,
-                       weak_ptr_factory_.GetWeakPtr(), favicon_url->icon_url),
-        /*square_only=*/true,
-        /*initiator_frame_routing_id=*/content::GlobalRenderFrameHostId(),
-        /*suppress_warnings=*/true);
-    if (can_download_icon) {
-      return;
+      if (content::ManifestIconDownloader::Download(
+              web_contents_.get(), favicon_url->icon_url, ideal_size, min_size,
+              max_size,
+              base::BindOnce(
+                  &InstallableIconFetcher::OnFaviconCandidateDownloaded,
+                  weak_ptr_factory_.GetWeakPtr(), favicon_url->icon_url),
+              /*square_only=*/true,
+              /*initiator_frame_routing_id=*/content::GlobalRenderFrameHostId(),
+              /*suppress_warnings=*/true)) {
+        return true;
+      }
     }
+    return false;
+  };
+
+  if (try_download(ideal_size, /*allow_unsized_favicon=*/false) ||
+      try_download(min_size, /*allow_unsized_favicon=*/false) ||
+      try_download(min_size, /*allow_unsized_favicon=*/true)) {
+    return;
   }
 
   // No big enough candidate was found.

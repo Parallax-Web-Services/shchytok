@@ -103,14 +103,7 @@ class UtilityProcessSandboxBrowserTest
   void OnGotSandboxStatus(int32_t sandbox_status, bool seccomp_bpf_started) {
     DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
 
-    // Aside from kNoSandbox, every utility process launched explicitly with a
-    // sandbox type should always end up with a sandbox.
-    //
-    // Note: Sandbox::kOnDeviceModelExecution is currently skipped because
-    // background driver threads created during PreSandboxInit() prevent
-    // Seccomp-BPF from starting (crbug.com/499278708).
-    if (GetParam() != Sandbox::kNoSandbox &&
-        GetParam() != Sandbox::kOnDeviceModelExecution) {
+    if (GetParam() != Sandbox::kNoSandbox) {
       EXPECT_TRUE(seccomp_bpf_started);
     }
 
@@ -156,6 +149,13 @@ class UtilityProcessSandboxBrowserTest
       case Sandbox::kOnDeviceModelExecution:
       case Sandbox::kPrintBackend:
       case Sandbox::kScreenAI:
+      case Sandbox::kPlatformRuntime:
+#if BUILDFLAG(IS_LINUX)
+      // The XR Device Service forks from the unsandboxed zygote and installs
+      // its seccomp policy from a pre-sandbox hook, so it ends up with the
+      // partial sandbox like the other hook-based types.
+      case Sandbox::kXrCompositing:
+#endif  // BUILDFLAG(IS_LINUX)
       case Sandbox::kSpeechRecognition: {
         constexpr int kExpectedPartialSandboxFlags =
             SandboxLinux::kSeccompBPF | SandboxLinux::kYama |

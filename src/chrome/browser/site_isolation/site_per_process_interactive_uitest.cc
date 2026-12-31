@@ -38,7 +38,6 @@
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/content_browser_test_utils.h"
-#include "content/public/test/fenced_frame_test_util.h"
 #include "content/public/test/hit_test_region_observer.h"
 #include "content/public/test/no_renderer_crashes_assertion.h"
 #include "content/public/test/test_navigation_observer.h"
@@ -693,8 +692,14 @@ IN_PROC_BROWSER_TEST_F(SitePerProcessInteractiveIFrameBrowserTest,
 // Ensures that renderers know to advance focus to sibling frames and parent
 // frames in the presence of mouse click initiated focus changes.
 // Verifies against regression of https://crbug.com/40511146
+// TODO(crbug.com/595626207): Flaky on Linux (X11 and Wayland/Weston).
+#if BUILDFLAG(IS_LINUX)
+#define MAYBE_TabAndMouseFocusNavigation DISABLED_TabAndMouseFocusNavigation
+#else
+#define MAYBE_TabAndMouseFocusNavigation TabAndMouseFocusNavigation
+#endif
 IN_PROC_BROWSER_TEST_F(SitePerProcessInteractiveBrowserTest,
-                       TabAndMouseFocusNavigation) {
+                       MAYBE_TabAndMouseFocusNavigation) {
   GURL main_url(embedded_test_server()->GetURL(
       "a.com", "/cross_site_iframe_factory.html?a(b,c)"));
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), main_url));

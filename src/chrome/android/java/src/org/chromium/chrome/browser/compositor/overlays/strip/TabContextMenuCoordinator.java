@@ -5,7 +5,6 @@
 package org.chromium.chrome.browser.compositor.overlays.strip;
 
 import static org.chromium.build.NullUtil.assumeNonNull;
-import static org.chromium.chrome.browser.multiwindow.MultiInstanceManager.PersistedInstanceType.ACTIVE;
 import static org.chromium.chrome.browser.share.ShareDelegate.ShareOrigin.TAB_STRIP_CONTEXT_MENU;
 import static org.chromium.chrome.browser.tabmodel.TabGroupUtils.createNewGroupForTabs;
 import static org.chromium.ui.listmenu.BasicListMenu.buildMenuDivider;
@@ -14,6 +13,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.res.Resources;
 import android.graphics.Rect;
+import android.graphics.drawable.Drawable;
 import android.view.View;
 import android.view.View.OnClickListener;
 
@@ -29,7 +29,7 @@ import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.build.annotations.RequiresNonNull;
 import org.chromium.chrome.R;
-import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
+import org.chromium.chrome.browser.KeyboardShortcuts;
 import org.chromium.chrome.browser.bookmarks.TabBookmarker;
 import org.chromium.chrome.browser.collaboration.CollaborationServiceFactory;
 import org.chromium.chrome.browser.compositor.overlays.strip.TabContextMenuCoordinator.AnchorInfo;
@@ -62,9 +62,6 @@ import org.chromium.chrome.browser.tabmodel.TabGroupUtils.TabGroupCreationCallba
 import org.chromium.chrome.browser.tabmodel.TabList;
 import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelUtils;
-import org.chromium.chrome.browser.tabwindow.TabWindowManager;
-import org.chromium.chrome.browser.tabwindow.TabWindowManagerUtils;
-import org.chromium.chrome.browser.tabwindow.WindowId;
 import org.chromium.chrome.browser.tasks.tab_management.GroupWindowChecker;
 import org.chromium.chrome.browser.tasks.tab_management.GroupWindowInfo;
 import org.chromium.chrome.browser.tasks.tab_management.TabGroupListBottomSheetCoordinator;
@@ -87,8 +84,9 @@ import org.chromium.components.browser_ui.widget.list_view.ListViewTouchTracker;
 import org.chromium.components.collaboration.CollaborationService;
 import org.chromium.components.embedder_support.util.UrlUtilities;
 import org.chromium.components.tab_group_sync.TabGroupSyncService;
-import org.chromium.components.tab_groups.TabGroupColorId;
+import org.chromium.components.tab_group_sync.TabGroupUiActionHandler;
 import org.chromium.content_public.browser.LoadUrlParams;
+import org.chromium.content_public.browser.WebContents;
 import org.chromium.ui.base.ActivityResultTracker;
 import org.chromium.ui.base.WindowAndroid;
 import org.chromium.ui.listmenu.ListItemType;
@@ -105,7 +103,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
-import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -185,7 +182,10 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
     private final Activity mActivity;
     private final int mCircleSize;
     private final @TabStripLayoutType int mTabStripLayout;
+    private final @Nullable TabGroupUiActionHandler mTabGroupUiActionHandler;
     private final @Nullable BooleanSupplier mCanActivateTabLayoutToggleMenuSupplier;
+    private final @Nullable Runnable mOnMenuDismissedCallback;
+    private @Nullable ExtensionTabContextMenuBridge mExtensionTabContextMenuBridge;
 
     private TabContextMenuCoordinator(
             Supplier<TabModel> tabModelSupplier,
@@ -204,7 +204,9 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
             @Nullable ModalDialogManager modalDialogManager,
             @TabClosingSource int tabClosingSource,
             @Nullable BooleanSupplier canActivateTabLayoutToggleMenuSupplier,
-            @TabStripLayoutType int tabStripLayout) {
+            @TabStripLayoutType int tabStripLayout,
+            @Nullable TabGroupUiActionHandler tabGroupUiActionHandler,
+            @Nullable Runnable onMenuDismissedCallback) {
         super(
                 R.layout.tab_switcher_action_menu_layout,
                 R.layout.tab_switcher_action_menu_layout,
@@ -233,6 +235,8 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
         mActivity = activity;
         mCanActivateTabLayoutToggleMenuSupplier = canActivateTabLayoutToggleMenuSupplier;
         mTabStripLayout = tabStripLayout;
+        mTabGroupUiActionHandler = tabGroupUiActionHandler;
+        mOnMenuDismissedCallback = onMenuDismissedCallback;
 
         mCircleSize = getDimensionPixelSize(R.dimen.tab_group_nested_menu_color_icon_size);
     }
@@ -260,6 +264,8 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
      * @param canActivateTabLayoutToggleMenuSupplier Supplies whether tab layout toggle menu can be
      *     activated.
      * @param tabStripLayout The active {@link TabStripLayoutType}.
+     * @param tabGroupUiActionHandler Used to open hidden tab groups.
+     * @param onMenuDismissedCallback Callback invoked when the context menu is dismissed.
      */
     public static TabContextMenuCoordinator createContextMenuCoordinator(
             Supplier<TabModel> tabModelSupplier,
@@ -276,7 +282,9 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
             @Nullable ModalDialogManager modalDialogManager,
             @TabClosingSource int tabClosingSource,
             @Nullable BooleanSupplier canActivateTabLayoutToggleMenuSupplier,
-            @TabStripLayoutType int tabStripLayout) {
+            @TabStripLayoutType int tabStripLayout,
+            @Nullable TabGroupUiActionHandler tabGroupUiActionHandler,
+            @Nullable Runnable onMenuDismissedCallback) {
         Profile profile = assumeNonNull(tabModelSupplier.get().getProfile());
 
         @Nullable TabGroupSyncService tabGroupSyncService =
@@ -302,7 +310,9 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
                 modalDialogManager,
                 tabClosingSource,
                 canActivateTabLayoutToggleMenuSupplier,
-                tabStripLayout);
+                tabStripLayout,
+                tabGroupUiActionHandler,
+                onMenuDismissedCallback);
     }
 
     @VisibleForTesting
@@ -616,6 +626,23 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
      * @param anchorInfo The {@link AnchorInfo} for the context menu to be shown.
      */
     public void showMenu(RectProvider anchorViewRectProvider, AnchorInfo anchorInfo) {
+        showMenu(
+                anchorViewRectProvider, anchorInfo, /* shouldHighlightShowTabsVertically= */ false);
+    }
+
+    /**
+     * Show the context menu for the given tabs.
+     *
+     * @param anchorViewRectProvider The context menu's anchor view rect provider. These are screen
+     *     coordinates.
+     * @param anchorInfo The {@link AnchorInfo} for the context menu to be shown.
+     * @param shouldHighlightShowTabsVertically Whether the "Show tabs vertically" menu item should
+     *     be highlighted.
+     */
+    public void showMenu(
+            RectProvider anchorViewRectProvider,
+            AnchorInfo anchorInfo,
+            boolean shouldHighlightShowTabsVertically) {
         createAndShowMenu(
                 anchorViewRectProvider,
                 anchorInfo,
@@ -624,6 +651,9 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
                 /* animStyle= */ Resources.ID_NULL,
                 HorizontalOrientation.LAYOUT_DIRECTION,
                 assumeNonNull(mWindowAndroid.getActivity().get()));
+        if (shouldHighlightShowTabsVertically) {
+            highlightMenuItem(R.id.toggle_tab_layout_menu_id);
+        }
         TabStripMenuMetricsUtils.recordTabMenuUserAction(
                 TabMenuAction.SHOWN, anchorInfo.getAllTabIds().size() > 1, mTabStripLayout);
     }
@@ -685,7 +715,7 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
     private void buildMenuActionItemsForSingleTab(
             ModelList itemList, AnchorInfo anchorInfo, List<Tab> tabs, boolean isIncognito) {
         itemList.add(createNewTabDirectionalItem(isIncognito));
-        itemList.add(createMoveToTabGroupItem(tabs, isIncognito));
+        itemList.add(createMoveToTabGroupItem(anchorInfo, tabs, isIncognito));
         if (TabGroupUtils.isAnyTabInGroup(tabs)) {
             itemList.add(createRemoveFromTabGroupItem(tabs, isIncognito));
         }
@@ -714,6 +744,7 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
         }
         appendGlicItems(itemList, tabs, isIncognito);
         addVerticalTabsItems(itemList, isIncognito);
+        addExtensionItems(itemList, anchorInfo, isIncognito);
         itemList.add(createCloseItem(isIncognito));
         if (shouldShowCloseOtherTabsItem(anchorInfo)) {
             itemList.add(createCloseOtherTabsItem(isIncognito));
@@ -726,7 +757,7 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
     private void buildMenuActionItemsForMultipleTabs(
             ModelList itemList, AnchorInfo anchorInfo, List<Tab> tabs, boolean isIncognito) {
         itemList.add(createNewTabDirectionalItem(isIncognito));
-        itemList.add(createMoveToTabGroupItem(tabs, isIncognito));
+        itemList.add(createMoveToTabGroupItem(anchorInfo, tabs, isIncognito));
         if (TabGroupUtils.isAnyTabInGroup(tabs)) {
             itemList.add(createRemoveFromTabGroupItem(tabs, isIncognito));
         }
@@ -745,6 +776,7 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
         }
         appendGlicItems(itemList, tabs, isIncognito);
         addVerticalTabsItems(itemList, isIncognito);
+        addExtensionItems(itemList, anchorInfo, isIncognito);
         itemList.add(createCloseItem(isIncognito));
         if (shouldShowCloseOtherTabsItem(anchorInfo)) {
             itemList.add(createCloseOtherTabsItem(isIncognito));
@@ -767,12 +799,13 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
         return MultiWindowUtils.isMultiInstanceApi31Enabled() && mMultiInstanceManager != null;
     }
 
-    private static ListItem buildListItem(
+    private ListItem buildListItem(
             @StringRes int titleRes, @IdRes int menuId, boolean isIncognito) {
         return new ListItemBuilder()
                 .withTitleRes(titleRes)
                 .withMenuId(menuId)
                 .withIsIncognito(isIncognito)
+                .withShortcutText(KeyboardShortcuts.getShortcutText(mActivity, menuId))
                 .build();
     }
 
@@ -898,18 +931,37 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
                 .build();
     }
 
-    private ListItem createMoveToTabGroupItem(List<Tab> tabs, boolean isIncognito) {
-        assumeNonNull(mMultiInstanceManager);
-        // Available tab groups.
-        @Nullable Token groupToNotBeIncluded = tabs.get(0).getTabGroupId();
-        List<ListItem> potentialGroups = getTabGroups(tabs, groupToNotBeIncluded, isIncognito);
+    private static @Nullable Token getSharedTabGroupId(List<Tab> tabs) {
+        if (tabs.isEmpty()) {
+            return null;
+        }
+        Token firstGroupId = tabs.get(0).getTabGroupId();
+        if (firstGroupId == null) {
+            return null;
+        }
+        for (int i = 1; i < tabs.size(); i++) {
+            Token tabGroupId = tabs.get(i).getTabGroupId();
+            if (!Objects.equals(firstGroupId, tabGroupId)) {
+                return null;
+            }
+        }
+        return firstGroupId;
+    }
 
-        if (potentialGroups.isEmpty()) {
+    private ListItem createMoveToTabGroupItem(
+            AnchorInfo anchorInfo, List<Tab> tabs, boolean isIncognito) {
+        // Available tab groups.
+        @Nullable Token groupToNotBeIncluded = getSharedTabGroupId(tabs);
+        TabModel tabModel = getTabModel();
+        GroupWindowChecker windowChecker =
+                new GroupWindowChecker(mActivity, mTabGroupSyncService, tabModel);
+        boolean hasOtherGroups = windowChecker.hasOtherGroups(groupToNotBeIncluded);
+        if (!hasOtherGroups) {
+            int tabCount = tabs.size();
             String title =
                     mActivity
                             .getResources()
-                            .getQuantityString(
-                                    R.plurals.add_tab_to_new_group_menu_item, tabs.size());
+                            .getQuantityString(R.plurals.add_tab_to_new_group_menu_item, tabCount);
             return new ListItemBuilder()
                     .withTitle(title)
                     .withMenuId(R.id.add_to_new_tab_group)
@@ -917,37 +969,39 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
                     .build();
         }
 
-        List<ListItem> submenuItems = new ArrayList<>();
-        // "Add to new group" item
-        submenuItems.add(
-                new ListItemBuilder()
-                        .withTitleRes(R.string.create_new_group_row_title)
-                        .withIsIncognito(isIncognito)
-                        .withClickListener(
-                                (v) -> {
-                                    recordMenuAction(
-                                            R.id.add_to_new_group_sub_menu_id,
-                                            tabs.size() > 1,
-                                            isIncognito,
-                                            mTabStripLayout);
-                                    createNewGroupForTabs(
-                                            tabs,
-                                            getTabModel(),
-                                            /* tabMovedCallback= */ null,
-                                            mTabGroupCreationCallback);
-                                })
-                        .build());
-        // Add all the potential groups to the list afterwards.
-        submenuItems.addAll(potentialGroups);
-
+        int tabCount = tabs.size();
         String title =
                 TabGroupUiUtils.getAddToGroupMenuItemTitle(
-                        mActivity, groupToNotBeIncluded, tabs.size());
+                        mActivity, groupToNotBeIncluded, tabCount);
+        Supplier<List<ListItem>> submenuProvider =
+                () -> buildMoveToTabGroupSubmenu(anchorInfo, isIncognito);
         return new ListItemBuilder()
                 .withTitle(title)
                 .withIsIncognito(isIncognito)
-                .withSubmenuItems(submenuItems)
+                .withSubmenuProvider(submenuProvider)
                 .build();
+    }
+
+    private List<ListItem> buildMoveToTabGroupSubmenu(AnchorInfo anchorInfo, boolean isIncognito) {
+        List<ListItem> submenuItems = new ArrayList<>();
+        List<Integer> tabIds = anchorInfo.getAllTabIds();
+        TabModel tabModel = getTabModel();
+        List<Tab> liveTabs = TabModelUtils.getTabsById(tabIds, tabModel, /* allowClosing= */ false);
+        @Nullable Token groupToNotBeIncluded = getSharedTabGroupId(liveTabs);
+
+        // "Add to new group" item
+        OnClickListener newGroupClickListener = (v) -> onAddToNewGroupClicked(tabIds, isIncognito);
+        ListItem newGroupItem =
+                new ListItemBuilder()
+                        .withTitleRes(R.string.create_new_group_row_title)
+                        .withIsIncognito(isIncognito)
+                        .withClickListener(newGroupClickListener)
+                        .build();
+        submenuItems.add(newGroupItem);
+
+        List<ListItem> existingGroupItems = getTabGroups(tabIds, groupToNotBeIncluded, isIncognito);
+        submenuItems.addAll(existingGroupItems);
+        return submenuItems;
     }
 
     private ListItem createRemoveFromTabGroupItem(List<Tab> tabs, boolean isIncognito) {
@@ -1259,71 +1313,112 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
         }
     }
 
-    @RequiresNonNull("mMultiInstanceManager")
     private List<ListItem> getTabGroups(
-            List<Tab> tabs, @Nullable Token groupToNotBeIncluded, boolean isIncognito) {
+            List<Integer> tabIds, @Nullable Token groupToNotBeIncluded, boolean isIncognito) {
+        TabModel tabModel = getTabModel();
         GroupWindowChecker windowChecker =
-                new GroupWindowChecker(mActivity, mTabGroupSyncService, getTabModel());
+                new GroupWindowChecker(mActivity, mTabGroupSyncService, tabModel);
         List<GroupWindowInfo> sortedTabGroups = windowChecker.getDefaultSortedGroupList();
 
         List<ListItem> result = new ArrayList<>();
 
-        Set<Integer> activeInstanceIds = MultiWindowUtils.getUsableInstanceIds(ACTIVE);
         for (GroupWindowInfo tabGroup : sortedTabGroups) {
-            if (tabGroup.localId == null) continue;
-            if (Objects.equals(groupToNotBeIncluded, tabGroup.localId)) {
+            boolean isExcludedGroup =
+                    groupToNotBeIncluded != null
+                            && Objects.equals(groupToNotBeIncluded, tabGroup.localId);
+            if (isExcludedGroup) {
                 continue;
             }
-            Token groupId = tabGroup.localId;
-
-            TabWindowManager tabWindowManager = TabWindowManagerSingleton.getInstance();
-            @WindowId int windowId = tabWindowManager.findWindowIdForTabGroup(groupId);
-            if (!activeInstanceIds.contains(windowId)) {
-                continue; // Skip groups w/o active window.
+            boolean isValidDestination =
+                    TabGroupUiUtils.isValidDestination(
+                            tabGroup, mTabGroupSyncService, mTabGroupUiActionHandler);
+            if (!isValidDestination) {
+                continue;
             }
-
-            String label =
-                    TabWindowManagerUtils.getTabGroupTitleInAnyWindow(
-                            mActivity, tabWindowManager, groupId, isIncognito);
-            // If no title could be found nor could a default be generated, skip the group
-            if (label == null) continue;
-            @TabGroupColorId
-            int colorId =
-                    TabWindowManagerUtils.getTabGroupColorInAnyWindow(
-                            tabWindowManager, groupId, isIncognito);
             @IdRes
             int menuId =
                     isIncognito
                             ? R.id.add_to_group_incognito_sub_menu_id
                             : R.id.add_to_group_sub_menu_id;
             OnClickListener clickListener =
-                    (v) -> {
-                        recordMenuAction(menuId, tabs.size() > 1, isIncognito, mTabStripLayout);
-                        moveAndCleanupSource(
-                                mMultiInstanceManager,
-                                () ->
-                                        TabGroupUiUtils.addTabsToGroup(
-                                                getTabModel(),
-                                                tabs,
-                                                tabGroup,
-                                                /* syncService= */ null,
-                                                /* uiActionHandler= */ null,
-                                                /* tabMovedCallback= */ null,
-                                                /* bringToFront= */ true));
-                    };
-            result.add(
+                    (v) -> onMoveTabsToGroupClicked(tabIds, tabGroup, menuId, isIncognito);
+            Drawable startIconDrawable =
+                    TabGroupUtils.createColorDrawableForMenu(
+                            mActivity, tabGroup.color, isIncognito, mCircleSize);
+            ListItem item =
                     new ListItemBuilder()
-                            .withTitle(label)
+                            .withTitle(tabGroup.title)
                             .withClickListener(clickListener)
                             .withIsIncognito(isIncognito)
-                            .withStartIconDrawable(
-                                    TabGroupUtils.createColorDrawableForMenu(
-                                            mActivity, colorId, isIncognito, mCircleSize))
+                            .withStartIconDrawable(startIconDrawable)
                             .withStartIconWidth(mCircleSize)
                             .withShouldTintIcon(false)
-                            .build());
+                            .build();
+            result.add(item);
         }
         return result;
+    }
+
+    private @Nullable List<Tab> getLiveTabsIfAllOpen(List<Integer> tabIds) {
+        TabModel tabModel = getTabModel();
+        List<Tab> liveTabs = TabModelUtils.getTabsById(tabIds, tabModel, /* allowClosing= */ false);
+        boolean areAllTabsOpen = liveTabs.size() == tabIds.size();
+        return areAllTabsOpen ? liveTabs : null;
+    }
+
+    private void onAddToNewGroupClicked(List<Integer> tabIds, boolean isIncognito) {
+        List<Tab> liveTabs = getLiveTabsIfAllOpen(tabIds);
+        if (liveTabs == null) {
+            return;
+        }
+        boolean isMultipleTabs = tabIds.size() > 1;
+        recordMenuAction(
+                R.id.add_to_new_group_sub_menu_id, isMultipleTabs, isIncognito, mTabStripLayout);
+        TabModel tabModel = getTabModel();
+        createNewGroupForTabs(
+                liveTabs, tabModel, /* tabMovedCallback= */ null, mTabGroupCreationCallback);
+    }
+
+    private void onMoveTabsToGroupClicked(
+            List<Integer> tabIds,
+            GroupWindowInfo tabGroup,
+            @IdRes int menuId,
+            boolean isIncognito) {
+        List<Tab> liveTabs = getLiveTabsIfAllOpen(tabIds);
+        if (liveTabs == null) {
+            return;
+        }
+        TabModel tabModel = getTabModel();
+        @Nullable GroupWindowInfo liveTabGroup =
+                TabGroupUiUtils.getGroupWindowInfo(
+                        mActivity,
+                        tabModel,
+                        mTabGroupSyncService,
+                        tabGroup.localId,
+                        tabGroup.syncId);
+        if (liveTabGroup == null) {
+            return;
+        }
+        boolean isValidDestination =
+                TabGroupUiUtils.isValidDestination(
+                        liveTabGroup, mTabGroupSyncService, mTabGroupUiActionHandler);
+        if (!isValidDestination) {
+            return;
+        }
+        assumeNonNull(mMultiInstanceManager);
+        boolean isMultipleTabs = tabIds.size() > 1;
+        recordMenuAction(menuId, isMultipleTabs, isIncognito, mTabStripLayout);
+        Runnable moveAction =
+                () ->
+                        TabGroupUiUtils.addTabsToGroup(
+                                tabModel,
+                                liveTabs,
+                                liveTabGroup,
+                                mTabGroupSyncService,
+                                mTabGroupUiActionHandler,
+                                /* tabMovedCallback= */ null,
+                                /* bringToFront= */ true);
+        moveAndCleanupSource(mMultiInstanceManager, moveAction);
     }
 
     @Override
@@ -1404,7 +1499,7 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
 
     /** Ungroups any tabs in {@code tabs} which are currently in a group. */
     private void ungroupTabs(List<Tab> tabs) {
-        List<Tab> groupedTabs = TabGroupUtils.getGroupedTabs(getTabModel(), tabs);
+        List<Tab> groupedTabs = TabGroupUtils.getGroupedTabs(tabs);
         if (!groupedTabs.isEmpty()) {
             // Ungroup all tabs before performing the move operation.
             getTabModel()
@@ -1424,5 +1519,73 @@ public class TabContextMenuCoordinator extends TabStripReorderingHelper<AnchorIn
                 HorizontalOrientation.LAYOUT_DIRECTION,
                 mActivity,
                 isIncognito);
+    }
+
+    /**
+     * Appends extension context menu items and separating dividers to the menu for the anchor tab.
+     */
+    private void addExtensionItems(ModelList itemList, AnchorInfo anchorInfo, boolean isIncognito) {
+        // Clean up any previously created bridge from an earlier menu invocation before
+        // creating a new one for this menu. This isn't usually necessary, but can be in the cases
+        // of unit tests or async menu flows (since onMenuDismissed is invoked asynchronously).
+        if (mExtensionTabContextMenuBridge != null) {
+            mExtensionTabContextMenuBridge.destroy();
+            mExtensionTabContextMenuBridge = null;
+        }
+        Tab tab = getTabModel().getTabById(anchorInfo.getAnchorTabId());
+        if (tab == null) {
+            return;
+        }
+        WebContents webContents = tab.getWebContents();
+        if (webContents == null) {
+            return;
+        }
+        // Attempt to create the bridge to query extension items from C++. This returns
+        // null if extensions are not enabled in this build or if the tab has no
+        // matching items.
+        mExtensionTabContextMenuBridge = ExtensionTabContextMenuBridge.create(webContents);
+        if (mExtensionTabContextMenuBridge == null) {
+            return;
+        }
+        ModelList extensionItems = mExtensionTabContextMenuBridge.getModelList();
+        if (extensionItems.isEmpty()) {
+            mExtensionTabContextMenuBridge.destroy();
+            mExtensionTabContextMenuBridge = null;
+            return;
+        }
+        // Separate extension items from native actions with dividers, avoiding
+        // duplicate adjacent dividers.
+        // First: Add a divider between this and the previous (non-extension)
+        // items if the previous item was not already a divider.
+        if (!itemList.isEmpty() && itemList.get(itemList.size() - 1).type != ListItemType.DIVIDER) {
+            itemList.add(buildMenuDivider(isIncognito));
+        }
+        // Next: Go through the list, adding each item, unless it's a divider
+        // and the previous item was also a divider.
+        for (ListItem item : extensionItems) {
+            if (item.type == ListItemType.DIVIDER
+                    && (!itemList.isEmpty()
+                            && itemList.get(itemList.size() - 1).type == ListItemType.DIVIDER)) {
+                continue;
+            }
+            itemList.add(item);
+        }
+        // Finally: Add a trailing divider if necessary (if the final item
+        // wasn't a divider).
+        if (itemList.get(itemList.size() - 1).type != ListItemType.DIVIDER) {
+            itemList.add(buildMenuDivider(isIncognito));
+        }
+    }
+
+    @Override
+    protected void onMenuDismissed() {
+        super.onMenuDismissed();
+        if (mExtensionTabContextMenuBridge != null) {
+            mExtensionTabContextMenuBridge.destroy();
+            mExtensionTabContextMenuBridge = null;
+        }
+        if (mOnMenuDismissedCallback != null) {
+            mOnMenuDismissedCallback.run();
+        }
     }
 }

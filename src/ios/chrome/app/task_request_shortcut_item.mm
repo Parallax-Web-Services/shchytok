@@ -24,7 +24,6 @@
 #import "ios/chrome/browser/shared/coordinator/scene/scene_controller.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
-#import "ios/chrome/browser/shared/model/browser/browser_provider.h"
 #import "ios/chrome/browser/shared/model/browser/browser_provider_interface.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 #import "ios/chrome/browser/shared/model/url/chrome_url_constants.h"
@@ -146,12 +145,13 @@ bool IsValidShortcutItem(ShortcutItemType shortcut_item_type) {
     _shortcutItem = shortcutItem;
     _shortcutHandler = handler;
     _shortcutItemType = ShortcutItemTypeOf(shortcutItem);
-    RecordMetrics(_shortcutItemType, shortcutItem.type);
   }
   return self;
 }
 
 - (void)execute {
+  RecordMetrics(_shortcutItemType, _shortcutItem.type);
+
   // Don't handle the intent if it's not recognised.
   if (!IsValidShortcutItem(_shortcutItemType)) {
     if (_shortcutHandler) {
@@ -162,8 +162,7 @@ bool IsValidShortcutItem(ShortcutItemType shortcut_item_type) {
 
   SceneState* sceneState = self.sceneState;
   CHECK(sceneState);
-  Browser* browser =
-      sceneState.browserProviderInterface.currentBrowserProvider.browser;
+  Browser* browser = sceneState.browserProviderInterface.currentBrowser;
   CHECK(browser);
 
   PrefService* prefService = browser->GetProfile()->GetPrefs();

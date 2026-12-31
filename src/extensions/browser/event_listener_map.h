@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "base/containers/flat_map.h"
-#include "base/functional/callback_forward.h"
+#include "base/functional/function_ref.h"
 #include "base/memory/raw_ptr.h"
 #include "base/values.h"
 #include "content/public/common/child_process_id.h"
@@ -170,7 +170,7 @@ class EventListenerMap {
 
   class Delegate {
    public:
-    virtual ~Delegate() {}
+    virtual ~Delegate() = default;
     virtual void OnListenerAdded(const EventListener* listener) = 0;
     virtual void OnListenerRemoved(const EventListener* listener) = 0;
     virtual void OnListenerUpdated(const EventListener* listener) = 0;
@@ -275,12 +275,21 @@ class EventListenerMap {
                                  bool is_for_service_worker,
                                  const base::DictValue& filtered);
 
- private:
-  // Removes all listeners for `extension_id` where `removal_predicate` is true.
-  void RemoveListenersForExtensionImpl(
+  // Replaces `extension_id`'s lazy service worker listeners with the unfiltered
+  // `event_names` and `filtered` listeners (same format as
+  // `LoadUnfilteredLazyListeners()` and `LoadFilteredLazyListeners()`).
+  // Unchanged listeners are left in place so `delegate_` is only notified of
+  // actual additions and removals.
+  void ReplaceLazyServiceWorkerListeners(
+      content::BrowserContext* browser_context,
       const ExtensionId& extension_id,
-      base::RepeatingCallback<bool(const ExtensionId&, EventListener*)>
-          removal_predicate);
+      const std::set<std::string>& event_names,
+      const base::DictValue& filtered);
+
+ private:
+  // Removes the listeners for which `removal_predicate` returns true.
+  void RemoveListenersIf(
+      base::FunctionRef<bool(const EventListener&)> removal_predicate);
 
   void CleanupListener(EventListener* listener);
   bool IsFilteredEvent(const Event& event) const;

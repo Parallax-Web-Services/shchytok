@@ -517,7 +517,7 @@ class ChunkDemuxerTest : public ::testing::Test {
       block_info.flags = 0;
       block_info.duration = 0;
 
-      if (base::EndsWith(timestamp_str, "K", base::CompareCase::SENSITIVE)) {
+      if (timestamp_str.ends_with("K")) {
         block_info.flags = kWebMFlagKeyframe;
         // Remove the "K" off of the token.
         timestamp_str = timestamp_str.substr(0, timestamps[i].length() - 1);
@@ -1220,7 +1220,7 @@ class ChunkDemuxerTest : public ::testing::Test {
         ss << "K";
 
       // Handle preroll buffers.
-      if (base::EndsWith(timestamps[i], "P", base::CompareCase::SENSITIVE)) {
+      if (timestamps[i].ends_with("P")) {
         auto discard_padding = buffers[0]->discard_padding();
         ASSERT_TRUE(discard_padding.has_value());
         ASSERT_EQ(kInfiniteDuration, discard_padding->first);
@@ -1689,7 +1689,6 @@ TEST_F(ChunkDemuxerTest, ReadMultiBuffer_LastBufferIsEOS) {
   EXPECT_CALL(host_, SetDuration(base::Milliseconds(66)));
   MarkEndOfStream(PIPELINE_OK);
 
-  DemuxerStream::DecoderBufferVector video_buffers;
   DemuxerStream* video_stream = GetStream(DemuxerStream::Type::VIDEO);
 
   bool audio_read_done = false;
@@ -4601,6 +4600,8 @@ void QuitLoop(base::OnceClosure quit_closure, DemuxerStream* stream) {
 
 void DisableAndEnableDemuxerTracks(
     ChunkDemuxer* demuxer,
+    ChunkDemuxerStream* audio_stream,
+    ChunkDemuxerStream* video_stream,
     base::test::TaskEnvironment* task_environment) {
   base::WaitableEvent event(base::WaitableEvent::ResetPolicy::AUTOMATIC,
                             base::WaitableEvent::InitialState::NOT_SIGNALED);
@@ -4619,13 +4620,13 @@ void DisableAndEnableDemuxerTracks(
 
   base::RunLoop enable_video;
   demuxer->OnTracksChanged(
-      DemuxerStream::VIDEO, MediaTrack::Id("1"), base::TimeDelta(),
+      DemuxerStream::VIDEO, video_stream->media_track_id(), base::TimeDelta(),
       base::BindOnce(QuitLoop, enable_video.QuitClosure()));
   enable_video.Run();
 
   base::RunLoop enable_audio;
   demuxer->OnTracksChanged(
-      DemuxerStream::AUDIO, MediaTrack::Id("2"), base::TimeDelta(),
+      DemuxerStream::AUDIO, audio_stream->media_track_id(), base::TimeDelta(),
       base::BindOnce(QuitLoop, enable_audio.QuitClosure()));
   enable_audio.Run();
 
@@ -4643,18 +4644,21 @@ TEST_F(ChunkDemuxerTest, StreamStatusNotifications) {
   EXPECT_NE(nullptr, video_stream);
 
   // Verify stream status changes without pending read.
-  DisableAndEnableDemuxerTracks(demuxer_.get(), &task_environment_);
+  DisableAndEnableDemuxerTracks(demuxer_.get(), audio_stream, video_stream,
+                                &task_environment_);
 
   // Verify stream status changes with pending read.
   bool read_done = false;
   audio_stream->Read(
       1, base::BindOnce(&OnReadDone_LastBufferEOSExpected, &read_done));
-  DisableAndEnableDemuxerTracks(demuxer_.get(), &task_environment_);
+  DisableAndEnableDemuxerTracks(demuxer_.get(), audio_stream, video_stream,
+                                &task_environment_);
   EXPECT_TRUE(read_done);
   read_done = false;
   video_stream->Read(
       1, base::BindOnce(&OnReadDone_LastBufferEOSExpected, &read_done));
-  DisableAndEnableDemuxerTracks(demuxer_.get(), &task_environment_);
+  DisableAndEnableDemuxerTracks(demuxer_.get(), audio_stream, video_stream,
+                                &task_environment_);
   EXPECT_TRUE(read_done);
 }
 

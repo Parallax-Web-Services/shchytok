@@ -26,6 +26,7 @@
 #include "components/autofill/core/browser/form_types.h"
 #include "components/autofill/core/browser/metrics/form_events/form_events.h"
 #include "components/autofill/core/browser/payments/payments_autofill_client.h"
+#include "components/autofill/core/browser/suggestions/suggestion.h"
 #include "components/autofill/core/browser/suggestions/suggestion_hiding_reason.h"
 #include "components/autofill/core/browser/ui/autofill_image_fetcher_base.h"
 #include "components/autofill/core/browser/ui/payments/autofill_progress_ui_type.h"
@@ -49,6 +50,16 @@ class FormInteractionsUkmLogger;
 
 // A given maximum is enforced to minimize the number of buckets generated.
 extern const int kMaxBucketsCount;
+
+// Table-level statistics for the Autocomplete table.
+struct AutocompleteTableStats {
+  size_t total_entries = 0;
+  size_t entries_with_label = 0;
+  size_t entries_reused = 0;  // count > 1
+
+  friend constexpr bool operator==(const AutocompleteTableStats&,
+                                   const AutocompleteTableStats&) = default;
+};
 
 class AutofillMetrics {
  public:
@@ -634,12 +645,9 @@ class AutofillMetrics {
   static std::string_view GetDialogTypeStringForLogging(
       AutofillProgressUiType autofill_progress_dialog_type);
 
-  // Should be called when credit card scan is finished. |duration| should be
-  // the time elapsed between launching the credit card scanner and getting back
-  // the result. |completed| should be true if a credit card was scanned, false
-  // if the scan was cancelled.
-  static void LogScanCreditCardCompleted(base::TimeDelta duration,
-                                         bool completed);
+  // Should be called when credit card scan is finished. |completed| should be
+  // true if a credit card was scanned, false if the scan was cancelled.
+  static void LogScanCreditCardCompleted(bool completed);
   static void LogScanCreditCardScreenType(ScanCreditCardScreenType screen_type);
   static void LogScanCreditCardCompletedNewUser(bool is_new_user);
 
@@ -777,8 +785,15 @@ class AutofillMetrics {
   // used.
   static void LogAutocompleteDaysSinceLastUse(size_t days);
 
-  // Logs the fact that an autocomplete popup was shown.
-  static void OnAutocompleteSuggestionsShown();
+  // Logs table-level diagnostics and saturation metrics for the autocomplete
+  // table on profile startup.
+  static void LogAutocompleteTableStats(const AutocompleteTableStats& stats);
+
+  // Logs the fact that an autocomplete popup was shown, recording
+  // `AUTOCOMPLETE_SUGGESTIONS_SHOWN` to `Autocomplete.Events3` and for each
+  // distinct `MatchingType` present in `suggestions`.
+  static void OnAutocompleteSuggestionsShown(
+      base::span<const Suggestion> suggestions);
 
   // This should be called each time a server response is parsed for a form.
   static void LogServerResponseHasDataForForm(bool has_data);
@@ -934,7 +949,19 @@ class AutofillMetrics {
       bool delete_confirmed,
       AutofillProfile::RecordType record_type);
 
+  // Logs an autocomplete interaction `event` to Autocomplete.Events3.
   static void LogAutocompleteEvent(AutocompleteEvent event);
+
+  // Logs an autocomplete interaction `event` to Autocomplete.Events3, and if
+  // `matching_type` is provided, also to
+  // Autocomplete.{MatchingType}BasedSuggestions.
+  static void LogAutocompleteEvent(AutocompleteEvent event,
+                                   std::optional<MatchingType> matching_type);
+
+  // Overload that extracts `MatchingType` from `suggestion` payload if
+  // available.
+  static void LogAutocompleteEvent(AutocompleteEvent event,
+                                   const Suggestion& suggestion);
 
   // TODO(crbug.com/316143236): Remove all datalist related metrics once
   // debugging is complete.

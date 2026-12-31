@@ -5,6 +5,7 @@
 #ifndef THIRD_PARTY_RUST_SFV_V0_14_WRAPPER_FUNCTIONS_H_
 #define THIRD_PARTY_RUST_SFV_V0_14_WRAPPER_FUNCTIONS_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <string>
@@ -14,41 +15,43 @@
 #include "third_party/rust/cxx/v1/cxx.h"
 
 namespace quiche::structured_headers {
-class Dictionary;
+class Item;
 struct ParameterizedItem;
 struct ParameterizedMember;
-} // namespace quiche::structured_headers
+}  // namespace quiche::structured_headers
 
 namespace sfv {
 
-class Parameters;
+struct Dictionary;
+struct InnerListParts;
+struct ItemParts;
 
-using Dictionary = quiche::structured_headers::Dictionary;
-using List = std::vector<quiche::structured_headers::ParameterizedMember>;
+using BareItem = quiche::structured_headers::Item;
+using Item = quiche::structured_headers::ParameterizedItem;
 using Member = quiche::structured_headers::ParameterizedMember;
+using InnerListItems = std::vector<Item>;
+using List = std::vector<Member>;
+using Parameters = std::vector<std::pair<std::string, BareItem>>;
 
-Member& list_append_member(List&);
+ItemParts list_append_item(List&);
+InnerListParts list_append_inner_list(List&);
 
-Member& dictionary_reset_key(Dictionary&, rust::Str key);
+ItemParts dictionary_append_item(Dictionary&, rust::Str key);
+ItemParts dictionary_set_item(Dictionary&, size_t index);
+InnerListParts dictionary_append_inner_list(Dictionary&, rust::Str key);
+InnerListParts dictionary_set_inner_list(Dictionary&, size_t index);
 
-void set_member_boolean(Member&, bool);
-void set_member_integer(Member&, int64_t);
-void set_member_decimal(Member&, double);
-void set_member_string(Member&, rust::Str);
-void set_member_token(Member&, rust::Str);
-void set_member_byte_sequence(Member&, rust::Slice<const uint8_t>);
+void set_bare_item_boolean(BareItem&, bool);
+void set_bare_item_integer(BareItem&, int64_t);
+void set_bare_item_decimal(BareItem&, double);
+void set_bare_item_string(BareItem&, rust::Str);
+void set_bare_item_token(BareItem&, rust::Str);
+void set_bare_item_byte_sequence(BareItem&, rust::Slice<const uint8_t>);
 
-void set_member_inner_list(Member&);
+ItemParts inner_list_append_item(InnerListItems&);
 
-Parameters& get_member_params(Member&);
-Parameters& get_item_params(Member&);
-
-void set_parameter_boolean(Parameters&, rust::Str key, bool);
-void set_parameter_integer(Parameters&, rust::Str key, int64_t);
-void set_parameter_decimal(Parameters&, rust::Str key, double);
-void set_parameter_string(Parameters&, rust::Str key, rust::Str);
-void set_parameter_token(Parameters&, rust::Str key, rust::Str);
-void set_parameter_byte_sequence(Parameters&, rust::Str key, rust::Slice<const uint8_t>);
+BareItem& params_append(Parameters&, rust::Str key);
+BareItem& params_get(Parameters&, size_t index);
 
 }  // namespace sfv
 

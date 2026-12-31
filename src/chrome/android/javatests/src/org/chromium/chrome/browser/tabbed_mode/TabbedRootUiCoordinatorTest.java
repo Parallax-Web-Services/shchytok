@@ -14,12 +14,18 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
+
+import static org.chromium.base.test.transit.ViewFinder.waitForNoView;
+import static org.chromium.base.test.transit.ViewFinder.waitForView;
+
+import android.app.Activity;
 
 import androidx.annotation.Nullable;
 import androidx.test.filters.LargeTest;
@@ -40,11 +46,12 @@ import org.chromium.base.ApplicationStatus;
 import org.chromium.base.Callback;
 import org.chromium.base.FakeTimeTestRule;
 import org.chromium.base.FeatureOverrides;
+import org.chromium.base.ResettersForTesting;
 import org.chromium.base.ThreadUtils;
-import org.chromium.base.test.transit.ViewFinder;
 import org.chromium.base.test.util.Batch;
 import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.CriteriaHelper;
+import org.chromium.base.test.util.DisableIf;
 import org.chromium.base.test.util.DisabledTest;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
@@ -62,7 +69,7 @@ import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.fullscreen.BrowserControlsManagerSupplier;
 import org.chromium.chrome.browser.glic.GlicEnabling;
-import org.chromium.chrome.browser.glic.GlicNavigationUtils;
+import org.chromium.chrome.browser.glic.settings.GlicNavigationUtils;
 import org.chromium.chrome.browser.metrics.UmaSessionStats;
 import org.chromium.chrome.browser.metrics.UmaSessionStatsJni;
 import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
@@ -78,6 +85,7 @@ import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarPrefs;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
+import org.chromium.chrome.test.transit.ntp.RegularNewTabPageStation;
 import org.chromium.chrome.test.transit.page.WebPageStation;
 import org.chromium.chrome.test.transit.testhtmls.NavigatePageStations;
 import org.chromium.chrome.test.util.browser.signin.SigninTestRule;
@@ -90,14 +98,12 @@ import org.chromium.components.feature_engagement.Tracker;
 import org.chromium.components.policy.test.annotations.Policies;
 import org.chromium.components.policy.test.annotations.Policies.Add;
 import org.chromium.components.search_engines.SearchEngineChoiceService;
-import org.chromium.components.signin.SigninFeatures;
 import org.chromium.components.signin.test.util.TestAccounts;
 import org.chromium.components.variations.SyntheticTrialAnnotationMode;
 import org.chromium.content_public.browser.test.NativeLibraryTestUtils;
 import org.chromium.content_public.common.ContentUrlConstants;
 import org.chromium.net.test.EmbeddedTestServer;
 import org.chromium.ui.base.DeviceFormFactor;
-import org.chromium.ui.test.util.ViewUtils;
 
 /** Tests for {@link TabbedRootUiCoordinator}. */
 @RunWith(ChromeJUnit4ClassRunner.class)
@@ -195,8 +201,8 @@ public class TabbedRootUiCoordinatorTest {
 
     @Test
     @MediumTest
-    @EnableFeatures(SigninFeatures.SUPPORT_FORCED_SIGNIN_POLICY)
     @Add({@Policies.Item(key = "BrowserSignin", string = "2")})
+    @CommandLineFlags.Remove({ChromeSwitches.DISABLE_STARTUP_PROMOS})
     public void testForcedSignin() {
         mSigninTestRule.addAccountThenSigninAndEnableHistorySync(TestAccounts.ACCOUNT1);
 
@@ -204,23 +210,46 @@ public class TabbedRootUiCoordinatorTest {
         mPage = mActivityTestRule.startOnBlankPage();
         mTabbedRootUiCoordinator =
                 (TabbedRootUiCoordinator) mPage.getActivity().getRootUiCoordinatorForTesting();
-        ViewFinder.waitForNoView(withText(R.string.signin_fre_title_signin_forced_by_policy));
+        waitForNoView(withText(R.string.signin_fre_title_signin_forced_by_policy));
 
         // The fullscreen prompt should be displayed upon signout.
         mSigninTestRule.signOut();
-        ViewUtils.waitForVisibleView(withText(R.string.signin_fre_title_signin_forced_by_policy));
+        waitForView(withText(R.string.signin_fre_title_signin_forced_by_policy));
+    }
+
+    /**
+     * Regression test for crbug.com/561505435: the forced sign-in prompt must be displayed on
+     * sign-out even when the startup promo path is skipped.
+     */
+    @Test
+    @MediumTest
+    @Add({@Policies.Item(key = "BrowserSignin", string = "2")})
+    @CommandLineFlags.Add({ChromeSwitches.DISABLE_STARTUP_PROMOS})
+    public void testForcedSigninWhenStartupPromosDisabled() {
+        mSigninTestRule.addAccountThenSigninAndEnableHistorySync(TestAccounts.ACCOUNT1);
+
+        // The user is already signed in at first, so the fullscreen signin prompt is not displayed.
+        mPage = mActivityTestRule.startOnBlankPage();
+        mTabbedRootUiCoordinator =
+                (TabbedRootUiCoordinator) mPage.getActivity().getRootUiCoordinatorForTesting();
+        waitForNoView(withText(R.string.signin_fre_title_signin_forced_by_policy));
+
+        // The fullscreen prompt should be displayed upon signout, without waiting for the activity
+        // to be resumed again.
+        mSigninTestRule.signOut();
+        waitForView(withText(R.string.signin_fre_title_signin_forced_by_policy));
     }
 
     @Test
     @LargeTest
-    @EnableFeatures(SigninFeatures.SUPPORT_FORCED_SIGNIN_POLICY)
     @Add({@Policies.Item(key = "BrowserSignin", string = "2")})
+    @CommandLineFlags.Remove({ChromeSwitches.DISABLE_STARTUP_PROMOS})
     public void testForcedSigninWhenSigninNotAllowed() {
         mSigninTestRule.addAccountThenSigninAndEnableHistorySync(TestAccounts.ACCOUNT1);
 
         // The user is already signed in at first, so the fullscreen signin prompt is not displayed.
         mPage = mActivityTestRule.startOnBlankPage();
-        ViewFinder.waitForNoView(withText(R.string.signin_fre_title_signin_forced_by_policy));
+        waitForNoView(withText(R.string.signin_fre_title_signin_forced_by_policy));
 
         // Mock ExternalAuthUtils to simulate Google Play Services missing, making signin not
         // allowed.
@@ -301,7 +330,10 @@ public class TabbedRootUiCoordinatorTest {
 
     @Test
     @MediumTest
-    @CommandLineFlags.Remove({ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE})
+    @CommandLineFlags.Remove({
+        ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE,
+        ChromeSwitches.DISABLE_STARTUP_PROMOS
+    })
     @DisableFeatures(ChromeFeatureList.ANDROID_BOTTOM_BAR)
     public void testMaybeShowGlicPromo_WouldTrigger_ToolbarNotPinned() {
         mPage = mActivityTestRule.startOnBlankPage();
@@ -345,7 +377,10 @@ public class TabbedRootUiCoordinatorTest {
 
     @Test
     @MediumTest
-    @CommandLineFlags.Remove({ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE})
+    @CommandLineFlags.Remove({
+        ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE,
+        ChromeSwitches.DISABLE_STARTUP_PROMOS
+    })
     @DisableFeatures(ChromeFeatureList.ANDROID_BOTTOM_BAR)
     public void testMaybeShowGlicPromo_WouldTrigger_ToolbarPinned() {
         mPage = mActivityTestRule.startOnBlankPage();
@@ -390,7 +425,10 @@ public class TabbedRootUiCoordinatorTest {
 
     @Test
     @MediumTest
-    @CommandLineFlags.Remove({ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE})
+    @CommandLineFlags.Remove({
+        ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE,
+        ChromeSwitches.DISABLE_STARTUP_PROMOS
+    })
     @DisableFeatures(ChromeFeatureList.ANDROID_BOTTOM_BAR)
     public void testMaybeShowGlicPromo_WouldNotTrigger() {
         mPage = mActivityTestRule.startOnBlankPage();
@@ -434,7 +472,10 @@ public class TabbedRootUiCoordinatorTest {
 
     @Test
     @MediumTest
-    @CommandLineFlags.Remove({ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE})
+    @CommandLineFlags.Remove({
+        ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE,
+        ChromeSwitches.DISABLE_STARTUP_PROMOS
+    })
     @DisableFeatures(ChromeFeatureList.ANDROID_BOTTOM_BAR)
     public void testMaybeShowGlicPromo_DisabledByParam() {
         mPage = mActivityTestRule.startOnBlankPage();
@@ -479,7 +520,10 @@ public class TabbedRootUiCoordinatorTest {
 
     @Test
     @MediumTest
-    @CommandLineFlags.Remove({ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE})
+    @CommandLineFlags.Remove({
+        ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE,
+        ChromeSwitches.DISABLE_STARTUP_PROMOS
+    })
     @DisableFeatures(ChromeFeatureList.ANDROID_BOTTOM_BAR)
     public void testMaybeShowGlicPromo_GlicDisabledByFlags_ResetsPref() {
         mPage = mActivityTestRule.startOnBlankPage();
@@ -599,7 +643,97 @@ public class TabbedRootUiCoordinatorTest {
 
     @Test
     @MediumTest
+    @Restriction({DeviceFormFactor.ONLY_TABLET})
+    @EnableFeatures(ChromeFeatureList.ANDROID_VERTICAL_TABS)
+    public void testCanActivateTabLayoutToggleMenu_SwitchingInProgress() {
+        ChromeSharedPreferences.getInstance()
+                .writeBoolean(ChromePreferenceKeys.VERTICAL_TABS_ENABLED, false);
+
+        mPage = mActivityTestRule.startOnBlankPage();
+        mTabbedRootUiCoordinator =
+                (TabbedRootUiCoordinator) mPage.getActivity().getRootUiCoordinatorForTesting();
+
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    assertTrue(
+                            mTabbedRootUiCoordinator
+                                    .canActivateTabLayoutToggleMenu()
+                                    .getAsBoolean());
+
+                    // 1. Toggle ON: HT -> VT. Immediately after starting, switching is in progress.
+                    mTabbedRootUiCoordinator.toggleTabStrip();
+                    assertFalse(
+                            mTabbedRootUiCoordinator
+                                    .canActivateTabLayoutToggleMenu()
+                                    .getAsBoolean());
+                });
+
+        // Wait for the transition to Vertical Tabs to complete.
+        CriteriaHelper.pollUiThread(
+                () -> mTabbedRootUiCoordinator.canActivateTabLayoutToggleMenu().getAsBoolean());
+
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    // 2. Toggle OFF: VT -> HT. Immediately after starting, switching is in
+                    // progress.
+                    mTabbedRootUiCoordinator.toggleTabStrip();
+                    assertFalse(
+                            mTabbedRootUiCoordinator
+                                    .canActivateTabLayoutToggleMenu()
+                                    .getAsBoolean());
+                });
+
+        // Wait for the transition back to Horizontal Tabs to complete.
+        CriteriaHelper.pollUiThread(
+                () -> mTabbedRootUiCoordinator.canActivateTabLayoutToggleMenu().getAsBoolean());
+    }
+
+    @Test
+    @MediumTest
+    @Restriction({DeviceFormFactor.ONLY_TABLET})
+    @EnableFeatures(ChromeFeatureList.ANDROID_VERTICAL_TABS)
+    public void testCanActivateTabLayoutToggleMenu_NonForegroundActivity() {
+        ChromeSharedPreferences.getInstance()
+                .writeBoolean(ChromePreferenceKeys.VERTICAL_TABS_ENABLED, false);
+
+        mPage = mActivityTestRule.startOnBlankPage();
+        mTabbedRootUiCoordinator =
+                (TabbedRootUiCoordinator) mPage.getActivity().getRootUiCoordinatorForTesting();
+
+        Activity otherActivity = ThreadUtils.runOnUiThreadBlocking(Activity::new);
+        try {
+            ThreadUtils.runOnUiThreadBlocking(
+                    () -> {
+                        // Simulate another Activity in multi-window mode becoming the focused
+                        // foreground Activity.
+                        ApplicationStatus.onStateChangeForTesting(
+                                otherActivity, ActivityState.CREATED);
+                        ApplicationStatus.onStateChangeForTesting(
+                                otherActivity, ActivityState.RESUMED);
+
+                        // A non-foreground Activity should not set switching in progress when the
+                        // preference changes.
+                        mTabbedRootUiCoordinator.toggleTabStrip();
+                        assertTrue(
+                                mTabbedRootUiCoordinator
+                                        .canActivateTabLayoutToggleMenu()
+                                        .getAsBoolean());
+                    });
+        } finally {
+            ThreadUtils.runOnUiThreadBlocking(
+                    () -> {
+                        ApplicationStatus.onStateChangeForTesting(
+                                otherActivity, ActivityState.DESTROYED);
+                        ApplicationStatus.onStateChangeForTesting(
+                                mPage.getActivity(), ActivityState.RESUMED);
+                    });
+        }
+    }
+
+    @Test
+    @MediumTest
     @Restriction(DeviceFormFactor.TABLET_OR_DESKTOP)
+    @DisableIf.Device(DeviceFormFactor.DESKTOP) // TODO(https://crbug.com/568497446): Re-enable.
     @EnableFeatures({ChromeFeatureList.BOOKMARKS_BAR_NTP})
     public void testBookmarkBarMenuAction_StateChanges() {
         mPage = mActivityTestRule.startOnBlankPage();
@@ -733,6 +867,7 @@ public class TabbedRootUiCoordinatorTest {
     @Test
     @MediumTest
     @Restriction(DeviceFormFactor.TABLET_OR_DESKTOP)
+    @DisableIf.Device(DeviceFormFactor.DESKTOP) // TODO(https://crbug.com/568497446): Re-enable.
     @EnableFeatures({ChromeFeatureList.BOOKMARKS_BAR_NTP})
     public void testBookmarkBarMenuAction_IncompatibleActivity() {
         mPage = mActivityTestRule.startOnBlankPage();
@@ -817,6 +952,7 @@ public class TabbedRootUiCoordinatorTest {
     @MediumTest
     @EnableFeatures(ChromeFeatureList.BOOKMARKS_BAR_NTP)
     @Restriction(DeviceFormFactor.TABLET_OR_DESKTOP)
+    @DisableIf.Device(DeviceFormFactor.DESKTOP) // TODO(https://crbug.com/568497446): Re-enable.
     public void testBookmarkBarToggleKeyboardShortcut_V2() {
         mPage = mActivityTestRule.startOnBlankPage();
         mTabbedRootUiCoordinator =
@@ -886,6 +1022,7 @@ public class TabbedRootUiCoordinatorTest {
     @MediumTest
     @EnableFeatures(ChromeFeatureList.BOOKMARKS_BAR_NTP)
     @Restriction(DeviceFormFactor.TABLET_OR_DESKTOP)
+    @DisableIf.Device(DeviceFormFactor.DESKTOP) // TODO(https://crbug.com/568497446): Re-enable.
     public void testBookmarkBarVisibility_OnlyShowOnNtp() {
         mPage = mActivityTestRule.startOnBlankPage();
         mTabbedRootUiCoordinator =
@@ -918,42 +1055,54 @@ public class TabbedRootUiCoordinatorTest {
 
     @Test
     @MediumTest
-    @EnableFeatures(ChromeFeatureList.SEND_TAB_TO_SELF_EXTRA_ENTRY_POINTS)
-    public void testSendTabToSelfOmniboxIphOnStartup() {
-        doAnswer(
-                        invocation -> {
-                            invocation.<Callback<Boolean>>getArgument(0).onResult(true);
-                            return null;
-                        })
-                .when(mTracker)
-                .addOnInitializedCallback(any());
-        TrackerFactory.setTrackerForTests(mTracker);
+    public void testSendTabToSelfOmniboxIphOnNavigation() {
+        String url = mActivityTestRule.getTestServer().getURL(NavigatePageStations.PATH_ONE);
+        setUpSendTabToSelfOmniboxIph(url);
 
-        SendTabToSelfAndroidBridge.Natives bridgeMock =
-                mock(SendTabToSelfAndroidBridge.Natives.class);
-        SendTabToSelfAndroidBridgeJni.setInstanceForTesting(bridgeMock);
-        doReturn(true).when(bridgeMock).isModelReady(any());
-        doReturn(EntryPointDisplayReason.OFFER_FEATURE)
-                .when(bridgeMock)
-                .getEntryPointDisplayReason(any(), any());
+        mPage = mActivityTestRule.startOnBlankPage();
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    verify(mTracker).wouldTriggerHelpUi(FeatureConstants.SEND_TAB_TO_SELF_OMNIBOX);
+                    verify(mTracker, never())
+                            .shouldTriggerHelpUi(FeatureConstants.SEND_TAB_TO_SELF_OMNIBOX);
+                });
 
-        try {
-            mPage = mActivityTestRule.startOnTestServerUrl("/chrome/test/data/android/about.html");
-
-            ThreadUtils.runOnUiThreadBlocking(
-                    () -> {
-                        verify(mTracker)
-                                .shouldTriggerHelpUi(FeatureConstants.SEND_TAB_TO_SELF_OMNIBOX);
-                    });
-        } finally {
-            SendTabToSelfAndroidBridgeJni.setInstanceForTesting(null);
-        }
+        mPage = mPage.loadWebPageProgrammatically(url);
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    verify(mTracker).shouldTriggerHelpUi(FeatureConstants.SEND_TAB_TO_SELF_OMNIBOX);
+                });
     }
 
     @Test
     @MediumTest
-    @EnableFeatures(ChromeFeatureList.SEND_TAB_TO_SELF_EXTRA_ENTRY_POINTS)
-    public void testSendTabToSelfOmniboxIphOnStartup_notEligible() {
+    @DisableIf.Device(DeviceFormFactor.DESKTOP) // TODO(crbug.com/583352331): Re-enable.
+    public void testSendTabToSelfOmniboxIphOnTabSwitch() {
+        String url = mActivityTestRule.getTestServer().getURL(NavigatePageStations.PATH_ONE);
+        setUpSendTabToSelfOmniboxIph(url);
+
+        mPage = mActivityTestRule.startOnUrl(url);
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    verify(mTracker, never())
+                            .shouldTriggerHelpUi(FeatureConstants.SEND_TAB_TO_SELF_OMNIBOX);
+                });
+
+        RegularNewTabPageStation ntp = mPage.openNewTabFast();
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    verify(mTracker, never())
+                            .shouldTriggerHelpUi(FeatureConstants.SEND_TAB_TO_SELF_OMNIBOX);
+                });
+
+        mPage = ntp.openRegularTabSwitcher().selectTabAtIndex(0, WebPageStation.newBuilder());
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    verify(mTracker).shouldTriggerHelpUi(FeatureConstants.SEND_TAB_TO_SELF_OMNIBOX);
+                });
+    }
+
+    private void setUpSendTabToSelfOmniboxIph(String url) {
         doAnswer(
                         invocation -> {
                             invocation.<Callback<Boolean>>getArgument(0).onResult(true);
@@ -961,25 +1110,17 @@ public class TabbedRootUiCoordinatorTest {
                         })
                 .when(mTracker)
                 .addOnInitializedCallback(any());
+        doReturn(true).when(mTracker).wouldTriggerHelpUi(FeatureConstants.SEND_TAB_TO_SELF_OMNIBOX);
         TrackerFactory.setTrackerForTests(mTracker);
 
         SendTabToSelfAndroidBridge.Natives bridgeMock =
                 mock(SendTabToSelfAndroidBridge.Natives.class);
         SendTabToSelfAndroidBridgeJni.setInstanceForTesting(bridgeMock);
-        doReturn(true).when(bridgeMock).isModelReady(any());
-        doReturn(EntryPointDisplayReason.OFFER_SIGN_IN)
+        ResettersForTesting.register(
+                () -> SendTabToSelfAndroidBridgeJni.setInstanceForTesting(null));
+        doReturn(null).when(bridgeMock).getEntryPointDisplayReason(any(), any());
+        doReturn(EntryPointDisplayReason.OFFER_FEATURE)
                 .when(bridgeMock)
-                .getEntryPointDisplayReason(any(), any());
-        try {
-            mPage = mActivityTestRule.startOnTestServerUrl("/chrome/test/data/android/about.html");
-
-            ThreadUtils.runOnUiThreadBlocking(
-                    () -> {
-                        verify(mTracker, never())
-                                .shouldTriggerHelpUi(FeatureConstants.SEND_TAB_TO_SELF_OMNIBOX);
-                    });
-        } finally {
-            SendTabToSelfAndroidBridgeJni.setInstanceForTesting(null);
-        }
+                .getEntryPointDisplayReason(any(), eq(url));
     }
 }

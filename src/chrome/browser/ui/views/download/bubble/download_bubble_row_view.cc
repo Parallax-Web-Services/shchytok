@@ -245,7 +245,7 @@ void DownloadBubbleRowView::OnFileIconLoaded(gfx::Image icon) {
 }
 
 void DownloadBubbleRowView::SetFileIconAsIcon(bool is_default_icon) {
-  DCHECK(!file_icon_.IsEmpty());
+  CHECK(!file_icon_.IsEmpty(), base::NotFatalUntil::M162);
   has_default_icon_ = is_default_icon;
   SetIconFromImage(file_icon_);
 }
@@ -942,7 +942,16 @@ void DownloadBubbleRowView::UpdateStatusText() {
 
 bool DownloadBubbleRowView::AcceleratorPressed(
     const ui::Accelerator& accelerator) {
-  if (info_->model()->GetState() != download::DownloadItem::COMPLETE) {
+  if (info_->mode() != download::DownloadItemMode::kNormal ||
+      info_->model()->GetState() != download::DownloadItem::COMPLETE ||
+      !info_->model()->GetDownloadItem()) {
+    return false;
+  }
+
+  // `IsAbsolute()` is also false for empty paths, preventing
+  // `FileInfosToURIList()` from serializing an empty path as `file:///`.
+  const base::FilePath target_path = info_->model()->GetTargetFilePath();
+  if (!target_path.IsAbsolute()) {
     return false;
   }
 
@@ -955,15 +964,14 @@ bool DownloadBubbleRowView::AcceleratorPressed(
     ui::Accelerator registered_accelerator;
     if (browser_view &&
         browser_view->GetAccelerator(IDC_COPY, &registered_accelerator)) {
-      DCHECK(accelerator == registered_accelerator);
+      CHECK(accelerator == registered_accelerator, base::NotFatalUntil::M162);
     }
   }
 #endif
 
   ui::ScopedClipboardWriter scw(ui::ClipboardBuffer::kCopyPaste);
   std::string uri_list = ui::FileInfosToURIList(
-      {ui::FileInfo(info_->model()->GetTargetFilePath(),
-                    info_->model()->GetFileNameToReportUser())});
+      {ui::FileInfo(target_path, info_->model()->GetFileNameToReportUser())});
   scw.WriteFilenames(uri_list);
   return true;
 }

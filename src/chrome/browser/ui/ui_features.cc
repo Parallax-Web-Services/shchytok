@@ -17,21 +17,10 @@
 #include "extensions/buildflags/buildflags.h"
 #include "ui/base/ui_base_features.h"
 
-#if !BUILDFLAG(IS_ANDROID)
-namespace {
-
-bool IsProcessOverheadExperimentActive() {
-  return base::FeatureList::IsEnabled(
-      features::kWebUIToolbarProcessOverheadExperiment);
-}
-
-}  // namespace
-#endif  // !BUILDFLAG(IS_ANDROID)
-
 namespace features {
 
 // Enables the migration of browser commands to Action API.
-BASE_FEATURE(kUseActionsForBrowserCommands, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kUseActionsForBrowserCommands, base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Enables the use of WGC for the Eye Dropper screen capture.
 BASE_FEATURE(kAllowEyeDropperWGCScreenCapture,
@@ -42,14 +31,54 @@ BASE_FEATURE(kAllowEyeDropperWGCScreenCapture,
 #endif  // BUILDFLAG(IS_WIN)
 );
 
-BASE_FEATURE(kCompositorLoadingThrobber, base::FEATURE_DISABLED_BY_DEFAULT);
+// Controls the rollout of window-scoped, listener-style observation for
+// browser window UI. When enabled, consumers subscribe to window-scoped
+// features such as BrowserWindowThemeObserver and BrowserWindowZoomObserver
+// via Register*Callback() methods (returning base::CallbackListSubscription)
+// instead of inheriting legacy observer interfaces like ThemeServiceObserver,
+// ui::NativeThemeObserver and zoom::ZoomObserver directly.
+BASE_FEATURE(kBrowserWindowListenerObservation,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
+bool IsBrowserWindowListenerObservationEnabled() {
+  return base::FeatureList::IsEnabled(kBrowserWindowListenerObservation);
+}
 
-BASE_FEATURE(kCtrlTabMru, base::FEATURE_DISABLED_BY_DEFAULT);
+#if !BUILDFLAG(IS_ANDROID)
+// Splits the bookmark bar into three keyboard navigation areas. Tab stops only
+// at the first button of each area; Left/Right arrows move within the area. No
+// effect on macOS.
+BASE_FEATURE(kBookmarkBarAreaKeyboardNavigation,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+#endif  // !BUILDFLAG(IS_ANDROID)
+BASE_FEATURE(kCtrlTabMru, base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Skip the UI update coalescing delay when the favicon arrives after a
+// navigation. Kill switch for crbug.com/554464784.
+BASE_FEATURE(kFastFaviconDisplay, base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Enables showing the identity provider's account management page, privacy
+// policy and terms of service links in the FedCM modal permission dialog on
+// desktop. The links are shown in the disclosure container, so this also
+// enables the container UI, as if `kFedCmPermissionUiWithContainer` were
+// enabled.
+BASE_FEATURE(kFedCmIdpLinks, base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Enables the request permission UI with a container for the disclosure text
+// in the FedCM active mode modal dialog on desktop.
+BASE_FEATURE(kFedCmPermissionUiWithContainer,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Enables the Match Case (Aa) toggle button in the Find-in-Page bar.
+BASE_FEATURE(kFindInPageMatchCase, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kImportExportFlags, base::FEATURE_DISABLED_BY_DEFAULT);
 
-BASE_FEATURE(kInfoBarInlineLinks, base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kInfoBarQueuedCountPill, base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Enables jumping to the next/previous Find-in-Page match outside the current
+// visible viewport via dedicated Find bar buttons or Alt+Enter.
+BASE_FEATURE(kFindInPageSkipViewport, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Kill switch for crbug.com/559656985. When enabled, the press-and-hold Esc
 // timer also exits tab fullscreen (unless browser fullscreen is underneath)
@@ -61,7 +90,29 @@ BASE_FEATURE(kInfoBarInlineLinks, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kKeyboardLockHeldEscExitsTabFullscreen,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
+#if BUILDFLAG(IS_LINUX)
+// Gives browser windows of non-default profiles their own identity for the
+// desktop environment: the X11 WM_CLASS res_name and the Wayland app_id are set
+// to a per-profile desktop entry ID (e.g. "google-chrome-Profile_1"), so the
+// shell can match the windows to a per-profile .desktop file and icon. The
+// per-profile ID is only used when a desktop entry with that ID is installed,
+// so windows never end up without a matching .desktop file.
+BASE_FEATURE(kLinuxPerProfileAppId, base::FEATURE_DISABLED_BY_DEFAULT);
+#endif
+
 BASE_FEATURE(kTabStripDeclutter, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE_PARAM(bool,
+                   kTabStripDeclutterActiveTabCloseHideEnabled,
+                   &kTabStripDeclutter,
+                   true);
+BASE_FEATURE_PARAM(bool,
+                   kTabStripDeclutterInactiveTabCloseHideEnabled,
+                   &kTabStripDeclutter,
+                   true);
+BASE_FEATURE_PARAM(int,
+                   kTabStripDeclutterMaxTabWidthForCloseHide,
+                   &kTabStripDeclutter,
+                   100);
 BASE_FEATURE(kToolbarGlowUp, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE_PARAM(bool,
                    kToolbarGlowUpReloadEnabled,
@@ -79,13 +130,30 @@ BASE_FEATURE_PARAM(bool,
                    "bookmark",
                    true);
 BASE_FEATURE(kMenuSimplification, base::FEATURE_DISABLED_BY_DEFAULT);
-BASE_FEATURE(kTabGroupColorRefresh, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE_PARAM(bool,
+                   kMenuSimplificationGlicSearchAboveSaveAndPrint,
+                   &kMenuSimplification,
+                   false);
+BASE_FEATURE(kTabGroupColorRefresh, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kWebuiRefresh2026, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAppMenuGlowUp, base::FEATURE_DISABLED_BY_DEFAULT);
 // Enables the redesigned Settings 2026 refresh features and search UX.
 BASE_FEATURE(kSettingsRefresh2026, base::FEATURE_DISABLED_BY_DEFAULT);
-// Enables search in the app Chrome menu.
+// Enables the new chrome://settings search: the native (C++) search backend
+// and the search WebUI that consumes it. Only takes effect when
+// kSettingsRefresh2026 is also enabled.
+BASE_FEATURE(kSettingsSearch2026, base::FEATURE_DISABLED_BY_DEFAULT);
+// Enables search in the app Chrome menu. Only takes effect when
+// kAppMenuGlowUp is also enabled, since the search bar is part of the
+// action-based app menu.
 BASE_FEATURE(kChroMenuSearch, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE_PARAM(std::string,
+                   kChroMenuSearchQuery,
+                   &kChroMenuSearch,
+                   "query",
+                   "");
+// Enables the redesigned History page refresh features.
+BASE_FEATURE(kHistoryPageRefresh, base::FEATURE_DISABLED_BY_DEFAULT);
 
 bool IsTabStripDeclutterEnabled() {
   return base::FeatureList::IsEnabled(kDesktopGlowUp) ||
@@ -130,6 +198,17 @@ bool IsSettingsRefresh2026Enabled() {
          base::FeatureList::IsEnabled(kSettingsRefresh2026);
 }
 
+bool IsSettingsSearch2026Enabled() {
+  return IsSettingsRefresh2026Enabled() &&
+         base::FeatureList::IsEnabled(kSettingsSearch2026);
+}
+
+bool IsHistoryPageRefreshEnabled() {
+  return (base::FeatureList::IsEnabled(kDesktopGlowUp) ||
+          base::FeatureList::IsEnabled(kWebuiRefresh2026)) &&
+         base::FeatureList::IsEnabled(kHistoryPageRefresh);
+}
+
 bool ShouldUseActionsForBrowserCommands() {
   return base::FeatureList::IsEnabled(kUseActionsForBrowserCommands) ||
          base::FeatureList::IsEnabled(kAppMenuGlowUp);
@@ -137,9 +216,9 @@ bool ShouldUseActionsForBrowserCommands() {
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 BASE_FEATURE(kDseIntegrity, base::FEATURE_ENABLED_BY_DEFAULT);
-// Enables the feature to remove the last confirmation dialog when relaunching
-// to update Chrome.
-BASE_FEATURE(kFewerUpdateConfirmations, base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Enables the dialog shown when user feedback is disabled.
+BASE_FEATURE(kFeedbackDisabledDialog, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kLegacySearchIntegrityCheck, base::FEATURE_DISABLED_BY_DEFAULT);
 #endif
@@ -150,7 +229,7 @@ BASE_FEATURE(kExtensionsCollapseMainMenu, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // When enabled, newly installed extensions are pinned to the toolbar by
 // default.
-BASE_FEATURE(kExtensionsPinnedByDefault, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kExtensionsPinnedByDefault, base::FEATURE_ENABLED_BY_DEFAULT);
 
 #endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 
@@ -198,7 +277,6 @@ BASE_FEATURE_PARAM(int,
                    0);
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
 
-
 // Preloads a WebContents with a Top Chrome WebUI on BrowserView initialization,
 // so that it can be shown instantly at a later time when necessary.
 BASE_FEATURE(kPreloadTopChromeWebUI, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -206,6 +284,12 @@ BASE_FEATURE(kPreloadTopChromeWebUI, base::FEATURE_ENABLED_BY_DEFAULT);
 // An experiment to reduce the number of navigations when preloading WebUIs.
 BASE_FEATURE(kPreloadTopChromeWebUILessNavigations,
              base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Hides the preloaded WebContents once its page is ready to show. A visible
+// preload keeps the shared top-chrome renderer at foreground priority, so that
+// renderer never backgrounds or purges memory while every WebUI is hidden.
+BASE_FEATURE(kPreloadTopChromeWebUIHideWhenReady,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Enables exiting browser fullscreen (users putting the browser itself into the
 // fullscreen mode via the browser UI or shortcuts) with press-and-hold Esc.
@@ -217,11 +301,14 @@ BASE_FEATURE(kPressAndHoldEscToExitBrowserFullscreen,
 BASE_FEATURE(kProcessIsolationSettings, base::FEATURE_DISABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_WIN)
 
-BASE_FEATURE(kRealboxVirtualFocusNavigation, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kLensOverlayVirtualFocusNavigation,
              base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kOmniboxEverywhereVirtualFocusNavigation,
              base::FEATURE_ENABLED_BY_DEFAULT);
+
+// If enabled, use desktop widget to show the omnibox popup.
+BASE_FEATURE(kOmniboxPopupDesktopWidget, base::FEATURE_DISABLED_BY_DEFAULT);
+
 BASE_FEATURE(kWebuiBrowserVirtualFocusNavigation,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -261,13 +348,6 @@ BASE_FEATURE(kCollapseTabGroupDuringDrag, base::FEATURE_ENABLED_BY_DEFAULT);
 
 #if !BUILDFLAG(IS_ANDROID)
 BASE_FEATURE(kNewTabButtonContextMenu, base::FEATURE_ENABLED_BY_DEFAULT);
-
-BASE_FEATURE(kTabGroupHoverCards, base::FEATURE_ENABLED_BY_DEFAULT);
-
-bool IsTabGroupHoverCardsEnabled() {
-  return base::FeatureList::IsEnabled(kTabGroupHoverCards);
-}
-
 #endif  // !BUILDFLAG(IS_ANDROID)
 
 // Enables preview images in tab-hover cards.
@@ -293,32 +373,6 @@ BASE_FEATURE(kPasswordSaveUpdateDropdownMenuExperiment,
              base::FEATURE_DISABLED_BY_DEFAULT);
 #endif
 
-BASE_FEATURE(kSidePanelFlyoverAnimation,
-#if BUILDFLAG(IS_MAC)
-             base::FEATURE_DISABLED_BY_DEFAULT
-#else
-             base::FEATURE_ENABLED_BY_DEFAULT
-#endif
-);
-
-bool UseSidePanelFlyoverAnimation() {
-  return base::FeatureList::IsEnabled(kSidePanelFlyoverAnimation);
-}
-
-BASE_FEATURE_PARAM(int,
-                   kSidePanelFlyoverDurationMs,
-                   &kSidePanelFlyoverAnimation,
-                   "flyover_animation_duration_ms",
-                   350);
-
-BASE_FEATURE(kUseDefaultDeadlineWhenAnimatingBounds,
-#if BUILDFLAG(IS_MAC) && defined(ARCH_CPU_ARM64)
-             base::FEATURE_ENABLED_BY_DEFAULT
-#else
-             base::FEATURE_DISABLED_BY_DEFAULT
-#endif
-);
-
 // Enables the management notice in the NTP footer if the custom policies are
 // set. This acts as a kill switch for "EnterpriseCustomLabelForBrowser" and
 // "EnterpriseLogoUrlForBrowser".
@@ -330,23 +384,22 @@ BASE_FEATURE(kNTPFooterBadgingPolicies, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kEnterpriseManagementDisclaimerUsesCustomLabel,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
-BASE_FEATURE(kEnterpriseReleaseNotes, base::FEATURE_DISABLED_BY_DEFAULT);
-
 BASE_FEATURE(kManagedProfileRequiredInterstitial,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kMigrateManagementPageToWebUIOnMobile,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
-
 #if BUILDFLAG(IS_MAC)
 BASE_FEATURE(kViewsJSAppModalDialog, base::FEATURE_DISABLED_BY_DEFAULT);
 #endif
 
-BASE_FEATURE(kPageSpecificDataDialogRelatedInstalledAppsSection,
-             base::FEATURE_ENABLED_BY_DEFAULT);
+#if BUILDFLAG(IS_MAC)
+BASE_FEATURE(kMacDeferInputContextUntilFirstPaint,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+#endif
 
-BASE_FEATURE(kEnableManagementPromotionBanner,
+BASE_FEATURE(kPageSpecificDataDialogRelatedInstalledAppsSection,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kLensOverlayHomeworkPageActionFocusOptimization,
@@ -360,7 +413,7 @@ BASE_FEATURE(kPageActionAnchoredMessageActiveTabOnly,
 
 BASE_FEATURE(kAiModePageActionOptimization, base::FEATURE_DISABLED_BY_DEFAULT);
 
-BASE_FEATURE(kPageActionsPrioritySelector, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kPageActionsPrioritySelector, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kPageActionsPrioritySelectorProductMessagingController,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -373,9 +426,6 @@ bool IsPageActionsElevatedToolbarEnabled() {
 BASE_FEATURE(kByDateHistoryInSidePanel, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kTabsFromOtherDevicesSidePanel, base::FEATURE_DISABLED_BY_DEFAULT);
-
-BASE_FEATURE(kTabsFromOtherDevicesSidePanelPinnedByDefault,
-             base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kNonMilestoneUpdateToast, base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -396,98 +446,91 @@ BASE_FEATURE_PARAM(bool,
 
 BASE_FEATURE(kWebUIAvatarButton, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kWebUIMediaButton, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kWebUIGlicButton, base::FEATURE_DISABLED_BY_DEFAULT);
 
 bool IsWebUIReloadButtonEnabled() {
-  return !IsProcessOverheadExperimentActive() &&
-         base::FeatureList::IsEnabled(features::kInitialWebUI) &&
+  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
           base::FeatureList::IsEnabled(features::kWebUIReloadButton));
 }
 
 bool IsWebUIHomeButtonEnabled() {
-  return !IsProcessOverheadExperimentActive() &&
-         base::FeatureList::IsEnabled(features::kInitialWebUI) &&
+  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
           base::FeatureList::IsEnabled(features::kWebUIHomeButton));
 }
 
 bool IsWebUIBatterySaverButtonEnabled() {
-  return !IsProcessOverheadExperimentActive() &&
-         base::FeatureList::IsEnabled(features::kInitialWebUI) &&
+  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
           base::FeatureList::IsEnabled(features::kWebUIBatterySaverButton));
 }
 
 bool IsWebUIAppMenuButtonEnabled() {
-  return !IsProcessOverheadExperimentActive() &&
-         base::FeatureList::IsEnabled(features::kInitialWebUI) &&
+  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
           base::FeatureList::IsEnabled(features::kWebUIAppMenuButton));
 }
 
 bool IsWebUIBackForwardButtonEnabled() {
-  return !IsProcessOverheadExperimentActive() &&
-         base::FeatureList::IsEnabled(features::kInitialWebUI) &&
+  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
           base::FeatureList::IsEnabled(features::kWebUIBackForwardButton));
 }
 
 bool IsWebUIPinnedToolbarActionsEnabled() {
-  return !IsProcessOverheadExperimentActive() &&
-         base::FeatureList::IsEnabled(features::kInitialWebUI) &&
+  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
           base::FeatureList::IsEnabled(features::kWebUIPinnedToolbarActions));
 }
 
 bool IsWebUIExtensionsContainerEnabled() {
-  return !IsProcessOverheadExperimentActive() &&
-         base::FeatureList::IsEnabled(features::kInitialWebUI) &&
+  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
           base::FeatureList::IsEnabled(features::kWebUIExtensionsContainer));
 }
 
 bool IsWebUISplitTabsButtonEnabled() {
-  return !IsProcessOverheadExperimentActive() &&
-         base::FeatureList::IsEnabled(features::kInitialWebUI) &&
+  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
           base::FeatureList::IsEnabled(features::kWebUISplitTabsButton));
 }
 
 bool IsWebUIAvatarButtonEnabled() {
-  return !IsProcessOverheadExperimentActive() &&
-         base::FeatureList::IsEnabled(features::kInitialWebUI) &&
+  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
           base::FeatureList::IsEnabled(features::kWebUIAvatarButton));
 }
 
 bool IsWebUIMediaButtonEnabled() {
-  return !IsProcessOverheadExperimentActive() &&
-         base::FeatureList::IsEnabled(features::kInitialWebUI) &&
+  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
           base::FeatureList::IsEnabled(features::kWebUIMediaButton));
 }
 
+bool IsWebUIGlicButtonEnabled() {
+  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
+         (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
+          base::FeatureList::IsEnabled(features::kWebUIGlicButton));
+}
+
 bool IsWebUIPerformanceInterventionButtonEnabled() {
-  return !IsProcessOverheadExperimentActive() &&
-         base::FeatureList::IsEnabled(features::kInitialWebUI) &&
+  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
           base::FeatureList::IsEnabled(
               features::kWebUIPerformanceInterventionButton));
 }
 
 bool IsWebUILocationBarEnabled() {
-  return !IsProcessOverheadExperimentActive() &&
-         base::FeatureList::IsEnabled(features::kInitialWebUI) &&
+  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
           base::FeatureList::IsEnabled(features::kWebUILocationBar));
 }
 
 bool IsWebUIToolbarEnabled() {
-  // Checking IsProcessOverheadExperimentActive() and features::kInitialWebUI
-  // first is a minor optimization, since all other methods return false, if the
-  // first is enabled or the second is disabled.
-  return !IsProcessOverheadExperimentActive() &&
-         base::FeatureList::IsEnabled(features::kInitialWebUI) &&
+  // Checking features::kInitialWebUI first is a minor optimization, since all
+  // other methods return false if it is disabled.
+  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
          (IsWebUIReloadButtonEnabled() || IsWebUISplitTabsButtonEnabled() ||
           IsWebUIHomeButtonEnabled() || IsWebUILocationBarEnabled() ||
           IsWebUIBackForwardButtonEnabled() ||
@@ -495,13 +538,13 @@ bool IsWebUIToolbarEnabled() {
           IsWebUIExtensionsContainerEnabled() || IsWebUIAvatarButtonEnabled() ||
           IsWebUIMediaButtonEnabled() || IsWebUIAppMenuButtonEnabled() ||
           IsWebUIBatterySaverButtonEnabled() ||
-          IsWebUIPerformanceInterventionButtonEnabled());
+          IsWebUIPerformanceInterventionButtonEnabled() ||
+          IsWebUIGlicButtonEnabled());
 }
 
 bool IsWebUIToolbarFullyEnabled() {
   // The first block is an optimization, and is not needed for correctness.
   return (base::FeatureList::IsEnabled(features::kWebUIToolbar) &&
-          !IsProcessOverheadExperimentActive() &&
           base::FeatureList::IsEnabled(features::kInitialWebUI)) ||
          (IsWebUIReloadButtonEnabled() && IsWebUISplitTabsButtonEnabled() &&
           IsWebUIHomeButtonEnabled() && IsWebUILocationBarEnabled() &&
@@ -510,7 +553,8 @@ bool IsWebUIToolbarFullyEnabled() {
           IsWebUIExtensionsContainerEnabled() && IsWebUIAvatarButtonEnabled() &&
           IsWebUIMediaButtonEnabled() && IsWebUIAppMenuButtonEnabled() &&
           IsWebUIBatterySaverButtonEnabled() &&
-          IsWebUIPerformanceInterventionButtonEnabled());
+          IsWebUIPerformanceInterventionButtonEnabled() &&
+          IsWebUIGlicButtonEnabled());
 }
 #endif  // !BUILDFLAG(IS_ANDROID)
 
@@ -528,6 +572,7 @@ bool IsAndroidAnimatedProgressBarInBrowserEnabled() {
 // cannot be put into production in its current state. Do not enable.
 // crbug.com/502801064
 BASE_FEATURE(kAiOverlayDialog, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kAiOverlayDialogDev, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE_PARAM(std::string,
                    kAiOverlayDialogApiKey,
                    &kAiOverlayDialog,
@@ -539,14 +584,19 @@ BASE_FEATURE_PARAM(std::string,
                    "mock_json_path",
                    "");
 BASE_FEATURE_PARAM(bool,
-                   kAiOverlayDialogUsesActor,
-                   &kAiOverlayDialog,
-                   "ai_overlay_dialog_uses_actor",
-                   false);
-BASE_FEATURE_PARAM(bool,
                    kAiOverlayDialogUseMes,
                    &kAiOverlayDialog,
                    "use_mes",
+                   false);
+BASE_FEATURE_PARAM(bool,
+                   kAiOverlayDialogPageTools,
+                   &kAiOverlayDialog,
+                   "enable_page_tools",
+                   true);
+BASE_FEATURE_PARAM(bool,
+                   kAiOverlayDialogNext,
+                   &kAiOverlayDialog,
+                   "enable_next",
                    false);
 BASE_FEATURE(kAiOverlayDisableNavigationContext,
              base::FEATURE_DISABLED_BY_DEFAULT);
@@ -554,6 +604,13 @@ BASE_FEATURE(kAiOverlayDisableNavigationContext,
 BASE_FEATURE(kTabGroupsFocusing, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE_PARAM(bool, kTabGroupsFocusFreezing, &kTabGroupsFocusing, true);
+
+BASE_FEATURE_PARAM(int, kTabGroupsFocusingIphMinTabs, &kTabGroupsFocusing, 10);
+
+BASE_FEATURE_PARAM(base::TimeDelta,
+                   kTabGroupsFocusingIphPromoDelay,
+                   &kTabGroupsFocusing,
+                   base::Seconds(3));
 
 bool IsTabGroupsFocusFreezingEnabled() {
   return base::FeatureList::IsEnabled(kTabGroupsFocusing) &&
@@ -566,6 +623,10 @@ bool IsTabGroupRibbonEnabled() {
   return base::FeatureList::IsEnabled(kTabGroupsFocusing) &&
          base::FeatureList::IsEnabled(kTabGroupRibbon);
 }
+
+BASE_FEATURE(kNonGroupFocus, base::FEATURE_DISABLED_BY_DEFAULT);
+
+BASE_FEATURE_PARAM(int, kNonGroupFocusIphMinTabs, &kNonGroupFocus, 3);
 
 BASE_FEATURE(kOmniboxResizingPrioritization, base::FEATURE_ENABLED_BY_DEFAULT);
 

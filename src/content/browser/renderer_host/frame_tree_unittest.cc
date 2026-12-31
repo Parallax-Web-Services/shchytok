@@ -9,6 +9,7 @@
 #include "base/run_loop.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/stringprintf.h"
+#include "build/build_config.h"
 #include "content/browser/renderer_host/navigator.h"
 #include "content/browser/renderer_host/render_frame_host_factory.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
@@ -545,8 +546,8 @@ TEST_F(FrameTreeTest, FindFrames) {
   EXPECT_EQ(nullptr, frame_tree.FindByName("no such frame"));
 }
 
-// Check that PreviousSibling() and NextSibling() are retrieved correctly.
-TEST_F(FrameTreeTest, GetSibling) {
+// Check that PreviousSibling() is retrieved correctly.
+TEST_F(FrameTreeTest, PreviousSibling) {
   main_test_rfh()->InitializeRenderFrameIfNeeded();
 
   constexpr auto kOwnerType = blink::FrameOwnerElementType::kIframe;
@@ -602,13 +603,6 @@ TEST_F(FrameTreeTest, GetSibling) {
   EXPECT_EQ(child0, child1->current_frame_host()->PreviousSibling());
   EXPECT_EQ(child1, child2->current_frame_host()->PreviousSibling());
   EXPECT_EQ(nullptr, grandchild->current_frame_host()->PreviousSibling());
-
-  // Test NextSibling().
-  EXPECT_EQ(nullptr, root->current_frame_host()->NextSibling());
-  EXPECT_EQ(child1, child0->current_frame_host()->NextSibling());
-  EXPECT_EQ(child2, child1->current_frame_host()->NextSibling());
-  EXPECT_EQ(nullptr, child2->current_frame_host()->NextSibling());
-  EXPECT_EQ(nullptr, grandchild->current_frame_host()->NextSibling());
 }
 
 // Do some simple manipulations of the frame tree, making sure that
@@ -702,7 +696,14 @@ TEST_F(FrameTreeTest, ObserverWalksTreeAfterCrash) {
 
 // Ensure that frames are not added to the tree, if the process passed in
 // is different than the process of the parent node.
-TEST_F(FrameTreeTest, FailAddFrameWithWrongProcessId) {
+// TODO(crbug.com/593128967): Flaky death test on Android.
+#if BUILDFLAG(IS_ANDROID)
+#define MAYBE_FailAddFrameWithWrongProcessId \
+  DISABLED_FailAddFrameWithWrongProcessId
+#else
+#define MAYBE_FailAddFrameWithWrongProcessId FailAddFrameWithWrongProcessId
+#endif
+TEST_F(FrameTreeTest, MAYBE_FailAddFrameWithWrongProcessId) {
   contents()->NavigateAndCommit(GURL("http://www.google.com"));
   FrameTree& frame_tree = contents()->GetPrimaryFrameTree();
   FrameTreeNode* root = frame_tree.root();

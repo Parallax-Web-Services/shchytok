@@ -7,7 +7,6 @@ package org.chromium.chrome.browser.printing;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-import android.app.Activity;
 import android.os.Build.VERSION_CODES;
 import android.os.CancellationSignal;
 import android.os.ParcelFileDescriptor;
@@ -30,9 +29,9 @@ import org.mockito.Mockito;
 
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.test.util.CallbackHelper;
-import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.Feature;
+import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.base.test.util.MinAndroidSdkLevel;
 import org.chromium.base.test.util.TestFileUtil;
@@ -41,7 +40,6 @@ import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.ChromeTabbedActivity;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
-import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabHidingType;
 import org.chromium.chrome.browser.tabmodel.TabClosureParams;
@@ -83,7 +81,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Chromium failing to generate a PDF.
  */
 @RunWith(ChromeJUnit4ClassRunner.class)
-@CommandLineFlags.Add({ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE})
 public class PrintingControllerTest {
     @Rule
     public final FreshCtaTransitTestRule mActivityTestRule =
@@ -417,7 +414,7 @@ public class PrintingControllerTest {
     @Test
     @SmallTest
     @Feature({"Printing"})
-    public void testGetFileDescriptorAfterFinish() throws Exception {
+    public void testFileDescriptorIsDetachedOnWrite() throws Exception {
         WebPageStation page = mActivityTestRule.startOnUrl(URL);
         final PrintingControllerImpl controller = createControllerOnUiThread();
 
@@ -426,22 +423,31 @@ public class PrintingControllerTest {
         try (TemporaryFileHandler handler = new TemporaryFileHandler()) {
             ThreadUtils.runOnUiThreadBlocking(
                     () -> {
-                        Assert.assertNull(controller.getParcelFileDescriptor());
+                        ParcelFileDescriptor pfd = handler.getFileDescriptor();
+                        Assert.assertTrue(pfd.getFd() >= 0);
                         controller.onStart();
 
-                        // Simulate onWrite to set the file descriptor
+                        // onLayout() must run first: it is what supplies the DPI and
+                        // media size that onWrite() forwards to native.
+                        controller.onLayout(
+                                null,
+                                createPlaceholderPrintAttributes(),
+                                new CancellationSignal(),
+                                new LayoutResultCallbackWrapperMock(),
+                                null);
+
+                        // Simulate onWrite: destination FD is detached and passed directly to JNI.
                         controller.onWrite(
                                 new PageRange[] {PageRange.ALL_PAGES},
-                                handler.getFileDescriptor(),
+                                pfd,
                                 new CancellationSignal(),
                                 new WriteResultCallbackWrapperMock());
 
-                        // Check that it is now a valid FD (non-null ParcelFileDescriptor)
-                        Assert.assertNotNull(controller.getParcelFileDescriptor());
+                        // Verify that the file descriptor has been detached by onWrite:
+                        // ParcelFileDescriptor#getFd() throws once ownership was given away.
+                        Assert.assertThrows(IllegalStateException.class, pfd::getFd);
 
                         controller.onFinish();
-                        // Verify it goes back to invalid after finish
-                        Assert.assertNull(controller.getParcelFileDescriptor());
                     });
         }
     }
@@ -489,6 +495,7 @@ public class PrintingControllerTest {
     @Test
     @SmallTest
     @Feature({"Printing"})
+    @DisableFeatures(ChromeFeatureList.ANDROID_DESKTOP_WEB_UI_HISTORY)
     public void testDisallowPrintOnNativePage() {
         mActivityTestRule.startOnBlankPage();
         mActivityTestRule.loadUrl(UrlConstants.HISTORY_URL);
@@ -918,54 +925,51 @@ public class PrintingControllerTest {
     }
 
     /**
-     * Test to verify that if the Activity is finishing, calling startPendingPrint() will
-     * immediately invoke the pending print callback and not start printing.
+     * Test to verify that sequential print jobs do not leak state (pages, callbacks, finished flag)
+     * across jobs.
      */
     @Test
     @SmallTest
     @Feature({"Printing"})
-    public void testStartPendingPrintWhenActivityIsFinishing() throws Throwable {
+    public void testSequentialPrintJobsDoNotLeakState() throws Throwable {
         WebPageStation page = mActivityTestRule.startOnUrl(URL);
         Tab tab = page.getTab();
         WindowAndroid window = tab.getWindowAndroid();
-        Activity activity = window.getActivity().get();
-        Assert.assertNotNull(activity);
 
-        PrintManagerDelegate failIfCalledPrintManager =
+        PrintManagerDelegate successfulPrintManager =
                 new PrintManagerDelegate() {
                     @Override
                     public boolean print(
                             String printJobName,
                             PrintDocumentAdapter documentAdapter,
                             @Nullable PrintAttributes attributes) {
-                        Assert.fail("print() must not be called for a finishing Activity.");
-                        return false;
+                        return true;
                     }
                 };
-
-        Runnable mockCallback = Mockito.mock(Runnable.class);
 
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     PrintingControllerImpl printingController =
                             (PrintingControllerImpl) PrintingControllerImpl.getInstance(window);
-                    printingController.setPendingPrint(
-                            new TabPrinter(tab), failIfCalledPrintManager, -1, -1);
-                    printingController.setPendingPrintCallback(mockCallback);
+                    // Start first job.
+                    printingController.startPrint(new TabPrinter(tab), successfulPrintManager);
+                    Assert.assertTrue(printingController.isBusy());
+                    Assert.assertFalse(printingController.hasPrintingFinished());
 
-                    activity.finish();
-                    Assert.assertTrue(activity.isFinishing());
-
-                    printingController.startPendingPrint();
-
-                    // The callback should have been invoked immediately because the Activity is
-                    // finishing.
-                    Mockito.verify(mockCallback, Mockito.times(1)).run();
+                    // Simulate completion of first job.
+                    printingController.onStart();
+                    printingController.onFinish();
                     Assert.assertFalse(printingController.isBusy());
                     Assert.assertTrue(printingController.hasPrintingFinished());
 
+                    // Start second job.
+                    printingController.startPrint(new TabPrinter(tab), successfulPrintManager);
+                    Assert.assertTrue(printingController.isBusy());
+                    // Verify that finished flag from job 1 does not leak into job 2.
+                    Assert.assertFalse(printingController.hasPrintingFinished());
+
                     // Cleanup
-                    printingController.onActivityDestroyed();
+                    printingController.onFinish();
                 });
     }
 

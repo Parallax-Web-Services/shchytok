@@ -33,6 +33,7 @@
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/mojom/dialog_button.mojom.h"
 #include "ui/base/mojom/ui_base_types.mojom-shared.h"
+#include "ui/views/bubble/bubble_dialog_delegate_view.h"
 #include "ui/views/bubble/bubble_dialog_model_host.h"
 #include "ui/views/view.h"
 #include "ui/views/view_class_properties.h"
@@ -160,12 +161,18 @@ void ShowSimpleInstallDialogForWebApps(
   views::Widget* simple_dialog_widget =
       constrained_window::ShowWebModalDialogViews(dialog.release(),
                                                   web_contents);
+  if (!delegate_weak_ptr) {
+    return;
+  }
   if (IsWidgetCurrentSizeSmallerThanPreferredSize(simple_dialog_widget,
                                                   kSimpleMaxShrinkage)) {
     delegate_weak_ptr->CloseDialogAsIgnored();
     return;
   }
   delegate_weak_ptr->OnWidgetShownStartTracking(simple_dialog_widget);
+  if (!delegate_weak_ptr) {
+    return;
+  }
 
   base::RecordAction(base::UserMetricsAction("WebAppInstallShown"));
   InstallDialogTestResponse auto_response =

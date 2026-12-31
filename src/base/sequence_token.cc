@@ -4,6 +4,8 @@
 
 #include "base/sequence_token.h"
 
+#include <cstdint>
+
 #include "base/atomic_sequence_num.h"
 #include "base/check.h"
 
@@ -12,9 +14,9 @@ namespace internal {
 
 namespace {
 
-base::AtomicSequenceNumber g_sequence_token_generator;
+base::AtomicSequenceNumberT<int64_t> g_sequence_token_generator;
 
-base::AtomicSequenceNumber g_task_token_generator;
+base::AtomicSequenceNumberT<int64_t> g_task_token_generator;
 
 constinit thread_local SequenceToken current_sequence_token;
 constinit thread_local TaskToken current_task_token;
@@ -22,18 +24,6 @@ constinit thread_local bool current_task_is_thread_bound = true;
 constinit thread_local bool current_task_is_running_synchronously = false;
 
 }  // namespace
-
-bool SequenceToken::operator==(const SequenceToken& other) const {
-  return token_ == other.token_ && IsValid();
-}
-
-bool SequenceToken::IsValid() const {
-  return token_ != kInvalidSequenceToken;
-}
-
-int SequenceToken::ToInternalValue() const {
-  return token_;
-}
 
 SequenceToken SequenceToken::Create() {
   return SequenceToken(g_sequence_token_generator.GetNext());
@@ -50,18 +40,6 @@ SequenceToken SequenceToken::GetForCurrentThread() {
 void SequenceToken::SetForCurrentThread() {
   CHECK(!current_sequence_token.IsValid());
   current_sequence_token = *this;
-}
-
-bool TaskToken::operator==(const TaskToken& other) const {
-  return token_ == other.token_ && IsValid();
-}
-
-bool TaskToken::operator!=(const TaskToken& other) const {
-  return !(*this == other);
-}
-
-bool TaskToken::IsValid() const {
-  return token_ != kInvalidTaskToken;
 }
 
 TaskToken TaskToken::Create() {

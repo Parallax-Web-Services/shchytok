@@ -25,6 +25,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "components/services/storage/public/cpp/quota_client_callback_wrapper.h"
+#include "content/browser/devtools/service_worker_devtools_manager.h"
 #include "content/browser/log_console_message.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/browser/service_worker/service_worker_client.h"
@@ -561,7 +562,8 @@ void ServiceWorkerContextCore::RegisterServiceWorker(
         outside_fetch_client_settings_object,
     RegistrationCallback callback,
     const GlobalRenderFrameHostId& requesting_frame_id,
-    const PolicyContainerPolicies& policy_container_policies) {
+    const PolicyContainerPolicies& policy_container_policies,
+    const blink::mojom::AncestorFrameType ancestor_frame_type) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
   std::string error_message;
   if (!IsValidRegisterRequest(script_url, options.scope, key, &error_message)) {
@@ -570,12 +572,6 @@ void ServiceWorkerContextCore::RegisterServiceWorker(
         blink::mojom::kInvalidServiceWorkerRegistrationId);
     return;
   }
-
-  auto* render_frame_host = RenderFrameHostImpl::FromID(requesting_frame_id);
-  const blink::mojom::AncestorFrameType ancestor_frame_type =
-      render_frame_host && render_frame_host->IsNestedWithinFencedFrame()
-          ? blink::mojom::AncestorFrameType::kFencedFrame
-          : blink::mojom::AncestorFrameType::kNormalFrame;
 
   was_service_worker_registered_ = true;
   job_coordinator_->Register(
@@ -1189,8 +1185,15 @@ void ServiceWorkerContextCore::NotifyAllRegistrationsDeletedForStorageKey(
 }
 
 void ServiceWorkerContextCore::OnStorageWiped() {
+  // Version IDs restart from 0 in the wiped storage, while `wrapper_` stays the
+  // same. Drop the DevTools agent hosts of the old versions, which are keyed by
+  // `wrapper_` and version ID, before any new version can reuse their IDs.
+  ServiceWorkerDevToolsManager::GetInstance()->StorageWiped(wrapper_);
   observer_list_->Notify(FROM_HERE,
                          &ServiceWorkerContextCoreObserver::OnStorageWiped);
+  for (auto& observer : sync_observer_list_->observers) {
+    observer.OnStorageWipedSync(wrapper_);
+  }
 }
 
 void ServiceWorkerContextCore::OnMainScriptResponseSet(
@@ -1510,7 +1513,6 @@ ScopedServiceWorkerClient::CommitResponseAndRelease(
   return std::make_tuple(std::move(container_info), std::move(controller));
 }
 
-#if !BUILDFLAG(IS_ANDROID)
 ServiceWorkerHidDelegateObserver*
 ServiceWorkerContextCore::hid_delegate_observer() {
   if (!hid_delegate_observer_) {
@@ -1524,7 +1526,6 @@ void ServiceWorkerContextCore::SetServiceWorkerHidDelegateObserverForTesting(
     std::unique_ptr<ServiceWorkerHidDelegateObserver> hid_delegate_observer) {
   hid_delegate_observer_ = std::move(hid_delegate_observer);
 }
-#endif  // !BUILDFLAG(IS_ANDROID)
 
 #if !BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_DESKTOP_ANDROID)
 ServiceWorkerUsbDelegateObserver*

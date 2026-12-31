@@ -13,8 +13,9 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "build/build_config.h"
-#include "components/optimization_guide/core/optimization_guide_switches.h"
 #include "components/optimization_guide/proto/models.pb.h"
+#include "url/gurl.h"
+#include "url/url_constants.h"
 
 namespace optimization_guide {
 
@@ -99,14 +100,12 @@ std::string_view GetStringNameForOptimizationTarget(
       return "SegmentationIosModuleRanker";
     case proto::OPTIMIZATION_TARGET_SEGMENTATION_DESKTOP_NTP_MODULE:
       return "SegmentationDesktopNtpModule";
-    case proto::OPTIMIZATION_TARGET_PRELOADING_HEURISTICS:
+    case proto::DEPRECATED_OPTIMIZATION_TARGET_PRELOADING_HEURISTICS:
       return "PreloadingHeuristics";
     case proto::OPTIMIZATION_TARGET_TEXT_SAFETY:
       return "TextSafety";
     case proto::OPTIMIZATION_TARGET_SEGMENTATION_ANDROID_HOME_MODULE_RANKER:
       return "SegmentationAndroidHomeModuleRanker";
-    case proto::OPTIMIZATION_TARGET_COMPOSE:
-      return "Compose";
     case proto::OPTIMIZATION_TARGET_PASSAGE_EMBEDDER:
       return "PassageEmbedder";
     case proto::OPTIMIZATION_TARGET_PHRASE_SEGMENTATION:
@@ -117,28 +116,12 @@ std::string_view GetStringNameForOptimizationTarget(
       return "URLVisitResumptionRanker";
     case proto::OPTIMIZATION_TARGET_CAMERA_BACKGROUND_SEGMENTATION:
       return "CameraBackgroundSegmentation";
-    case proto::OPTIMIZATION_TARGET_MODEL_EXECUTION_FEATURE_HISTORY_SEARCH:
-      return "ModelExecutionFeatureHistorySearch";
-    case proto::OPTIMIZATION_TARGET_MODEL_EXECUTION_FEATURE_PROMPT_API:
-      return "ModelExecutionFeaturePromptAPI";
     case proto::OPTIMIZATION_TARGET_SEGMENTATION_METRICS_CLUSTERING:
       return "SegmentationMetricsClustering";
-    case proto::OPTIMIZATION_TARGET_MODEL_EXECUTION_FEATURE_SUMMARIZE:
-      return "ModelExecutionFeatureSummarize";
     case proto::OPTIMIZATION_TARGET_PASSWORD_MANAGER_FORM_CLASSIFICATION:
       return "PasswordManagerFormClassification";
     case proto::OPTIMIZATION_TARGET_NOTIFICATION_CONTENT_DETECTION:
       return "NotificationContentDetection";
-    case proto::
-        OPTIMIZATION_TARGET_MODEL_EXECUTION_FEATURE_HISTORY_QUERY_INTENT:
-      return "ModelExecutionFeatureHistoryQueryIntent";
-    case proto::OPTIMIZATION_TARGET_MODEL_EXECUTION_FEATURE_SCAM_DETECTION:
-      return "ModelExecutionFeatureScamDetection";
-    case proto::OPTIMIZATION_TARGET_MODEL_EXECUTION_FEATURE_PERMISSIONS_AI:
-      return "ModelExecutionFeaturePermissionsAi";
-    case proto::
-        OPTIMIZATION_TARGET_MODEL_EXECUTION_FEATURE_WRITING_ASSISTANCE_API:
-      return "ModelExecutionFeatureWritingAssistanceApi";
     case proto::OPTIMIZATION_TARGET_EXPERIMENTAL_EMBEDDER:
       return "ExperimentalEmbedder";
     case proto::OPTIMIZATION_TARGET_SEGMENTATION_FEDCM_USER:
@@ -147,8 +130,6 @@ std::string_view GetStringNameForOptimizationTarget(
       return "GeolocationPermissionsV3";
     case proto::OPTIMIZATION_TARGET_NOTIFICATION_IMAGE_PERMISSION_RELEVANCE:
       return "NotificationPermissionsV3";
-    case proto::OPTIMIZATION_TARGET_MODEL_EXECUTION_FEATURE_PROOFREADER_API:
-      return "ModelExecutionFeatureProofreaderApi";
     case proto::OPTIMIZATION_TARGET_SEGMENTATION_IOS_DEFAULT_BROWSER_PROMO:
       return "SegmentationIosDefaultBrowserPromo";
     case proto::OPTIMIZATION_TARGET_EDU_CLASSIFIER:
@@ -163,18 +144,10 @@ std::string_view GetStringNameForOptimizationTarget(
       return "PermissionsAiv4NotificationsAndroid";
     case proto::OPTIMIZATION_TARGET_GENERALIZED_SAFETY:
       return "GeneralizedSafety";
-    case proto::
-        OPTIMIZATION_TARGET_MODEL_EXECUTION_FEATURE_ON_DEVICE_SPEECH_RECOGNITION:
-      return "OnDeviceSpeechRecognition";
-    case proto::
-        OPTIMIZATION_TARGET_MODEL_EXECUTION_FEATURE_ON_DEVICE_SPEECH_RECOGNITION_TINY_GEMMA:
-      return "SpeechRecognitionSmallExpertModel";
     case proto::OPTIMIZATION_TARGET_WEBRTC_NEURAL_RESIDUAL_ECHO_ESTIMATOR:
       return "WebRTCNeuralResidualEchoEstimator";
     case proto::OPTIMIZATION_TARGET_WEBRTC_VOICE_ISOLATION_DENOISER:
       return "WebRTCVoiceIsolationDenoiser";
-    case proto::OPTIMIZATION_TARGET_MODEL_EXECUTION_FEATURE_CLASSIFIER:
-      return "ModelExecutionFeatureClassifier";
     case proto::OPTIMIZATION_TARGET_CONTEXTUAL_TASKS_TAB_RELEVANCE:
       return "ContextualTasksTabRelevance";
     case proto::OPTIMIZATION_TARGET_CONTEXTUAL_TASKS_MULTI_TURN_TAB_RELEVANCE:
@@ -319,6 +292,10 @@ std::optional<proto::ModelInfo> ParseModelInfoFromFile(
   DCHECK(model_info.has_version());
   DCHECK(model_info.has_optimization_target());
   return model_info;
+}
+
+bool IsValidModelDownloadURL(const GURL& url) {
+  return url.is_valid() && url.SchemeIs(url::kHttpsScheme);
 }
 
 }  // namespace optimization_guide

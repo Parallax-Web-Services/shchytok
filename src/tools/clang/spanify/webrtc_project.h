@@ -46,13 +46,8 @@ class WebrtcProject : public Project {
     return "rtc_base/numerics/safe_conversions.h";
   }
   std::string_view GetRawSpanIncludePath() const override { return "<span>"; }
-  std::string_view GetAutoSpanificationHelperIncludePath() const override {
-    return "NOT_AVAILABLE rtc_base/containers/auto_spanification_helper.h";
-  }
-  const std::vector<FuncMapping>& GetFuncMappingTable() const override {
-    static const std::vector<FuncMapping> kFuncMappingTable = {};
-    return kFuncMappingTable;
-  }
+  // std::span has no operator==.
+  bool SpanHasEqualityOperator() const override { return false; }
   bool IsExcludedFromProject(const clang::Decl& Node) const override {
     const clang::SourceManager& source_manager =
         Node.getASTContext().getSourceManager();
@@ -61,13 +56,8 @@ class WebrtcProject : public Project {
         source_manager, raw_ptr_plugin::getRepresentativeLocation(Node),
         raw_ptr_plugin::FilenameLocationType::kSpellingLoc);
 
-    // Running in-place inside Chromium: absolute path contains
-    // "third_party/webrtc". We only want to spanify WebRTC sources, excluding
-    // its own internal third_party.
-    llvm::StringRef file(filename);
-    return (file.contains("third_party/") &&
-            !file.contains("third_party/webrtc/")) ||
-           file.contains("third_party/webrtc/third_party/");
+    return IsExcludedFromSubmodule(filename, "third_party/webrtc/",
+                                   "tools/clang/spanify/tests/webrtc/");
   }
 };
 

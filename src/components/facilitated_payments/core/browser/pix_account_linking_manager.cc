@@ -38,7 +38,7 @@ std::string_view PixAccountLinkingManager::GetHistogramSuffix() const {
 
 base::DictValue
 PixAccountLinkingManager::GetPayloadForGetDetailsForCreatePaymentInstrument() {
-  return base::DictValue();
+  return base::DictValue().Set("pix_account_linking_info", base::DictValue());
 }
 
 base::WeakPtr<NativeAccountLinkingHandler>
@@ -66,11 +66,6 @@ void PixAccountLinkingManager::DoOnAccountLinkingResult(
       client()->ShowPixAccountLinkingSuccessScreen();
       break;
     case AccountLinkingResultCode::kResultCanceled:
-      // TODO(crbug.com/545056667): Update to show error notification on user
-      // cancellation.
-      DismissPrompt();
-      LogAccountLinkingResult(kPixFopSuffix, /*is_successful=*/false);
-      break;
     case AccountLinkingResultCode::kResultError:
       DismissPrompt();
       LogAccountLinkingResult(kPixFopSuffix, /*is_successful=*/false);
@@ -209,16 +204,23 @@ void PixAccountLinkingManager::DoOnAccepted() {
 }
 
 void PixAccountLinkingManager::OnUiScreenEvent(UiEvent ui_event_type) {
+  // UI events from the bottom sheet are delivered asynchronously. The account
+  // linking UI may already have been dismissed by Chrome (e.g.
+  // `DismissPrompt()` sets `ui_state_` to `kHidden` before the bottom sheet
+  // finishes closing), so late events for a hidden UI are expected and are
+  // ignored.
+  if (ui_state_ == UiState::kHidden) {
+    return;
+  }
+
   switch (ui_event_type) {
     case UiEvent::kNewScreenShown: {
-      CHECK(ui_state_ != UiState::kHidden);
       if (ui_state_ == UiState::kPrompt) {
         LogPixAccountLinkingPromptShown();
       }
       break;
     }
     case UiEvent::kScreenCouldNotBeShown: {
-      CHECK(ui_state_ != UiState::kHidden);
       if (ui_state_ == UiState::kPrompt) {
         LogAccountLinkingFlowExitedReason(
             kPixFopSuffix, AccountLinkingFlowExitedReason::kScreenNotShown);
@@ -236,7 +238,6 @@ void PixAccountLinkingManager::OnUiScreenEvent(UiEvent ui_event_type) {
       break;
     }
     case UiEvent::kScreenClosedByUser: {
-      CHECK(ui_state_ != UiState::kHidden);
       if (ui_state_ == UiState::kPrompt) {
         LogAccountLinkingFlowExitedReason(
             kPixFopSuffix, AccountLinkingFlowExitedReason::kScreenClosedByUser);

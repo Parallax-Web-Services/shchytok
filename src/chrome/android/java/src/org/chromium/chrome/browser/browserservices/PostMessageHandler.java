@@ -56,9 +56,16 @@ public class PostMessageHandler implements OriginVerificationListener {
     private MessagePort @Nullable [] mChannel;
 
     /**
-     * The origin of the document {@link #mChannel} was created for, captured at channel creation
-     * time. Resolving the origin lazily per message would be racy: a message can sit in the UI task
-     * queue while a navigation commits, which would attribute it to the wrong document.
+     * The browser-verified origin of the top-level document {@link #mChannel} was created for,
+     * captured at channel creation time. Resolving the origin lazily per message would be racy: a
+     * message can sit in the UI task queue while a navigation commits, which would attribute it to
+     * the wrong document.
+     *
+     * <p>This intentionally identifies the document the channel was established with, and not
+     * necessarily the sender of an individual message if the page transfers the port: MessagePorts
+     * are capabilities, so transferring a port to another origin is security-equivalent to proxying
+     * messages for it. Do not replace this with {@code TransferableMessage::sender_origin}, which
+     * is an untrusted renderer hint.
      */
     private @Nullable String mChannelOrigin;
 
@@ -233,6 +240,8 @@ public class PostMessageHandler implements OriginVerificationListener {
     private static @Nullable String getCommittedOrigin(WebContents webContents) {
         RenderFrameHost mainFrame = webContents.getMainFrame();
         if (mainFrame == null) return null;
+        org.chromium.url.Origin committedOrigin = mainFrame.getLastCommittedOrigin();
+        if (committedOrigin != null && committedOrigin.isOpaque()) return null;
         GURL url = mainFrame.getLastCommittedURL();
         if (url == null || url.isEmpty() || !url.isValid()) return null;
         return GURLUtils.getOrigin(url.getSpec());

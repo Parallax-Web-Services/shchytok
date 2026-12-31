@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <string>
+
 #include "android_webview/browser/gfx/begin_frame_source_webview.h"
 #include "android_webview/browser/gfx/gpu_service_webview.h"
 #include "android_webview/browser/gfx/hardware_renderer.h"
@@ -12,7 +14,9 @@
 #include "android_webview/browser/gfx/task_queue_webview.h"
 #include "android_webview/browser/gfx/test/fake_hwui_gl_context.h"
 #include "android_webview/browser/gfx/viz_compositor_thread_runner_webview.h"
+#include "base/dcheck_is_on.h"
 #include "base/notreached.h"
+#include "base/system/sys_info.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/task_environment.h"
 #include "base/time/time.h"
@@ -302,6 +306,13 @@ enum class BeginFrameAckType {
   kManual
 };
 
+bool IsAndroidEmulator() {
+  const std::string hardware = base::SysInfo::GetAndroidHardware();
+  const std::string hardware_egl = base::SysInfo::GetAndroidHardwareEGL();
+  return hardware == "ranchu" || hardware == "cutf_cvm" ||
+         hardware_egl == "emulation" || hardware_egl == "swiftshader";
+}
+
 class InvalidateTest
     : public testing::TestWithParam<testing::tuple<PerFrameFlag,
                                                    PerFrameFlag,
@@ -310,8 +321,19 @@ class InvalidateTest
       public viz::ExternalBeginFrameSourceClient,
       public RootFrameSinkProxyClient {
  public:
-  InvalidateTest()
-      : task_environment_(std::make_unique<base::test::TaskEnvironment>()) {
+  InvalidateTest() = default;
+
+  void SetUp() override {
+    if (IsAndroidEmulator()) {
+      // TODO(https://crbug.com/578570265): Re-enable on emulators once ANGLE
+      // external context state sync is lazy (https://crrev.com/c/8669205,
+      // https://crrev.com/c/8669206).
+      GTEST_SKIP()
+          << "Skipping on Android emulator due to slow ANGLE external context "
+             "state sync (https://crbug.com/578570265).";
+    }
+
+    task_environment_ = std::make_unique<base::test::TaskEnvironment>();
     TaskQueueWebView::GetInstance()->ResetRenderThreadForTesting();
     begin_frame_source_ = std::make_unique<viz::ExternalBeginFrameSource>(this);
     root_frame_sink_proxy_ = std::make_unique<RootFrameSinkProxy>(
@@ -336,6 +358,9 @@ class InvalidateTest
   }
 
   ~InvalidateTest() override {
+    if (!render_thread_manager_) {
+      return;
+    }
     VizCompositorThreadRunnerWebView::GetInstance()->PostTaskAndBlock(
         FROM_HERE, base::BindOnce(
                        [](std::unique_ptr<VizClient> client) {
@@ -725,7 +750,26 @@ INSTANTIATE_TEST_SUITE_P(
                                          BeginFrameAckType::kManual)),
     TestParamToString);
 
-TEST_P(InvalidateTest, LowFpsWithMaxFrame1) {
+// TODO(https://crbug.com/586733291): Flaky (~93%) on DCHECK-enabled ARM64
+// builders when batched after RenderingTest, due to thread/sequence checkers in
+// process-wide singletons (OutputSurfaceProviderWebView, TaskQueueWebView)
+// staying bound to TestRenderThread. Disable the whole bounded InvalidateTest
+// fixture on DCHECK builds so the crash does not shift across sibling tests.
+#if DCHECK_IS_ON()
+#define MAYBE_LowFpsWithMaxFrame1 DISABLED_LowFpsWithMaxFrame1
+#define MAYBE_HighFpsWithMaxFrame1 DISABLED_HighFpsWithMaxFrame1
+#define MAYBE_HighFpsWithMaxFrame2 DISABLED_HighFpsWithMaxFrame2
+#define MAYBE_LastFrameNotLost DISABLED_LastFrameNotLost
+#define MAYBE_VeryLateFrame DISABLED_VeryLateFrame
+#else
+#define MAYBE_LowFpsWithMaxFrame1 LowFpsWithMaxFrame1
+#define MAYBE_HighFpsWithMaxFrame1 HighFpsWithMaxFrame1
+#define MAYBE_HighFpsWithMaxFrame2 HighFpsWithMaxFrame2
+#define MAYBE_LastFrameNotLost LastFrameNotLost
+#define MAYBE_VeryLateFrame VeryLateFrame
+#endif
+
+TEST_P(InvalidateTest, MAYBE_LowFpsWithMaxFrame1) {
   auto client_slow = testing::get<0>(GetParam());
   auto hwui_slow = testing::get<1>(GetParam());
 
@@ -740,7 +784,7 @@ TEST_P(InvalidateTest, LowFpsWithMaxFrame1) {
 }
 
 // Currently we can't reach 60fps with max pending frames 1.
-TEST_P(InvalidateTest, HighFpsWithMaxFrame1) {
+TEST_P(InvalidateTest, MAYBE_HighFpsWithMaxFrame1) {
   auto client_slow = testing::get<0>(GetParam());
   auto hwui_slow = testing::get<1>(GetParam());
 
@@ -752,7 +796,7 @@ TEST_P(InvalidateTest, HighFpsWithMaxFrame1) {
   EXPECT_EQ(CountDroppedFrames(), 0);
 }
 
-TEST_P(InvalidateTest, HighFpsWithMaxFrame2) {
+TEST_P(InvalidateTest, MAYBE_HighFpsWithMaxFrame2) {
   auto client_slow = testing::get<0>(GetParam());
   auto hwui_slow = testing::get<1>(GetParam());
 
@@ -764,7 +808,7 @@ TEST_P(InvalidateTest, HighFpsWithMaxFrame2) {
   EXPECT_EQ(CountDroppedFrames(), 0);
 }
 
-TEST_P(InvalidateTest, LastFrameNotLost) {
+TEST_P(InvalidateTest, MAYBE_LastFrameNotLost) {
   auto client_slow = testing::get<0>(GetParam());
   auto hwui_slow = testing::get<1>(GetParam());
 
@@ -781,7 +825,7 @@ TEST_P(InvalidateTest, LastFrameNotLost) {
   EXPECT_LE(root_begin_frames_count_, 35);
 }
 
-TEST_P(InvalidateTest, VeryLateFrame) {
+TEST_P(InvalidateTest, MAYBE_VeryLateFrame) {
   SetUpAndDrawFirstFrame(/*max_pending_frames=*/1, /*frame_rate=*/60);
   client_->MakeNextFrameLast();
 

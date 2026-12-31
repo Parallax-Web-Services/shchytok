@@ -24,7 +24,7 @@ specific_include_rules = {
   "directory_lister(\\.cc|_unittest\\.cc)": [
     "+base/i18n",
   ],
-  "structured_headers\.cc": [
+  "structured_headers\\.cc": [
     "+third_party/rust/sfv/v0_15/wrapper",
   ],
 
@@ -89,6 +89,11 @@ specific_include_rules = {
 
   "cookie_partition_key\\.(cc|h)": [
     "+mojo/public/cpp/bindings/default_construct_tag.h",
+  ],
+
+  "network_change_notifier_linux_(portal|unittest)\\.cc": [
+    "+components/dbus",
+    "+dbus",
   ],
 
   "proxy_config_service_linux\\.cc": [

@@ -43,10 +43,9 @@
 
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/android_info.h"
-#endif
-
-#if BUILDFLAG(IS_WIN)
-#include "base/win/current_module.h"
+#include "base/android/device_info.h"
+#include "components/metrics/version_utils.h"
+#include "third_party/abseil-cpp/absl/cleanup/cleanup.h"
 #endif
 
 #if BUILDFLAG(IS_LINUX)
@@ -319,9 +318,6 @@ TEST_F(MetricsLogTest, BasicRecord) {
   hardware->set_system_ram_mb(
       base::SysInfo::AmountOfTotalPhysicalMemory().InMiB());
   hardware->set_hardware_class(GetExpectedHardwareClass());
-#if BUILDFLAG(IS_WIN)
-  hardware->set_dll_base(reinterpret_cast<uint64_t>(CURRENT_MODULE()));
-#endif
 
 #if BUILDFLAG(IS_CHROMEOS)
   system_profile->mutable_os()->set_name("CrOS");
@@ -877,5 +873,33 @@ TEST_F(MetricsLogTest, ToInstallerPackage) {
   EXPECT_EQ(SystemProfileProto::INSTALLER_PACKAGE_OTHER,
             ToInstallerPackage("foo"));
 }
+
+#if BUILDFLAG(IS_ANDROID)
+TEST_F(MetricsLogTest, AndroidDesktopOperatingSystemName) {
+  absl::Cleanup reset_is_desktop = [] {
+    base::android::device_info::reset_is_desktop_for_testing();
+  };
+
+  base::android::device_info::set_is_desktop_for_testing(true);
+  EXPECT_EQ("Android Desktop", GetOperatingSystemName());
+  {
+    TestMetricsLog log(kClientId, kSessionId, MetricsLog::ONGOING_LOG,
+                       &client_);
+    DelegatingProvider delegating_provider;
+    log.RecordEnvironment(&delegating_provider);
+    EXPECT_EQ("Android Desktop", log.uma_proto().system_profile().os().name());
+  }
+
+  base::android::device_info::set_is_desktop_for_testing(false);
+  EXPECT_EQ("Android", GetOperatingSystemName());
+  {
+    TestMetricsLog log(kClientId, kSessionId, MetricsLog::ONGOING_LOG,
+                       &client_);
+    DelegatingProvider delegating_provider;
+    log.RecordEnvironment(&delegating_provider);
+    EXPECT_EQ("Android", log.uma_proto().system_profile().os().name());
+  }
+}
+#endif  // BUILDFLAG(IS_ANDROID)
 
 }  // namespace metrics

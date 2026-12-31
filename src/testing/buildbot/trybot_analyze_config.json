@@ -1,4 +1,9 @@
 {
+  "android": {
+    "exclusions": [
+      "chrome/android/profiles/newest.txt"
+    ]
+  },
   "android_webview": {
     "exclusions": [
       "android_webview/.*"
@@ -8,15 +13,15 @@
     "exclusions": [
       ".*isolate",
       ".vpython",
+      "vpython\\.toml.*",
       "build/check_gn_headers.py",
       "build/check_gn_headers_allowlist.txt",
       "build/config/siso/.*",
       "build/get_landmines.py",
       "build/gn_helpers.py",
-      "build/mac_toolchain.py",
+      "build/strict_deps_failures.gni",
       "build/toolchain/.*py",
       "build/util/lib/common/unittest_util.py",
-      "build/vs_toolchain.py",
       "DEPS",
       "infra/scripts/.*",
       "infra/orchestrator/BUILD.gn",
@@ -39,7 +44,6 @@
   "chromium": {
     "exclusions": [
       "buildtools/checkdeps/.*",
-      "chrome/android/profiles/newest.txt",
       "chrome/browser/resources/chromeos/about_os_credits.html",
       "chrome/browser/resources/chromeos/arc_overview_tracing/.*(css|html|js)",
       "chrome/browser/resources/chromeos/arc_power_control/.*(css|html|js)",
@@ -94,6 +98,7 @@
   },
   "ios": {
     "exclusions": [
+      "build/mac_toolchain.py",
       "ios/build/bots/.*",
       "tools/clang/dsymutil/bin/dsymutil.arm64.sha1",
       "tools/clang/dsymutil/bin/dsymutil.x64.sha1"
@@ -108,6 +113,7 @@
   },
   "mac": {
     "exclusions": [
+      "build/mac_toolchain.py",
       "tools/clang/dsymutil/bin/dsymutil.arm64.sha1",
       "tools/clang/dsymutil/bin/dsymutil.x64.sha1"
     ]
@@ -117,7 +123,8 @@
       "build/toolchain/win/rc/win/rc.exe.sha1",
       "build/toolchain/win/rc/rc.py",
       "build/toolchain/win/midl.py",
-      "build/toolchain/win/ml.py"
+      "build/toolchain/win/ml.py",
+      "build/vs_toolchain.py"
     ]
   }
 }

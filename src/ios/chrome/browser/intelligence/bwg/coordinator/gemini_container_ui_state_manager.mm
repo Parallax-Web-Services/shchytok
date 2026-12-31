@@ -4,6 +4,7 @@
 
 #import "ios/chrome/browser/intelligence/bwg/coordinator/gemini_container_ui_state_manager.h"
 
+#import "base/check.h"
 #import "base/notreached.h"
 #import "base/time/time.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_session_delegate.h"
@@ -23,6 +24,7 @@ GeminiContainerUIState GeminiContainerUIState::ZeroState(
       .detent = detent,
       .hasGrabber = YES,
       .zeroStateVisible = YES,
+      .actuating = NO,
   };
 }
 
@@ -32,6 +34,7 @@ GeminiContainerUIState GeminiContainerUIState::ExpandedResponse() {
       .detent = AssistantContainerDetent::kMedium,
       .hasGrabber = YES,
       .zeroStateVisible = NO,
+      .actuating = NO,
   };
 }
 
@@ -41,7 +44,35 @@ GeminiContainerUIState GeminiContainerUIState::Minimized(BOOL has_grabber) {
       .detent = AssistantContainerDetent::kMinimized,
       .hasGrabber = has_grabber,
       .zeroStateVisible = NO,
+      .actuating = NO,
   };
+}
+
+// static
+GeminiContainerUIState GeminiContainerUIState::Actuating() {
+  return {
+      .detent = AssistantContainerDetent::kMedium,
+      .hasGrabber = YES,
+      .zeroStateVisible = NO,
+      .actuating = YES,
+  };
+}
+
+std::optional<ActuationWorklogDisplayMode>
+GeminiContainerUIState::WorklogDisplayMode() const {
+  if (!actuating) {
+    return std::nullopt;
+  }
+  // The minimized detent only shows the header, the medium detent shows the
+  // compact worklog and the large detent shows the full timeline.
+  switch (detent) {
+    case AssistantContainerDetent::kMinimized:
+      return ActuationWorklogDisplayModeMinimized;
+    case AssistantContainerDetent::kMedium:
+      return ActuationWorklogDisplayModeCompact;
+    case AssistantContainerDetent::kLarge:
+      return ActuationWorklogDisplayModeExpanded;
+  }
 }
 
 #pragma mark - GeminiContainerUIStateManager
@@ -51,12 +82,6 @@ GeminiContainerUIState GeminiContainerUIState::Minimized(BOOL has_grabber) {
 // Properties declared here (instead of private ivars) to synthesize accessors
 // used by `gemini_container_ui_state_manager_unittest.mm` via its `(Testing)`
 // category.
-
-// Current processing status of the Gemini client.
-@property(nonatomic, readonly) ios::provider::GeminiClientMode processingStatus;
-
-// Current view mode of the Gemini UI (e.g. floaty or live).
-@property(nonatomic, readonly) ios::provider::GeminiViewMode viewMode;
 
 // Whether there is currently an active conversation in the container.
 @property(nonatomic, assign) BOOL hasConversation;
@@ -69,6 +94,25 @@ GeminiContainerUIState GeminiContainerUIState::Minimized(BOOL has_grabber) {
 @implementation GeminiContainerUIStateManager {
   // Start time of the thinking state.
   base::TimeTicks _thinkingStartTime;
+  // Whether the personalization notice is currently shown, suppressing
+  // zero-state suggestion chips until dismissed.
+  BOOL _personalizationNoticeVisible;
+  // Entry points such as `AppSwitcherAISummarization` and `AtMemorySearch`
+  // require suppressing zero-state suggestion chips on invocation while
+  // restoring them once the user starts a new chat. Cached here until
+  // `handleNewChat`, a new invocation, or `reset` so intermediate refetches
+  // (e.g. when a loading page's context becomes eligible, when the
+  // personalization notice is dismissed, or on tab/attachment changes) keep
+  // chips suppressed, while tapping New Chat can clear suppression without
+  // mutating the session's initial entry point.
+  BOOL _entryPointSuppressesSuggestionChips;
+}
+
++ (BOOL)shouldSuppressSuggestionChipsForEntryPoint:
+    (gemini::EntryPoint)entryPoint {
+  return entryPoint == gemini::EntryPoint::AtMemorySearch ||
+         (entryPoint == gemini::EntryPoint::AppSwitcherAISummarization &&
+          IsAppSwitcherAISummarizationEnabled());
 }
 
 - (instancetype)init {
@@ -80,13 +124,56 @@ GeminiContainerUIState GeminiContainerUIState::Minimized(BOOL has_grabber) {
   return self;
 }
 
-- (void)setupInitialUIState {
+- (BOOL)zeroStateSuggestionChipsSuppressed {
+  return _personalizationNoticeVisible || _entryPointSuppressesSuggestionChips;
+}
+
+- (void)setupInitialUIStateWithConversation:(BOOL)hasConversation {
   // Default values for mode and processing status. Actual values driven by SDK.
   // TODO(crbug.com/546065071): Pass the default mode with init UI
   // config/startup config.
   _viewMode = GeminiViewMode::kFloaty;
-  _processingStatus = GeminiClientMode::kDormant;
-  [self resetToZeroStateWithDetent:AssistantContainerDetent::kMedium];
+  if (hasConversation) {
+    _processingStatus = GeminiClientMode::kPreviousConversationLoading;
+    if (IsIOSGeminiBottomSheetMigrationEnabled()) {
+      [self updateProcessingStatusForFloatyModeWithError:nil];
+    }
+  } else {
+    _processingStatus = GeminiClientMode::kDormant;
+    [self resetToZeroStateWithDetent:AssistantContainerDetent::kMedium];
+  }
+}
+
+- (void)setupInitialUIStateForAutoSubmit {
+  CHECK(IsIOSGeminiBottomSheetMigrationEnabled());
+
+  _viewMode = GeminiViewMode::kFloaty;
+  // Preemptively applies the minimized `kThinking` UI state so the container
+  // does not flash zero-state, padding, or the grabber before the SDK reports
+  // `kThinking`.
+  [self updateUIState:GeminiContainerUIState::Minimized(/*has_grabber=*/NO)];
+}
+
+- (void)handleActuationStateChanged:(BOOL)actuating {
+  if (_currentUIState.actuating == actuating) {
+    return;
+  }
+
+  if (!actuating && _processingStatus == GeminiClientMode::kThinking) {
+    _thinkingStartTime = base::TimeTicks::Now();
+  }
+
+  GeminiContainerUIState state;
+  if (actuating) {
+    state = GeminiContainerUIState::Actuating();
+  } else if (_viewMode == GeminiViewMode::kLive ||
+             _processingStatus == GeminiClientMode::kThinking) {
+    state = GeminiContainerUIState::Minimized(/*has_grabber=*/NO);
+  } else {
+    state = [self defaultFloatyUIState];
+  }
+
+  [self updateUIState:state];
 }
 
 - (void)transitionToMode:(GeminiViewMode)mode {
@@ -95,6 +182,13 @@ GeminiContainerUIState GeminiContainerUIState::Minimized(BOOL has_grabber) {
   }
 
   _viewMode = mode;
+
+  // Keep track of `_viewMode` for all cases, but skip the remaining
+  // state updates that are specific to the container UI.
+  if (!IsIOSGeminiBottomSheetMigrationEnabled()) {
+    return;
+  }
+
   // Any mode change resets the thinking timer.
   _thinkingStartTime = base::TimeTicks();
 
@@ -104,37 +198,40 @@ GeminiContainerUIState GeminiContainerUIState::Minimized(BOOL has_grabber) {
       state = GeminiContainerUIState::Minimized(/*has_grabber=*/NO);
       break;
     case GeminiViewMode::kFloaty:
-      state = _hasConversation ? GeminiContainerUIState::ExpandedResponse()
-                               : GeminiContainerUIState::ZeroState();
+      state = [self defaultFloatyUIState];
       break;
     case GeminiViewMode::kUnknown:
       NOTREACHED();
   }
 
-  _currentUIState = state;
-  [self.delegate didChangeUIState:_currentUIState];
+  [self updateUIState:state];
 }
 
-- (void)transitionToProcessingStatus:(GeminiClientMode)processingStatus {
+- (void)transitionToProcessingStatus:(GeminiClientMode)processingStatus
+                               error:(NSError*)error {
   if (_processingStatus == processingStatus) {
     return;
   }
 
-  // Any status change after thinking that is not responding resets the thinking
-  // timer.
-  if (!_thinkingStartTime.is_null() &&
-      processingStatus != GeminiClientMode::kResponding) {
-    _thinkingStartTime = base::TimeTicks();
+  _processingStatus = processingStatus;
+
+  // Keep track of `_processingStatus` for all cases, but skip the remaining
+  // state updates that are specific to the container UI.
+  if (!IsIOSGeminiBottomSheetMigrationEnabled()) {
+    return;
   }
 
-  _processingStatus = processingStatus;
+  // Ignore processing led state updates during actuation.
+  if (_currentUIState.actuating) {
+    return;
+  }
 
   switch (_viewMode) {
     case GeminiViewMode::kLive:
       [self updateProcessingStatusForLiveMode];
       return;
     case GeminiViewMode::kFloaty:
-      [self updateProcessingStatusForFloatyMode];
+      [self updateProcessingStatusForFloatyModeWithError:error];
       return;
     case GeminiViewMode::kUnknown:
       // Ignore in case mode is still unknown while processing status is being
@@ -144,17 +241,39 @@ GeminiContainerUIState GeminiContainerUIState::Minimized(BOOL has_grabber) {
 }
 
 - (void)handleNewChat {
+  _entryPointSuppressesSuggestionChips = NO;
   [self resetToZeroStateWithDetent:_currentUIState.detent];
 }
 
 - (void)handleResponseCancellationWithReason:(GeminiCancelType)reason {
-  if (reason != GeminiCancelTypeStopButtonTapped) {
+  if (!IsIOSGeminiBottomSheetMigrationEnabled() ||
+      reason != GeminiCancelTypeStopButtonTapped) {
     return;
   }
 
   _thinkingStartTime = base::TimeTicks();
-  _currentUIState = GeminiContainerUIState::ExpandedResponse();
-  [self.delegate didChangeUIState:_currentUIState];
+  [self updateUIState:[self defaultFloatyUIState]];
+}
+
+- (void)handlePersonalizationNoticeVisibilityChanged:(BOOL)visible {
+  _personalizationNoticeVisible = visible;
+}
+
+- (void)updateSuggestionChipsSuppressionForEntryPoint:
+    (gemini::EntryPoint)entryPoint {
+  _entryPointSuppressesSuggestionChips = [GeminiContainerUIStateManager
+      shouldSuppressSuggestionChipsForEntryPoint:entryPoint];
+}
+
+- (void)didFinishLoadingConversationWithID:(NSString*)conversationID
+                                     error:(NSError*)error {
+  if (!IsIOSGeminiBottomSheetMigrationEnabled()) {
+    return;
+  }
+
+  if (error) {
+    [self resetToZeroStateWithDetent:_currentUIState.detent];
+  }
 }
 
 - (void)updateDetent:(AssistantContainerDetent)detent {
@@ -162,9 +281,13 @@ GeminiContainerUIState GeminiContainerUIState::Minimized(BOOL has_grabber) {
 }
 
 - (BOOL)shouldBeDismissed {
-  return _viewMode == GeminiViewMode::kFloaty &&
+  return !_currentUIState.actuating && _viewMode == GeminiViewMode::kFloaty &&
          _currentUIState.detent == AssistantContainerDetent::kMinimized &&
-         !_hasConversation && IsChromeNextIaEnabled();
+         _currentUIState.zeroStateVisible && IsChromeNextIaEnabled();
+}
+
+- (BOOL)isInGeminiLiveMode {
+  return _viewMode == GeminiViewMode::kLive;
 }
 
 - (void)reset {
@@ -172,16 +295,33 @@ GeminiContainerUIState GeminiContainerUIState::Minimized(BOOL has_grabber) {
   _hasConversation = NO;
   _viewMode = GeminiViewMode::kUnknown;
   _processingStatus = GeminiClientMode::kUnknown;
+  _personalizationNoticeVisible = NO;
+  _entryPointSuppressesSuggestionChips = NO;
   _currentUIState = {};
 }
 
 #pragma mark - Private
 
+- (void)updateUIState:(GeminiContainerUIState)state {
+  _currentUIState = state;
+  [self.delegate didChangeUIState:_currentUIState];
+}
+
 - (void)resetToZeroStateWithDetent:(AssistantContainerDetent)detent {
+  if (!IsIOSGeminiBottomSheetMigrationEnabled()) {
+    return;
+  }
+
   _hasConversation = NO;
   _thinkingStartTime = base::TimeTicks();
-  _currentUIState = GeminiContainerUIState::ZeroState(detent);
-  [self.delegate didChangeUIState:_currentUIState];
+  [self updateUIState:GeminiContainerUIState::ZeroState(detent)];
+}
+
+// Returns the default Floaty UI state based on whether there is an active
+// conversation.
+- (GeminiContainerUIState)defaultFloatyUIState {
+  return _hasConversation ? GeminiContainerUIState::ExpandedResponse()
+                          : GeminiContainerUIState::ZeroState();
 }
 
 // Handles processing status updates while in Live mode.
@@ -193,8 +333,22 @@ GeminiContainerUIState GeminiContainerUIState::Minimized(BOOL has_grabber) {
   }
 }
 
-- (void)updateProcessingStatusForFloatyMode {
+// Handles processing status updates while in Floaty mode.
+- (void)updateProcessingStatusForFloatyModeWithError:(NSError*)error {
   GeminiContainerUIState state;
+
+  // Any transition from `kThinking` to a status other than
+  // `kResponding` (including `kDormant` with or without an `error`) means
+  // something went wrong, so reset the thinking timer and restore
+  // the default Floaty UI state.
+  if (!_thinkingStartTime.is_null() &&
+      _processingStatus != GeminiClientMode::kResponding) {
+    _thinkingStartTime = base::TimeTicks();
+    state = [self defaultFloatyUIState];
+    [self updateUIState:state];
+    return;
+  }
+
   switch (_processingStatus) {
     case GeminiClientMode::kThinking:
       _hasConversation = YES;
@@ -202,6 +356,7 @@ GeminiContainerUIState GeminiContainerUIState::Minimized(BOOL has_grabber) {
       state = GeminiContainerUIState::Minimized(/*has_grabber=*/NO);
       break;
     case GeminiClientMode::kResponding: {
+      _hasConversation = YES;
       BOOL shouldExpand = [self shouldExpandOnResponding];
       state = shouldExpand
                   ? GeminiContainerUIState::ExpandedResponse()
@@ -214,15 +369,25 @@ GeminiContainerUIState GeminiContainerUIState::Minimized(BOOL has_grabber) {
       state = GeminiContainerUIState::ExpandedResponse();
       break;
     case GeminiClientMode::kDormant:
+      // Reset the UI to the default state if `kDormant` was entered with an
+      // `error`; otherwise ignore the update to preserve the current container
+      // state.
+      if (error != nil) {
+        [self updateUIState:[self defaultFloatyUIState]];
+      }
       return;
     case GeminiClientMode::kListening:
     case GeminiClientMode::kTranscribing:
     case GeminiClientMode::kUnknown:
-      NOTREACHED();
+      return;
   }
 
-  _currentUIState = state;
-  [self.delegate didChangeUIState:_currentUIState];
+  // Actuation suppresses UI updates during processing.
+  if (_currentUIState.actuating) {
+    return;
+  }
+
+  [self updateUIState:state];
 }
 
 - (BOOL)shouldExpandOnResponding {

@@ -87,6 +87,12 @@ EncoderBase<Traits>::EncoderBase(ScriptState* script_state,
 template <typename Traits>
 EncoderBase<Traits>::~EncoderBase() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (media_encoder_) {
+    // Defer deletion of `media_encoder_` just like ResetInternal(). GC sweeping
+    // can run `~EncoderBase()` synchronously inside a callback invoked by
+    // `media_encoder_`.
+    callback_runner_->DeleteSoon(FROM_HERE, std::move(media_encoder_));
+  }
   base::UmaHistogramSparse(
       StrCat({"Blink.WebCodecs.", Traits::GetName(), ".FinalStatus"}).Ascii(),
       static_cast<int>(logger_->status_code()));
@@ -178,6 +184,7 @@ void EncoderBase<Traits>::close(ExceptionState& exception_state) {
 
 template <typename Traits>
 ScriptPromise<IDLUndefined> EncoderBase<Traits>::flush(
+    ScriptState* script_state,
     ExceptionState& exception_state) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (ThrowIfCodecStateClosed(state_, "flush", exception_state))
@@ -189,12 +196,13 @@ ScriptPromise<IDLUndefined> EncoderBase<Traits>::flush(
   MarkCodecActive();
 
   Request* request = MakeGarbageCollected<Request>();
-  request->resolver =
-      MakeGarbageCollected<ScriptPromiseResolver<IDLUndefined>>(script_state_);
+  auto* resolver =
+      MakeGarbageCollected<ScriptPromiseResolver<IDLUndefined>>(script_state);
+  request->resolver = resolver;
   request->reset_count = reset_count_;
   request->type = Request::Type::kFlush;
   EnqueueRequest(request);
-  return request->resolver->Promise();
+  return resolver->Promise();
 }
 
 template <typename Traits>

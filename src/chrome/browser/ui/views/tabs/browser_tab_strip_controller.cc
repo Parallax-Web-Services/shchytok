@@ -27,7 +27,6 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/navigator/browser_navigator_params.h"
-#include "chrome/browser/ui/tab_ui_helper.h"
 #include "chrome/browser/ui/tabs/features.h"
 #include "chrome/browser/ui/tabs/public/tab_features.h"
 #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h"
@@ -51,7 +50,7 @@
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/browser_widget.h"
 #include "chrome/browser/ui/views/frame/glass_frame_service.h"
-#include "chrome/browser/ui/views/frame/horizontal_tab_strip_region_view.h"
+#include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
 #include "chrome/browser/ui/views/tabs/groups/tab_group_accessibility.h"
 #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
 #include "chrome/browser/ui/views/tabs/tab.h"
@@ -531,9 +530,14 @@ BrowserTabStripController::GetFocusedGroup() const {
   return model_->GetFocusedGroup();
 }
 
-void BrowserTabStripController::SetFocusedGroup(
-    std::optional<tab_groups::TabGroupId> group) {
-  model_->SetFocusedGroup(group);
+void BrowserTabStripController::EnterFocusMode(
+    const tab_groups::TabGroupId& group) {
+  model_->EnterFocusMode(group);
+}
+
+void BrowserTabStripController::ExitFocusMode(
+    std::optional<TabGroupFocusExitReason> reason) {
+  model_->ExitFocusMode(reason);
 }
 
 void BrowserTabStripController::SetVisualDataForGroup(
@@ -564,8 +568,8 @@ std::u16string BrowserTabStripController::GetAccessibleTabName(
     return std::u16string();
   }
 
-  return tabs::GetAccessibleTabLabel(interface,
-                                     /*is_for_tab=*/true);
+  return tabs::GetAccessibleTabLabel(interface, /*is_for_tab=*/true,
+                                     &tab->data());
 }
 
 BrowserWindowInterface* BrowserTabStripController::GetBrowserWindowInterface() {
@@ -583,7 +587,7 @@ void BrowserTabStripController::OnTabStripModelChanged(
     case TabStripModelChange::kInserted: {
       std::vector<TabStrip::AddTabData> tabs_to_add;
       for (const auto& contents : change.GetInsert()->contents) {
-        DCHECK(model_->ContainsIndex(contents.index));
+        CHECK(model_->ContainsIndex(contents.index), base::NotFatalUntil::M162);
         tabs::TabInterface* const tab_interface = contents.tab;
         tabs_to_add.push_back({.index = contents.index,
                                .handle = tab_interface->GetHandle(),
@@ -623,19 +627,6 @@ void BrowserTabStripController::OnTabStripModelChanged(
 
   if (tab_strip_model->empty()) {
     return;
-  }
-
-  if (!base::FeatureList::IsEnabled(
-          tabs::kSessionRestoreShowThrobberOnVisible) &&
-      selection.active_tab_changed()) {
-    // It's possible for `new_contents` to be null when the final tab in a tab
-    // strip is closed.
-    content::WebContents* const new_contents = selection.new_contents;
-    tabs::TabInterface* const new_tab_interface = selection.new_tab;
-    std::optional<size_t> index = selection.new_model.active();
-    if (new_contents && new_tab_interface && index.has_value()) {
-      TabUIHelper::From(new_tab_interface)->SetWasActiveAtLeastOnce();
-    }
   }
 
   if (selection.selection_changed()) {
@@ -808,11 +799,24 @@ void BrowserTabStripController::OnTabGroupFocusChanged(
   UpdateAllTabsFocusFreezing();
 }
 
+void BrowserTabStripController::OnTabGroupPromoted(
+    const tab_groups::TabGroupId& group_id) {
+  // Ephemeral groups do not theme the browser, so the focused group needs its
+  // focus mode theme applied once it is promoted. The theme change also
+  // refreshes the group's views, which cache whether the group is ephemeral.
+  if (model_->GetFocusedGroup() == group_id) {
+    UpdateFocusModeTheme(group_id);
+  }
+}
+
 void BrowserTabStripController::UpdateFocusModeTheme(
     std::optional<tab_groups::TabGroupId> group_id) {
   std::optional<SkColor> color;
   if (group_id.has_value() && model_ && model_->group_model() &&
       model_->group_model()->ContainsTabGroup(group_id.value())) {
+    if (model_->IsEphemeralTabGroup(group_id.value())) {
+      return;
+    }
     const TabGroup* group =
         model_->group_model()->GetTabGroup(group_id.value());
     if (group && group->visual_data()) {

@@ -90,8 +90,16 @@ void SSLErrorControllerClient::Proceed() {
   // TODO(crbug.com/505461569): Support Android.
   BrowserWindowInterface* browser =
       GlobalBrowserCollection::GetInstance()->FindBrowserWithTab(web_contents);
-  if (web_app::AppBrowserController::IsWebApp(browser))
-    chrome::OpenInChrome(browser);
+  if (web_app::AppBrowserController::IsWebApp(browser)) {
+    base::WeakPtr<SSLErrorControllerClient> weak_this =
+        weak_ptr_factory_.GetWeakPtr();
+    // `OpenInChrome()` reparents the tab and shows/activates the target window,
+    // during which re-entrant event handlers or observers may synchronously
+    // close the window or tab and destroy `this`.
+    if (!chrome::OpenInChrome(browser) || !weak_this) {
+      return;
+    }
+  }
 #endif  // !BUILDFLAG(IS_ANDROID)
 
   Profile* profile =
@@ -115,7 +123,7 @@ bool SSLErrorControllerClient::CanLaunchDateAndTimeSettings() {
 }
 
 void SSLErrorControllerClient::LaunchDateAndTimeSettings() {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M163);
 
 #if BUILDFLAG(IS_CHROMEOS)
   chrome::SettingsWindowManager::GetInstance()->ShowOSSettings(
@@ -131,8 +139,8 @@ void SSLErrorControllerClient::LaunchDateAndTimeSettings() {
 #if !BUILDFLAG(IS_ANDROID)
 void SSLErrorControllerClient::ShowCertificateViewer() {
   // TODO(crbug.com/436274249): support "view certificate" on android too.
-  ::ShowCertificateViewer(web_contents(),
-                          web_contents()->GetTopLevelNativeWindow(),
-                          ssl_info_.cert.get());
+  ::ShowCertificateViewer(
+      web_contents(), web_contents()->GetTopLevelNativeWindow(),
+      ssl_info_.cert.get(), CertificateViewerEntrypoint::kSslInterstitial);
 }
 #endif

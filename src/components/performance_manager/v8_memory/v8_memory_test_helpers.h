@@ -82,7 +82,7 @@ class V8MemoryTestBase {
  public:
   // A default process ID to use in tests.
   static constexpr RenderProcessHostId kTestProcessID =
-      RenderProcessHostId(0xFAB);
+      RenderProcessHostId(content::ChildProcessId(0xFAB));
 
   V8MemoryTestBase();
   virtual ~V8MemoryTestBase();
@@ -319,6 +319,18 @@ class WebMemoryTestHarness : public GraphTestHarness {
                                 std::string script_url,
                                 std::optional<base::ByteSize> bytes,
                                 WorkerNodeImpl* parent);
+
+  WorkerNodeImpl* AddWorkerNodeWithOrigin(WorkerNode::WorkerType worker_type,
+                                          const url::Origin& origin,
+                                          std::string script_url,
+                                          std::optional<base::ByteSize> bytes,
+                                          FrameNodeImpl* parent);
+
+  WorkerNodeImpl* AddWorkerNodeWithOrigin(WorkerNode::WorkerType worker_type,
+                                          const url::Origin& origin,
+                                          std::string script_url,
+                                          std::optional<base::ByteSize> bytes,
+                                          WorkerNodeImpl* parent);
 
   void SetBlinkMemory(std::optional<base::ByteSize> bytes);
 

@@ -5,6 +5,7 @@
 #ifndef CONTENT_BROWSER_BLUETOOTH_WEB_BLUETOOTH_SERVICE_IMPL_H_
 #define CONTENT_BROWSER_BLUETOOTH_WEB_BLUETOOTH_SERVICE_IMPL_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -142,6 +143,16 @@ class CONTENT_EXPORT WebBluetoothServiceImpl
                            DestroyedDuringRequestDeviceReset);
   FRIEND_TEST_ALL_PREFIXES(WebBluetoothServiceImplTest,
                            DestroyedDuringRequestScanningStart);
+  FRIEND_TEST_ALL_PREFIXES(WebBluetoothServiceImplTest,
+                           RequestDeviceWithoutUserActivation);
+  FRIEND_TEST_ALL_PREFIXES(WebBluetoothServiceImplTest,
+                           RequestDeviceDoesNotConsumeUserActivation);
+  FRIEND_TEST_ALL_PREFIXES(WebBluetoothServiceImplTest,
+                           RequestDeviceWhenDocumentNotActive);
+  FRIEND_TEST_ALL_PREFIXES(WebBluetoothServiceImplTest,
+                           RequestScanningStartWithoutUserActivation);
+  FRIEND_TEST_ALL_PREFIXES(WebBluetoothServiceImplTest,
+                           RequestScanningStartWhenDocumentNotActive);
   FRIEND_TEST_ALL_PREFIXES(WebBluetoothServiceImplTest, PermissionAllowed);
   FRIEND_TEST_ALL_PREFIXES(WebBluetoothServiceImplTest,
                            PermissionPromptCanceled);
@@ -345,11 +356,6 @@ class CONTENT_EXPORT WebBluetoothServiceImpl
           blink::mojom::WebBluetoothAdvertisementClient> client_remote,
       WatchAdvertisementsForDeviceCallback callback,
       scoped_refptr<device::BluetoothAdapter> adapter);
-  // Returns true if the device identified by |device_id| has permission to be
-  // watched for advertisements. Checks either the new permissions backend
-  // (BluetoothDelegate) or the legacy allowed_devices list.
-  bool HasWatchAdvertisementsPermission(
-      const blink::WebBluetoothDeviceId& device_id);
   void OnStartDiscoverySessionForWatchAdvertisements(
       std::unique_ptr<device::BluetoothDiscoverySession> session);
   void OnDiscoverySessionErrorForWatchAdvertisements();
@@ -371,8 +377,10 @@ class CONTENT_EXPORT WebBluetoothServiceImpl
       RemoteServerGetPrimaryServicesCallback callback,
       device::BluetoothDevice* device);
 
-  // Callback for BluetoothDeviceChooserController::GetDevice.
-  void OnGetDevice(RequestDeviceCallback callback,
+  // Callback for BluetoothDeviceChooserController::GetDevice. `request_id`
+  // identifies the controller instance that initiated the request.
+  void OnGetDevice(uint64_t request_id,
+                   RequestDeviceCallback callback,
                    blink::mojom::WebBluetoothResult result,
                    blink::mojom::WebBluetoothRequestDeviceOptionsPtr options,
                    const std::string& device_id);
@@ -404,10 +412,9 @@ class CONTENT_EXPORT WebBluetoothServiceImpl
 
   // Callbacks for BluetoothRemoteGattCharacteristic::StartNotifySession.
   void OnStartNotifySessionSuccess(
-      RemoteCharacteristicStartNotificationsCallback callback,
+      const std::string& characteristic_instance_id,
       std::unique_ptr<device::BluetoothGattNotifySession> notify_session);
   void OnStartNotifySessionFailed(
-      RemoteCharacteristicStartNotificationsCallback callback,
       const std::string& characteristic_instance_id,
       device::BluetoothGattService::GattErrorCode error_code);
 
@@ -478,6 +485,14 @@ class CONTENT_EXPORT WebBluetoothServiceImpl
   // Clears state associated with Bluetooth LE Scanning.
   void ClearAdvertisementClients();
 
+  // Cleans up active GATT connections, notify sessions, and watch
+  // advertisement clients associated with `device_id`.
+  void CleanupDeviceState(const blink::WebBluetoothDeviceId& device_id);
+
+  // Returns true if the device identified by |device_id| has permission to be
+  // accessed. Checks either the new permissions backend (BluetoothDelegate) or
+  // the legacy allowed_devices list.
+  bool HasDevicePermission(const blink::WebBluetoothDeviceId& device_id);
   bool IsAllowedToAccessAtLeastOneService(
       const blink::WebBluetoothDeviceId& device_id);
   bool IsAllowedToAccessService(const blink::WebBluetoothDeviceId& device_id,
@@ -518,6 +533,11 @@ class CONTENT_EXPORT WebBluetoothServiceImpl
 
   // Used to open a BluetoothChooser and start a device discovery session.
   std::unique_ptr<BluetoothDeviceChooserController> device_chooser_controller_;
+
+  // Monotonically increasing identifier for `device_chooser_controller_` so a
+  // delayed callback from a superseded request does not reset a newer active
+  // chooser.
+  uint64_t device_chooser_request_id_ = 0;
 
   // Used to open a BluetoothScanningPrompt.
   std::unique_ptr<BluetoothDeviceScanningPromptController>

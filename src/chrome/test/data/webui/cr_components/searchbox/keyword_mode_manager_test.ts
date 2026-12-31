@@ -2,14 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import 'chrome://new-tab-page/strings.m.js';
+import 'chrome://webui-test/strings.m.js';
 
 import {KeywordModeEntryMethod, KeywordModeManager} from '//resources/cr_components/searchbox/keyword_mode_manager.js';
 import type {KeywordClearedEvent} from '//resources/cr_components/searchbox/keyword_mode_manager.js';
-import {createMatchKeywordModelForTesting, createSearchMatchForTesting} from '//resources/cr_components/searchbox/searchbox_browser_proxy.js';
 import {loadTimeData} from '//resources/js/load_time_data.js';
 import {KeywordType, SelectionLineState} from '//resources/mojo/components/omnibox/browser/searchbox.mojom-webui.js';
 import {assertEquals, assertFalse, assertThrows, assertTrue} from 'chrome://webui-test/chai_assert.js';
+
+import {createMatchKeywordModel, createSearchMatch} from './searchbox_test_utils.js';
 
 suite('KeywordModeManagerTest', () => {
   let manager: KeywordModeManager;
@@ -23,6 +24,10 @@ suite('KeywordModeManagerTest', () => {
   const questionMarkEvent = new KeyboardEvent('keydown', {key: '?'});
   const spaceInputEvent =
       new InputEvent('input', {inputType: 'insertText', data: ' '});
+  const backspaceInputEvent =
+      new InputEvent('input', {inputType: 'deleteContentBackward'});
+  const pasteInputEvent =
+      new InputEvent('input', {inputType: 'insertFromPaste', data: ' '});
 
   setup(() => {
     modelChangedCount = 0;
@@ -60,10 +65,11 @@ suite('KeywordModeManagerTest', () => {
     assertEquals(1, modelChangedCount);
     assertTrue(manager.isInKeywordMode);
     assertEquals('google.com', manager.activeKeyword);
-    assertEquals(KeywordType.kInKeyword, manager.inputKeywordModel?.type);
-    assertEquals('google.com', manager.inputKeywordModel?.keyword);
-    assertEquals('Search Google', manager.inputKeywordModel?.displayText);
-    assertEquals('Search Google', manager.inputKeywordModel?.placeholder);
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals(KeywordType.kInKeyword, manager.inputKeywordModel.type);
+    assertEquals('google.com', manager.inputKeywordModel.keyword);
+    assertEquals('Search Google', manager.inputKeywordModel.displayText);
+    assertEquals('Search Google', manager.inputKeywordModel.placeholder);
 
     manager.exit();
     assertEquals(2, modelChangedCount);
@@ -74,7 +80,8 @@ suite('KeywordModeManagerTest', () => {
     // Default placeholder is empty string.
     manager.enter('google.com', 'Search Google', KeywordModeEntryMethod.TAB);
     assertEquals(3, modelChangedCount);
-    assertEquals('', manager.inputKeywordModel?.placeholder);
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals('', manager.inputKeywordModel.placeholder);
     manager.exit();
     assertEquals(4, modelChangedCount);
   });
@@ -90,9 +97,10 @@ suite('KeywordModeManagerTest', () => {
     manager.enter('@gemini', 'Gemini', KeywordModeEntryMethod.TAB);
     assertTrue(manager.isInKeywordMode);
     assertEquals('@gemini', manager.activeKeyword);
+    assertTrue(!!manager.inputKeywordModel);
     assertEquals(
         '//resources/cr_components/searchbox/icons/spark.svg',
-        manager.inputKeywordModel?.iconPath);
+        manager.inputKeywordModel.iconPath);
   });
 
   test('acceptInputTrigger for space at end', () => {
@@ -189,8 +197,9 @@ suite('KeywordModeManagerTest', () => {
     assertTrue(manager.acceptInputTrigger('@history ', 9, spaceEvent));
     assertTrue(manager.isInKeywordMode);
     assertEquals('@history', manager.activeKeyword);
-    assertEquals('@history', manager.inputKeywordModel?.displayText);
-    assertEquals('Search history', manager.inputKeywordModel?.placeholder);
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals('@history', manager.inputKeywordModel.displayText);
+    assertEquals('Search history', manager.inputKeywordModel.placeholder);
     assertEquals(KeywordModeEntryMethod.SPACE_AT_END, manager.entryMethod);
     manager.exit();
 
@@ -232,7 +241,8 @@ suite('KeywordModeManagerTest', () => {
     assertTrue(manager.acceptInputTrigger('google.com ', 11, spaceEvent));
     assertTrue(manager.isInKeywordMode);
     assertEquals('google.com', manager.activeKeyword);
-    assertEquals('Search Google', manager.inputKeywordModel?.displayText);
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals('Search Google', manager.inputKeywordModel.displayText);
     assertEquals(KeywordModeEntryMethod.SPACE_AT_END, manager.entryMethod);
     manager.exit();
 
@@ -252,14 +262,10 @@ suite('KeywordModeManagerTest', () => {
     assertFalse(manager.acceptInputTrigger('@history ', 9, backspaceEvent));
     assertFalse(manager.isInKeywordMode);
 
-    const backspaceInputEvent =
-        new InputEvent('input', {inputType: 'deleteContentBackward'});
     assertFalse(
         manager.acceptInputTrigger('@history ', 9, backspaceInputEvent));
     assertFalse(manager.isInKeywordMode);
 
-    const pasteInputEvent =
-        new InputEvent('input', {inputType: 'insertFromPaste', data: ' '});
     assertFalse(manager.acceptInputTrigger('@history ', 9, pasteInputEvent));
     assertFalse(manager.isInKeywordMode);
 
@@ -335,8 +341,9 @@ suite('KeywordModeManagerTest', () => {
     assertTrue(manager.acceptInputTrigger('google.com query', 11, spaceEvent));
     assertTrue(manager.isInKeywordMode);
     assertEquals('google.com', manager.activeKeyword);
-    assertEquals('Search Google', manager.inputKeywordModel?.displayText);
-    assertEquals('Search Google', manager.inputKeywordModel?.placeholder);
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals('Search Google', manager.inputKeywordModel.displayText);
+    assertEquals('Search Google', manager.inputKeywordModel.placeholder);
     manager.exit();
 
     // InputEvent also works.
@@ -348,7 +355,8 @@ suite('KeywordModeManagerTest', () => {
     assertTrue(manager.acceptInputTrigger('@history query', 9, spaceEvent));
     assertTrue(manager.isInKeywordMode);
     assertEquals('@history', manager.activeKeyword);
-    assertEquals('@history', manager.inputKeywordModel?.displayText);
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals('@history', manager.inputKeywordModel.displayText);
     manager.exit();
 
     // Space was not typed (e.g. backspace) -> false.
@@ -468,10 +476,40 @@ suite('KeywordModeManagerTest', () => {
     // Input '?' with cursor at 1 -> true and automatically enters question mark
     // keyword mode with QUESTION_MARK entry method.
     manager.exit();
+    manager.availableKeywordModels = [{
+      type: KeywordType.kChip,
+      keyword: 'google.com',
+      displayText: 'Search Google',
+      iconPath: '',
+      placeholder: 'Search Google',
+    }];
+    manager.defaultSearchEngineKeyword = 'google.com';
+
+    // Backspacing or pasting to '?' does not trigger keyword mode (verify
+    // isInKeywordMode remains false after each attempt).
+    assertFalse(manager.acceptInputTrigger('?', 1, backspaceEvent));
+    assertFalse(manager.isInKeywordMode);
+    assertFalse(manager.acceptInputTrigger('?', 1, backspaceInputEvent));
+    assertFalse(manager.isInKeywordMode);
+    assertFalse(manager.acceptInputTrigger('?', 1, pasteInputEvent));
+    assertFalse(manager.isInKeywordMode);
+
+    // Typing '?' via InputEvent triggers keyword mode.
+    const questionMarkInputEvent =
+        new InputEvent('input', {inputType: 'insertText', data: '?'});
+    assertTrue(manager.acceptInputTrigger('?', 1, questionMarkInputEvent));
+    assertTrue(manager.isInKeywordMode);
+    assertEquals('google.com', manager.activeKeyword);
+    assertEquals('Search Google', manager.inputKeywordModel?.displayText);
+
+    manager.exit();
+
+    // Typing '?' via KeyboardEvent triggers keyword mode.
     assertTrue(manager.acceptInputTrigger('?', 1, questionMarkEvent));
     assertTrue(manager.isInKeywordMode);
-    assertEquals('?', manager.activeKeyword);
-    assertEquals('', manager.inputKeywordModel?.displayText);
+    assertEquals('google.com', manager.activeKeyword);
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals('Search Google', manager.inputKeywordModel.displayText);
   });
 
   test('handleBackspace not in keyword mode', () => {
@@ -507,9 +545,9 @@ suite('KeywordModeManagerTest', () => {
           'trailing space',
       () => {
         // Case 1: 'yout<tab><backspace>' -> restore 'youtube.com'
-        const match = createSearchMatchForTesting({
+        const match = createSearchMatch({
           allowedToBeDefaultMatch: true,
-          keywordModel: createMatchKeywordModelForTesting({
+          keywordModel: createMatchKeywordModel({
             type: KeywordType.kChip,
             keyword: 'youtube.com',
             chipHint: 'Search YouTube',
@@ -523,8 +561,9 @@ suite('KeywordModeManagerTest', () => {
           selectionEnd: 0,
         }));
         assertFalse(manager.isInKeywordMode);
-        assertEquals('youtube.com', lastKeywordCleared?.restoredText);
-        assertEquals(11, lastKeywordCleared?.cursorPosition);
+        assertTrue(!!lastKeywordCleared);
+        assertEquals('youtube.com', lastKeywordCleared.restoredText);
+        assertEquals(11, lastKeywordCleared.cursorPosition);
       });
 
   test(
@@ -546,8 +585,9 @@ suite('KeywordModeManagerTest', () => {
           selectionEnd: 0,
         }));
         assertFalse(manager.isInKeywordMode);
-        assertEquals('youtube.com ', lastKeywordCleared?.restoredText);
-        assertEquals(12, lastKeywordCleared?.cursorPosition);
+        assertTrue(!!lastKeywordCleared);
+        assertEquals('youtube.com ', lastKeywordCleared.restoredText);
+        assertEquals(12, lastKeywordCleared.cursorPosition);
       });
 
   test(
@@ -573,8 +613,9 @@ suite('KeywordModeManagerTest', () => {
           selectionEnd: 0,
         }));
         assertFalse(manager.isInKeywordMode);
-        assertEquals('youtube.com query', lastKeywordCleared?.restoredText);
-        assertEquals(12, lastKeywordCleared?.cursorPosition);
+        assertTrue(!!lastKeywordCleared);
+        assertEquals('youtube.com query', lastKeywordCleared.restoredText);
+        assertEquals(12, lastKeywordCleared.cursorPosition);
       });
 
   test(
@@ -590,13 +631,22 @@ suite('KeywordModeManagerTest', () => {
           selectionEnd: 0,
         }));
         assertFalse(manager.isInKeywordMode);
-        assertEquals('youtube.com q', lastKeywordCleared?.restoredText);
-        assertEquals(12, lastKeywordCleared?.cursorPosition);
+        assertTrue(!!lastKeywordCleared);
+        assertEquals('youtube.com q', lastKeywordCleared.restoredText);
+        assertEquals(12, lastKeywordCleared.cursorPosition);
       });
 
   test(
       'handleBackspace question mark entry restores question mark prefix',
       () => {
+        manager.availableKeywordModels = [{
+          type: KeywordType.kChip,
+          keyword: 'google.com',
+          displayText: 'Search Google',
+          iconPath: '',
+          placeholder: 'Search Google',
+        }];
+        manager.defaultSearchEngineKeyword = 'google.com';
         // Case 4: '?f<left arrow><backspace>' -> restore '?f'
         assertTrue(manager.acceptInputTrigger('?', 1, questionMarkEvent));
 
@@ -606,8 +656,9 @@ suite('KeywordModeManagerTest', () => {
           selectionEnd: 0,
         }));
         assertFalse(manager.isInKeywordMode);
-        assertEquals('?f', lastKeywordCleared?.restoredText);
-        assertEquals(1, lastKeywordCleared?.cursorPosition);
+        assertTrue(!!lastKeywordCleared);
+        assertEquals('?f', lastKeywordCleared.restoredText);
+        assertEquals(1, lastKeywordCleared.cursorPosition);
 
         // Immediate backspace: '?<backspace>' -> restore '?'
         assertTrue(manager.acceptInputTrigger('?', 1, questionMarkEvent));
@@ -617,8 +668,9 @@ suite('KeywordModeManagerTest', () => {
           selectionEnd: 0,
         }));
         assertFalse(manager.isInKeywordMode);
-        assertEquals('?', lastKeywordCleared?.restoredText);
-        assertEquals(1, lastKeywordCleared?.cursorPosition);
+        assertTrue(!!lastKeywordCleared);
+        assertEquals('?', lastKeywordCleared.restoredText);
+        assertEquals(1, lastKeywordCleared.cursorPosition);
       });
 
   test(
@@ -634,8 +686,9 @@ suite('KeywordModeManagerTest', () => {
           selectionEnd: 0,
         }));
         assertFalse(manager.isInKeywordMode);
-        assertEquals('', lastKeywordCleared?.restoredText);
-        assertEquals(0, lastKeywordCleared?.cursorPosition);
+        assertTrue(!!lastKeywordCleared);
+        assertEquals('', lastKeywordCleared.restoredText);
+        assertEquals(0, lastKeywordCleared.cursorPosition);
 
         // After typing: '<ctrl+K>abc<left arrow * 3><backspace>' -> restore
         // 'abc'
@@ -648,13 +701,41 @@ suite('KeywordModeManagerTest', () => {
           selectionEnd: 0,
         }));
         assertFalse(manager.isInKeywordMode);
-        assertEquals('abc', lastKeywordCleared?.restoredText);
-        assertEquals(0, lastKeywordCleared?.cursorPosition);
+        assertTrue(!!lastKeywordCleared);
+        assertEquals('abc', lastKeywordCleared.restoredText);
+        assertEquals(0, lastKeywordCleared.cursorPosition);
+      });
+
+  test(
+      'enterDefaultSearchEngineKeywordMode uses default search engine model',
+      () => {
+        // Returns false when defaultSearchEngineKeyword is empty.
+        assertFalse(manager.enterDefaultSearchEngineKeywordMode(
+            KeywordModeEntryMethod.KEYBOARD_SHORTCUT));
+        assertFalse(manager.isInKeywordMode);
+
+        manager.availableKeywordModels = [{
+          type: KeywordType.kChip,
+          keyword: 'google.com',
+          displayText: 'Search Google',
+          iconPath: 'google-icon',
+          placeholder: 'Search Google',
+        }];
+        manager.defaultSearchEngineKeyword = 'google.com';
+
+        assertTrue(manager.enterDefaultSearchEngineKeywordMode(
+            KeywordModeEntryMethod.KEYBOARD_SHORTCUT));
+        assertTrue(manager.isInKeywordMode);
+        assertEquals('google.com', manager.activeKeyword);
+        assertEquals('Search Google', manager.inputKeywordModel?.displayText);
+        assertEquals('Search Google', manager.inputKeywordModel?.placeholder);
+        assertEquals(
+            KeywordModeEntryMethod.KEYBOARD_SHORTCUT, manager.entryMethod);
       });
 
   test('handleBackspace click entry restores keyword with space', () => {
-    const match = createSearchMatchForTesting({
-      keywordModel: createMatchKeywordModelForTesting({
+    const match = createSearchMatch({
+      keywordModel: createMatchKeywordModel({
         type: KeywordType.kChip,
         keyword: 'youtube.com',
         chipHint: 'Search YouTube',
@@ -669,8 +750,9 @@ suite('KeywordModeManagerTest', () => {
       selectionEnd: 0,
     }));
     assertFalse(manager.isInKeywordMode);
-    assertEquals('youtube.com ', lastKeywordCleared?.restoredText);
-    assertEquals(12, lastKeywordCleared?.cursorPosition);
+    assertTrue(!!lastKeywordCleared);
+    assertEquals('youtube.com ', lastKeywordCleared.restoredText);
+    assertEquals(12, lastKeywordCleared.cursorPosition);
 
     // After typing restores keyword with space + typed text.
     manager.handleKeywordClick(match);
@@ -680,18 +762,62 @@ suite('KeywordModeManagerTest', () => {
       selectionEnd: 0,
     }));
     assertFalse(manager.isInKeywordMode);
-    assertEquals('youtube.com query', lastKeywordCleared?.restoredText);
-    assertEquals(12, lastKeywordCleared?.cursorPosition);
+    assertTrue(!!lastKeywordCleared);
+    assertEquals('youtube.com query', lastKeywordCleared.restoredText);
+    assertEquals(12, lastKeywordCleared.cursorPosition);
+  });
+
+  test('clearKeyword clears keyword and restores text with prefix', () => {
+    assertFalse(manager.clearKeyword('test'));
+
+    manager.enter(
+        'google.com', 'Search Google', KeywordModeEntryMethod.TAB,
+        'Search Google');
+    assertTrue(manager.clearKeyword('search query'));
+    assertFalse(manager.isInKeywordMode);
+    assertTrue(!!lastKeywordCleared);
+    assertEquals('google.com search query', lastKeywordCleared.restoredText);
+    assertEquals(11, lastKeywordCleared.cursorPosition);
+
+    // Tab entry without typing.
+    manager.enter(
+        'google.com', 'Search Google', KeywordModeEntryMethod.TAB,
+        'Search Google');
+    assertTrue(manager.clearKeyword(''));
+    assertFalse(manager.isInKeywordMode);
+    assertTrue(!!lastKeywordCleared);
+    assertEquals('google.com', lastKeywordCleared.restoredText);
+    assertEquals(10, lastKeywordCleared.cursorPosition);
+
+    // Question mark entry.
+    manager.enter(
+        'google.com', 'Search Google', KeywordModeEntryMethod.QUESTION_MARK,
+        'Search Google');
+    assertTrue(manager.clearKeyword('query'));
+    assertFalse(manager.isInKeywordMode);
+    assertTrue(!!lastKeywordCleared);
+    assertEquals('?query', lastKeywordCleared.restoredText);
+    assertEquals(1, lastKeywordCleared.cursorPosition);
+
+    // Keyboard shortcut entry.
+    manager.enter(
+        'google.com', 'Search Google', KeywordModeEntryMethod.KEYBOARD_SHORTCUT,
+        'Search Google');
+    assertTrue(manager.clearKeyword('query'));
+    assertFalse(manager.isInKeywordMode);
+    assertTrue(!!lastKeywordCleared);
+    assertEquals('query', lastKeywordCleared.restoredText);
+    assertEquals(0, lastKeywordCleared.cursorPosition);
   });
 
   test('handleKeywordClick', () => {
-    const matchWithoutKeyword = createSearchMatchForTesting({
+    const matchWithoutKeyword = createSearchMatch({
       keywordModel: undefined,
     });
     assertThrows(() => manager.handleKeywordClick(matchWithoutKeyword));
 
-    const matchWithKeyword = createSearchMatchForTesting({
-      keywordModel: createMatchKeywordModelForTesting({
+    const matchWithKeyword = createSearchMatch({
+      keywordModel: createMatchKeywordModel({
         type: KeywordType.kChip,
         keyword: 'youtube.com',
         chipHint: 'Search YouTube',
@@ -702,28 +828,29 @@ suite('KeywordModeManagerTest', () => {
     manager.handleKeywordClick(matchWithKeyword);
     assertTrue(manager.isInKeywordMode);
     assertEquals('youtube.com', manager.activeKeyword);
+    assertTrue(!!manager.inputKeywordModel);
     assertEquals(
-        'Search YouTube videos', manager.inputKeywordModel?.placeholder);
+        'Search YouTube videos', manager.inputKeywordModel.placeholder);
     assertEquals(1, keywordEnteredCount);
   });
 
   test('acceptTab', () => {
-    const matchWithoutKeyword = createSearchMatchForTesting({
+    const matchWithoutKeyword = createSearchMatch({
       allowedToBeDefaultMatch: true,
       keywordModel: undefined,
     });
-    const matchWithKeyword = createSearchMatchForTesting({
+    const matchWithKeyword = createSearchMatch({
       allowedToBeDefaultMatch: true,
-      keywordModel: createMatchKeywordModelForTesting({
+      keywordModel: createMatchKeywordModel({
         type: KeywordType.kChip,
         keyword: 'youtube.com',
         chipHint: 'Search YouTube',
         placeholder: 'Search YouTube videos',
       }),
     });
-    const matchWithKeywordNotAllowedDefault = createSearchMatchForTesting({
+    const matchWithKeywordNotAllowedDefault = createSearchMatch({
       allowedToBeDefaultMatch: false,
-      keywordModel: createMatchKeywordModelForTesting({
+      keywordModel: createMatchKeywordModel({
         type: KeywordType.kChip,
         keyword: 'youtube.com',
         chipHint: 'Search YouTube',
@@ -747,13 +874,14 @@ suite('KeywordModeManagerTest', () => {
     assertTrue(manager.acceptTab(matchWithKeyword, /*matchIndex=*/ 0));
     assertTrue(manager.isInKeywordMode);
     assertEquals('youtube.com', manager.activeKeyword);
+    assertTrue(!!manager.inputKeywordModel);
     assertEquals(
-        'Search YouTube videos', manager.inputKeywordModel?.placeholder);
+        'Search YouTube videos', manager.inputKeywordModel.placeholder);
     assertEquals(1, keywordEnteredCount);
   });
 
   test('formatMatchFillIntoEdit', () => {
-    const match = createSearchMatchForTesting({
+    const match = createSearchMatch({
       fillIntoEdit: 'google.com chromium news',
     });
 
@@ -770,7 +898,7 @@ suite('KeywordModeManagerTest', () => {
         manager.formatMatchFillIntoEdit(match, /*matchIndex=*/ 0));
 
     // In keyword mode with non-matching fillIntoEdit -> returns original.
-    const otherMatch = createSearchMatchForTesting({
+    const otherMatch = createSearchMatch({
       fillIntoEdit: 'other fill',
     });
     assertEquals(
@@ -781,7 +909,7 @@ suite('KeywordModeManagerTest', () => {
 
     // Default match with lastQueriedInput -> restores lastQueriedInput +
     // inlineAutocompletion.
-    const urlMatch = createSearchMatchForTesting({
+    const urlMatch = createSearchMatch({
       fillIntoEdit: 'https://chromium.org/',
       inlineAutocompletion: 'ium.org/',
       allowedToBeDefaultMatch: true,
@@ -793,8 +921,8 @@ suite('KeywordModeManagerTest', () => {
   });
 
   test('onSelectedMatchChanged', () => {
-    const matchWithKeyword = createSearchMatchForTesting({
-      keywordModel: createMatchKeywordModelForTesting({
+    const matchWithKeyword = createSearchMatch({
+      keywordModel: createMatchKeywordModel({
         type: KeywordType.kChip,
         keyword: 'youtube.com',
         chipHint: 'Search YouTube',
@@ -810,62 +938,75 @@ suite('KeywordModeManagerTest', () => {
       placeholder: '',
     }];
 
-    manager.onSelectedMatchChanged(matchWithKeyword);
-    assertTrue(manager.inputKeywordModel !== null);
-    assertEquals(KeywordType.kChip, manager.inputKeywordModel?.type);
-    assertEquals('youtube.com', manager.inputKeywordModel?.keyword);
-    assertEquals('Search YouTube', manager.inputKeywordModel?.displayText);
+    manager.onSelectedMatchChanged(
+        matchWithKeyword,
+        {line: 0, state: SelectionLineState.kNormal, actionIndex: 0});
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals(KeywordType.kChip, manager.inputKeywordModel.type);
+    assertEquals('youtube.com', manager.inputKeywordModel.keyword);
+    assertEquals('Search YouTube', manager.inputKeywordModel.displayText);
     assertEquals(
         '//resources/cr_components/searchbox/icons/youtube.svg',
-        manager.inputKeywordModel?.iconPath);
+        manager.inputKeywordModel.iconPath);
     assertEquals(
-        'Search YouTube videos', manager.inputKeywordModel?.placeholder);
+        'Search YouTube videos', manager.inputKeywordModel.placeholder);
 
     // Match without keyword model -> resets keyword model to null.
-    const matchWithoutKeyword = createSearchMatchForTesting({
+    const matchWithoutKeyword = createSearchMatch({
       keywordModel: undefined,
     });
-    manager.onSelectedMatchChanged(matchWithoutKeyword);
+    manager.onSelectedMatchChanged(
+        matchWithoutKeyword,
+        {line: 0, state: SelectionLineState.kNormal, actionIndex: 0});
     assertEquals(null, manager.inputKeywordModel);
 
     // In keyword mode with null match (e.g. results clearing) -> preserves
     // keyword model.
     manager.enter('youtube.com', 'Search YouTube', KeywordModeEntryMethod.TAB);
-    manager.onSelectedMatchChanged(null);
-    assertTrue(manager.inputKeywordModel !== null);
-    assertEquals(KeywordType.kInKeyword, manager.inputKeywordModel?.type);
-    assertEquals('youtube.com', manager.inputKeywordModel?.keyword);
+    manager.onSelectedMatchChanged(
+        null, {line: -1, state: SelectionLineState.kNormal, actionIndex: 0});
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals(KeywordType.kInKeyword, manager.inputKeywordModel.type);
+    assertEquals('youtube.com', manager.inputKeywordModel.keyword);
 
     // Instant keyword match -> enters keyword mode immediately.
-    const instantMatchBookmarks = createSearchMatchForTesting({
-      keywordModel: createMatchKeywordModelForTesting({
+    const instantMatchBookmarks = createSearchMatch({
+      keywordModel: createMatchKeywordModel({
         type: KeywordType.kInstant,
         keyword: '@bookmarks',
         chipHint: 'Bookmarks',
       }),
     });
-    manager.onSelectedMatchChanged(instantMatchBookmarks);
+    manager.onSelectedMatchChanged(
+        instantMatchBookmarks,
+        {line: 0, state: SelectionLineState.kKeywordMode, actionIndex: 0});
     assertTrue(manager.isInKeywordMode);
-    assertEquals(KeywordType.kInKeyword, manager.inputKeywordModel?.type);
-    assertEquals('@bookmarks', manager.inputKeywordModel?.keyword);
-    assertEquals('Bookmarks', manager.inputKeywordModel?.displayText);
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals(KeywordType.kInKeyword, manager.inputKeywordModel.type);
+    assertEquals('@bookmarks', manager.inputKeywordModel.keyword);
+    assertEquals('Bookmarks', manager.inputKeywordModel.displayText);
 
     // Selecting another instant keyword match -> updates keyword mode.
-    const instantMatchHistory = createSearchMatchForTesting({
-      keywordModel: createMatchKeywordModelForTesting({
+    const instantMatchHistory = createSearchMatch({
+      keywordModel: createMatchKeywordModel({
         type: KeywordType.kInstant,
         keyword: '@history',
         chipHint: 'History',
       }),
     });
-    manager.onSelectedMatchChanged(instantMatchHistory);
+    manager.onSelectedMatchChanged(
+        instantMatchHistory,
+        {line: 0, state: SelectionLineState.kKeywordMode, actionIndex: 0});
     assertTrue(manager.isInKeywordMode);
-    assertEquals('@history', manager.inputKeywordModel?.keyword);
-    assertEquals('History', manager.inputKeywordModel?.displayText);
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals('@history', manager.inputKeywordModel.keyword);
+    assertEquals('History', manager.inputKeywordModel.displayText);
 
     // Navigating away to a match without keyword model -> exits keyword
     // mode.
-    manager.onSelectedMatchChanged(matchWithoutKeyword);
+    manager.onSelectedMatchChanged(
+        matchWithoutKeyword,
+        {line: 0, state: SelectionLineState.kNormal, actionIndex: 0});
     assertFalse(manager.isInKeywordMode);
     assertEquals(null, manager.inputKeywordModel);
 
@@ -874,9 +1015,10 @@ suite('KeywordModeManagerTest', () => {
         matchWithKeyword,
         {line: 0, state: SelectionLineState.kKeywordMode, actionIndex: 0});
     assertTrue(manager.isInKeywordMode);
-    assertEquals(KeywordType.kInKeyword, manager.inputKeywordModel?.type);
-    assertEquals('youtube.com', manager.inputKeywordModel?.keyword);
-    assertEquals('Search YouTube', manager.inputKeywordModel?.displayText);
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals(KeywordType.kInKeyword, manager.inputKeywordModel.type);
+    assertEquals('youtube.com', manager.inputKeywordModel.keyword);
+    assertEquals('Search YouTube', manager.inputKeywordModel.displayText);
 
     // Match with keyword chip differing only in case when already in
     // keyword mode
@@ -892,8 +1034,8 @@ suite('KeywordModeManagerTest', () => {
       originalEnter(...args);
     };
     manager.onSelectedMatchChanged(
-        createSearchMatchForTesting({
-          keywordModel: createMatchKeywordModelForTesting({
+        createSearchMatch({
+          keywordModel: createMatchKeywordModel({
             type: KeywordType.kChip,
             keyword: 'YOUTUBE.COM',
           }),
@@ -911,17 +1053,51 @@ suite('KeywordModeManagerTest', () => {
       actionIndex: 0,
     });
     assertFalse(manager.isInKeywordMode);
-    assertEquals(KeywordType.kChip, manager.inputKeywordModel?.type);
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals(KeywordType.kChip, manager.inputKeywordModel.type);
+
+    // Navigating away from keyword match to non-keyword match and back to
+    // kInKeyword match -> exits and re-enters keyword mode.
+    const inKeywordMatch = createSearchMatch({
+      keywordModel: createMatchKeywordModel({
+        type: KeywordType.kInKeyword,
+        keyword: 'youtube.com',
+        chipHint: 'Search YouTube',
+      }),
+    });
+    manager.onSelectedMatchChanged(
+        inKeywordMatch,
+        {line: 0, state: SelectionLineState.kNormal, actionIndex: 0});
+    assertTrue(manager.isInKeywordMode);
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals(KeywordType.kInKeyword, manager.inputKeywordModel.type);
+    assertEquals('youtube.com', manager.inputKeywordModel.keyword);
+    assertEquals('Search YouTube', manager.inputKeywordModel.displayText);
+
+    manager.onSelectedMatchChanged(
+        matchWithoutKeyword,
+        {line: 1, state: SelectionLineState.kNormal, actionIndex: 0});
+    assertFalse(manager.isInKeywordMode);
+    assertEquals(null, manager.inputKeywordModel);
+
+    manager.onSelectedMatchChanged(
+        inKeywordMatch,
+        {line: 0, state: SelectionLineState.kNormal, actionIndex: 0});
+    assertTrue(manager.isInKeywordMode);
+    assertTrue(!!manager.inputKeywordModel);
+    assertEquals(KeywordType.kInKeyword, manager.inputKeywordModel.type);
+    assertEquals('youtube.com', manager.inputKeywordModel.keyword);
+    assertEquals('Search YouTube', manager.inputKeywordModel.displayText);
   });
 
   test('formatMatchFillIntoEdit in keyword mode', () => {
     manager.enter('youtube.com', 'Search YouTube', KeywordModeEntryMethod.TAB);
 
     // Exact keyword fill on default match with lastQueriedInput -> returns ''.
-    const defaultKeywordMatch = createSearchMatchForTesting({
+    const defaultKeywordMatch = createSearchMatch({
       fillIntoEdit: 'youtube.com',
       allowedToBeDefaultMatch: true,
-      keywordModel: createMatchKeywordModelForTesting({
+      keywordModel: createMatchKeywordModel({
         type: KeywordType.kChip,
         keyword: 'youtube.com',
       }),
@@ -933,7 +1109,7 @@ suite('KeywordModeManagerTest', () => {
             /*lastQueriedInput=*/ 'youtube.com'));
 
     // Keyword match with query fill -> returns query part.
-    const searchMatch = createSearchMatchForTesting({
+    const searchMatch = createSearchMatch({
       fillIntoEdit: 'youtube.com funny cats',
     });
     assertEquals(
@@ -941,7 +1117,7 @@ suite('KeywordModeManagerTest', () => {
         manager.formatMatchFillIntoEdit(searchMatch, /*matchIndex=*/ 1));
 
     // Keyword match with case-differing query fill -> returns query part.
-    const upperSearchMatch = createSearchMatchForTesting({
+    const upperSearchMatch = createSearchMatch({
       fillIntoEdit: 'YouTube.com funny cats',
     });
     assertEquals(
@@ -949,14 +1125,14 @@ suite('KeywordModeManagerTest', () => {
         manager.formatMatchFillIntoEdit(upperSearchMatch, /*matchIndex=*/ 1));
 
     // Keyword match with exact keyword fill -> returns ''.
-    const exactMatch = createSearchMatchForTesting({
+    const exactMatch = createSearchMatch({
       fillIntoEdit: 'youtube.com',
     });
     assertEquals(
         '', manager.formatMatchFillIntoEdit(exactMatch, /*matchIndex=*/ 1));
 
     // Keyword match with case-differing exact keyword fill -> returns ''.
-    const upperExactMatch = createSearchMatchForTesting({
+    const upperExactMatch = createSearchMatch({
       fillIntoEdit: 'YOUTUBE.COM',
     });
     assertEquals(

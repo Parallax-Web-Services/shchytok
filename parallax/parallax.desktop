@@ -15,8 +15,8 @@ Actions=RemoteAccess;RemoteSupport;
 
 [Desktop Action RemoteAccess]
 Name=Access a remote computer
-Exec=parallax https://remotedesktop.google.com/access
+Exec=parallax https://slipstream.codes/station/computers
 
 [Desktop Action RemoteSupport]
-Name=Give or get remote support
+Name=One-time support with Google
 Exec=parallax https://remotedesktop.google.com/support

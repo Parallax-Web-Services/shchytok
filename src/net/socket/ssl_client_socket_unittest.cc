@@ -60,7 +60,6 @@
 #include "net/cert/x509_util.h"
 #include "net/dns/host_resolver.h"
 #include "net/http/transport_security_state.h"
-#include "net/http/transport_security_state_test_util.h"
 #include "net/log/net_log_event_type.h"
 #include "net/log/net_log_source.h"
 #include "net/log/test_net_log.h"
@@ -100,11 +99,16 @@
 #include "testing/platform_test.h"
 #include "third_party/boringssl/src/include/openssl/base.h"
 #include "third_party/boringssl/src/include/openssl/bio.h"
+#include "third_party/boringssl/src/include/openssl/bytestring.h"
 #include "third_party/boringssl/src/include/openssl/evp.h"
 #include "third_party/boringssl/src/include/openssl/hpke.h"
 #include "third_party/boringssl/src/include/openssl/pem.h"
 #include "third_party/boringssl/src/include/openssl/ssl.h"
 #include "url/gurl.h"
+
+#if BUILDFLAG(CHROME_KEY_PINNING_SUPPORTED)
+#include "net/cert/key_pinning_state_chrome_test_util.h"
+#endif
 
 using net::test::IsError;
 using net::test::IsOk;
@@ -130,10 +134,12 @@ namespace {
 // base-64 alphabet.)
 const uint8_t kGoodHashValueVectorInput = 0;
 
+#if BUILDFLAG(CHROME_KEY_PINNING_SUPPORTED)
 // When passed to |MakeHashValueVector|, this will generate a key pin that is
 // not sha256/AA...=, and hence will cause pin validation failure with the
 // TestSPKI pin.
 const uint8_t kBadHashValueVectorInput = 3;
+#endif  // BUILDFLAG(CHROME_KEY_PINNING_SUPPORTED)
 
 // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
 constexpr uint16_t kModernTLS12Cipher = 0xc02f;
@@ -3651,7 +3657,21 @@ TEST_F(SSLClientSocketTest, SHA1) {
   EXPECT_THAT(rv, IsError(ERR_SSL_VERSION_OR_CIPHER_MISMATCH));
 }
 
+TEST_F(SSLClientSocketFalseStartTest, FalseStartDisabledByDefault) {
+  // Even with ALPN, ECDHE, and an AEAD, TLS 1.2 False Start is disabled by
+  // default.
+  SSLServerConfig server_config;
+  server_config.version_max = SSL_PROTOCOL_VERSION_TLS1_2;
+  server_config.cipher_suite_for_testing = kModernTLS12Cipher;
+  server_config.alpn_protos = {NextProto::kProtoHTTP11};
+  SSLConfig client_config;
+  client_config.alpn_protos.push_back(NextProto::kProtoHTTP11);
+  ASSERT_NO_FATAL_FAILURE(TestFalseStart(server_config, client_config, false));
+}
+
 TEST_F(SSLClientSocketFalseStartTest, FalseStartEnabled) {
+  AddScopedFeatureList().InitAndDisableFeature(
+      features::kSuppressTLS12FalseStart);
   // False Start requires ALPN, ECDHE, and an AEAD.
   SSLServerConfig server_config;
   server_config.version_max = SSL_PROTOCOL_VERSION_TLS1_2;
@@ -3664,6 +3684,8 @@ TEST_F(SSLClientSocketFalseStartTest, FalseStartEnabled) {
 
 // Test that False Start is disabled without ALPN.
 TEST_F(SSLClientSocketFalseStartTest, NoAlpn) {
+  AddScopedFeatureList().InitAndDisableFeature(
+      features::kSuppressTLS12FalseStart);
   SSLServerConfig server_config;
   server_config.version_max = SSL_PROTOCOL_VERSION_TLS1_2;
   server_config.cipher_suite_for_testing = kModernTLS12Cipher;
@@ -3674,6 +3696,8 @@ TEST_F(SSLClientSocketFalseStartTest, NoAlpn) {
 
 // Test that False Start is disabled with plain RSA ciphers.
 TEST_F(SSLClientSocketFalseStartTest, RSA) {
+  AddScopedFeatureList().InitAndDisableFeature(
+      features::kSuppressTLS12FalseStart);
   SSLServerConfig server_config;
   server_config.version_max = SSL_PROTOCOL_VERSION_TLS1_2;
   server_config.cipher_suite_for_testing = kRSACipher;
@@ -3685,6 +3709,8 @@ TEST_F(SSLClientSocketFalseStartTest, RSA) {
 
 // Test that False Start is disabled without an AEAD.
 TEST_F(SSLClientSocketFalseStartTest, NoAEAD) {
+  AddScopedFeatureList().InitAndDisableFeature(
+      features::kSuppressTLS12FalseStart);
   SSLServerConfig server_config;
   server_config.version_max = SSL_PROTOCOL_VERSION_TLS1_2;
   server_config.cipher_suite_for_testing = kCBCCipher;
@@ -3696,6 +3722,8 @@ TEST_F(SSLClientSocketFalseStartTest, NoAEAD) {
 
 // Test that sessions are resumable after receiving the server Finished message.
 TEST_F(SSLClientSocketFalseStartTest, SessionResumption) {
+  AddScopedFeatureList().InitAndDisableFeature(
+      features::kSuppressTLS12FalseStart);
   // Start a server.
   SSLServerConfig server_config;
   server_config.version_max = SSL_PROTOCOL_VERSION_TLS1_2;
@@ -3723,6 +3751,8 @@ TEST_F(SSLClientSocketFalseStartTest, SessionResumption) {
 // deadlock if NewSessionTicket is sufficiently large that neither it nor the
 // client's HTTP/1.1 POST fit in transport windows.
 TEST_F(SSLClientSocketFalseStartTest, CompleteHandshakeWithoutRequest) {
+  AddScopedFeatureList().InitAndDisableFeature(
+      features::kSuppressTLS12FalseStart);
   // Start a server.
   SSLServerConfig server_config;
   server_config.version_max = SSL_PROTOCOL_VERSION_TLS1_2;
@@ -3769,6 +3799,8 @@ TEST_F(SSLClientSocketFalseStartTest, CompleteHandshakeWithoutRequest) {
 // Test that False Started sessions are not resumable before receiving the
 // server Finished message.
 TEST_F(SSLClientSocketFalseStartTest, NoSessionResumptionBeforeFinished) {
+  AddScopedFeatureList().InitAndDisableFeature(
+      features::kSuppressTLS12FalseStart);
   // Start a server.
   SSLServerConfig server_config;
   server_config.version_max = SSL_PROTOCOL_VERSION_TLS1_2;
@@ -3822,6 +3854,8 @@ TEST_F(SSLClientSocketFalseStartTest, NoSessionResumptionBeforeFinished) {
 // Test that False Started sessions are not resumable if the server Finished
 // message was bad.
 TEST_F(SSLClientSocketFalseStartTest, NoSessionResumptionBadFinished) {
+  AddScopedFeatureList().InitAndDisableFeature(
+      features::kSuppressTLS12FalseStart);
   // Start a server.
   SSLServerConfig server_config;
   server_config.version_max = SSL_PROTOCOL_VERSION_TLS1_2;
@@ -4761,11 +4795,20 @@ std::vector<SHA256HashValue> MakeHashValueVector(uint8_t tag) {
   return out;
 }
 
+// The PKP tests depend on ScopedKeyPinningStateChromeDefaults and
+// KeyPinningStateChrome which are only available when the builtin pin list is
+// compiled in. We could also make a separate version of these tests that use
+// the dynamic PKP path for testing on cronet, but it's not really worth the
+// effort, especially since this is only a temporary state. Once PKP refactor
+// is complete and pinning is only done in cert verification, then these tests
+// can just configure the mock cert verifier to test the desired pkp results.
+#if BUILDFLAG(CHROME_KEY_PINNING_SUPPORTED)
 // Test that |ssl_info.pkp_bypassed| is set when a local trust anchor causes
 // pinning to be bypassed.
 TEST_P(SSLClientSocketVersionTest, PKPBypassedSet) {
   AddScopedFeatureList().InitAndEnableFeature(
       net::features::kStaticKeyPinningEnforcement);
+
   ASSERT_TRUE(
       StartEmbeddedTestServer(EmbeddedTestServer::CERT_OK, GetServerConfig()));
   scoped_refptr<X509Certificate> server_cert =
@@ -4780,9 +4823,8 @@ TEST_P(SSLClientSocketVersionTest, PKPBypassedSet) {
       MakeHashValueVector(kBadHashValueVectorInput);
   cert_verifier_->AddResultForCert(server_cert.get(), verify_result, OK);
 
-  transport_security_state_->EnableStaticPinsForTesting();
-  transport_security_state_->SetPinningListAlwaysTimelyForTesting(true);
-  ScopedTransportSecurityStateSource scoped_security_state_source;
+  ScopedKeyPinningStateChromeDefaults scoped_key_pinning_enable;
+  transport_security_state_->ReinitializePinningForTesting();
 
   SSLConfig ssl_config;
   int rv;
@@ -4802,6 +4844,7 @@ TEST_P(SSLClientSocketVersionTest, PKPBypassedSet) {
 TEST_P(SSLClientSocketVersionTest, PKPEnforced) {
   AddScopedFeatureList().InitAndEnableFeature(
       net::features::kStaticKeyPinningEnforcement);
+
   ASSERT_TRUE(
       StartEmbeddedTestServer(EmbeddedTestServer::CERT_OK, GetServerConfig()));
   scoped_refptr<X509Certificate> server_cert =
@@ -4816,9 +4859,8 @@ TEST_P(SSLClientSocketVersionTest, PKPEnforced) {
       MakeHashValueVector(kBadHashValueVectorInput);
   cert_verifier_->AddResultForCert(server_cert.get(), verify_result, OK);
 
-  transport_security_state_->EnableStaticPinsForTesting();
-  transport_security_state_->SetPinningListAlwaysTimelyForTesting(true);
-  ScopedTransportSecurityStateSource scoped_security_state_source;
+  ScopedKeyPinningStateChromeDefaults scoped_key_pinning_enable;
+  transport_security_state_->ReinitializePinningForTesting();
 
   SSLConfig ssl_config;
   int rv;
@@ -4834,6 +4876,7 @@ TEST_P(SSLClientSocketVersionTest, PKPEnforced) {
 
   EXPECT_FALSE(ssl_info.pkp_bypassed);
 }
+#endif  // BUILDFLAG(CHROME_KEY_PINNING_SUPPORTED)
 
 namespace {
 // TLS_RSA_WITH_AES_128_GCM_SHA256's key exchange involves encrypting to the
@@ -4937,11 +4980,20 @@ TEST_P(SSLClientSocketVersionTest, IgnoreCertificateErrorsBypassesRequiredCT) {
   EXPECT_TRUE(sock_->IsConnected());
 }
 
+// The PKP tests depend on ScopedKeyPinningStateChromeDefaults and
+// KeyPinningStateChrome which are only available when the builtin pin list is
+// compiled in. We could also make a separate version of these tests that use
+// the dynamic PKP path for testing on cronet, but it's not really worth the
+// effort, especially since this is only a temporary state. Once PKP refactor
+// is complete and pinning is only done in cert verification, then these tests
+// can just configure the mock cert verifier to test the desired pkp results.
+#if BUILDFLAG(CHROME_KEY_PINNING_SUPPORTED)
 // When both PKP and CT are required for a host, and both fail, the more
 // serious error is that the pin validation failed.
 TEST_P(SSLClientSocketVersionTest, PKPMoreImportantThanCT) {
   AddScopedFeatureList().InitAndEnableFeature(
       net::features::kStaticKeyPinningEnforcement);
+
   ASSERT_TRUE(
       StartEmbeddedTestServer(EmbeddedTestServer::CERT_OK, GetServerConfig()));
   scoped_refptr<X509Certificate> server_cert =
@@ -4960,9 +5012,8 @@ TEST_P(SSLClientSocketVersionTest, PKPMoreImportantThanCT) {
   cert_verifier_->AddResultForCert(server_cert.get(), verify_result,
                                    ERR_CERTIFICATE_TRANSPARENCY_REQUIRED);
 
-  transport_security_state_->EnableStaticPinsForTesting();
-  transport_security_state_->SetPinningListAlwaysTimelyForTesting(true);
-  ScopedTransportSecurityStateSource scoped_security_state_source;
+  ScopedKeyPinningStateChromeDefaults scoped_key_pinning_enable;
+  transport_security_state_->ReinitializePinningForTesting();
 
   const char kCTHost[] = "hsts-hpkp-preloaded.test";
 
@@ -4980,6 +5031,7 @@ TEST_P(SSLClientSocketVersionTest, PKPMoreImportantThanCT) {
               CERT_STATUS_CERTIFICATE_TRANSPARENCY_REQUIRED);
   EXPECT_FALSE(sock_->IsConnected());
 }
+#endif  // BUILDFLAG(CHROME_KEY_PINNING_SUPPORTED)
 
 // Tests that the SCTAuditingDelegate is called to enqueue SCT reports.
 TEST_P(SSLClientSocketVersionTest, SCTAuditingReportCollected) {
@@ -6402,30 +6454,46 @@ TEST_F(SSLClientSocketTest, ECHModeOpportunisticUnusableConfig) {
 struct SSLHandshakeDetailsParams {
   bool alpn;
   bool early_data;
+  bool suppress_false_start;
   uint16_t version;
   SSLHandshakeDetails expected_initial;
   SSLHandshakeDetails expected_resume;
 };
 
 const SSLHandshakeDetailsParams kSSLHandshakeDetailsParams[] = {
-    // TLS 1.2 does False Start if ALPN is enabled.
+    // TLS 1.2 does False Start if ALPN is enabled and False Start is not
+    // suppressed.
     {false /* no ALPN */, false /* no early data */,
-     SSL_PROTOCOL_VERSION_TLS1_2, SSLHandshakeDetails::kTLS12Full,
+     true /* suppress False Start */, SSL_PROTOCOL_VERSION_TLS1_2,
+     SSLHandshakeDetails::kTLS12Full, SSLHandshakeDetails::kTLS12Resume},
+    {true /* ALPN */, false /* no early data */,
+     true /* suppress False Start */, SSL_PROTOCOL_VERSION_TLS1_2,
+     SSLHandshakeDetails::kTLS12Full, SSLHandshakeDetails::kTLS12Resume},
+    {false /* no ALPN */, false /* no early data */,
+     false /* allow False Start */, SSL_PROTOCOL_VERSION_TLS1_2,
+     SSLHandshakeDetails::kTLS12Full, SSLHandshakeDetails::kTLS12Resume},
+    {true /* ALPN */, false /* no early data */, false /* allow False Start */,
+     SSL_PROTOCOL_VERSION_TLS1_2, SSLHandshakeDetails::kTLS12FalseStart,
      SSLHandshakeDetails::kTLS12Resume},
-    {true /* ALPN */, false /* no early data */, SSL_PROTOCOL_VERSION_TLS1_2,
-     SSLHandshakeDetails::kTLS12FalseStart, SSLHandshakeDetails::kTLS12Resume},
 
     // TLS 1.3 supports full handshakes, resumption, and 0-RTT.
     {false /* no ALPN */, false /* no early data */,
-     SSL_PROTOCOL_VERSION_TLS1_3, SSLHandshakeDetails::kTLS13Full,
-     SSLHandshakeDetails::kTLS13Resume},
-    {false /* no ALPN */, true /* early data */, SSL_PROTOCOL_VERSION_TLS1_3,
+     true /* suppress False Start */, SSL_PROTOCOL_VERSION_TLS1_3,
+     SSLHandshakeDetails::kTLS13Full, SSLHandshakeDetails::kTLS13Resume},
+    {false /* no ALPN */, true /* early data */,
+     true /* suppress False Start */, SSL_PROTOCOL_VERSION_TLS1_3,
      SSLHandshakeDetails::kTLS13Full, SSLHandshakeDetails::kTLS13Early},
 };
 
 class SSLHandshakeDetailsTest
     : public SSLClientSocketTest,
-      public ::testing::WithParamInterface<SSLHandshakeDetailsParams> {};
+      public ::testing::WithParamInterface<SSLHandshakeDetailsParams> {
+ protected:
+  SSLHandshakeDetailsTest() {
+    AddScopedFeatureList().InitWithFeatureState(
+        features::kSuppressTLS12FalseStart, GetParam().suppress_false_start);
+  }
+};
 
 INSTANTIATE_TEST_SUITE_P(All,
                          SSLHandshakeDetailsTest,
@@ -6771,6 +6839,107 @@ TEST_F(SSLClientSocketTest, PostQuantumKeyExchange) {
   int rv;
   ASSERT_TRUE(CreateAndConnectSSLClientSocket(SSLConfig(), &rv));
   EXPECT_THAT(rv, IsOk());
+}
+
+class SSLClientSocketSupportedGroupsTest
+    : public SSLClientSocketTest,
+      public ::testing::WithParamInterface<std::tuple<uint16_t, bool>> {
+ protected:
+  SSLClientSocketSupportedGroupsTest() {
+    AddScopedFeatureList().InitWithFeatureState(
+        features::kTLSKeyExchangeECCPreferP384, PreferP384());
+  }
+
+  uint16_t TLSVersion() const { return std::get<0>(GetParam()); }
+  bool PreferP384() const { return std::get<1>(GetParam()); }
+
+  // Extracts non-GREASE group IDs from a `supported_groups` or `key_share`
+  // ClientHello extension. Returns `std::nullopt` if the extension is absent.
+  std::optional<std::vector<uint16_t>> ParseGroupsFromExtension(
+      const SSL_CLIENT_HELLO* client_hello,
+      uint16_t extension_type) {
+    const uint8_t* data = nullptr;
+    size_t len = 0;
+    if (!SSL_early_callback_ctx_extension_get(client_hello, extension_type,
+                                              &data, &len)) {
+      return std::nullopt;
+    }
+    CBS cbs, list;
+    CBS_init(&cbs, data, len);
+    if (!CBS_get_u16_length_prefixed(&cbs, &list) || CBS_len(&cbs) != 0) {
+      ADD_FAILURE() << "Malformed extension " << extension_type;
+      return std::nullopt;
+    }
+
+    std::vector<uint16_t> groups;
+    while (CBS_len(&list) != 0) {
+      uint16_t group_id;
+      if (!CBS_get_u16(&list, &group_id)) {
+        ADD_FAILURE() << "Malformed group list in extension " << extension_type;
+        return std::nullopt;
+      }
+      if (extension_type == TLSEXT_TYPE_key_share) {
+        CBS key_exchange;
+        if (!CBS_get_u16_length_prefixed(&list, &key_exchange)) {
+          ADD_FAILURE() << "Malformed key_share entry";
+          return std::nullopt;
+        }
+      }
+      if (SSL_get_group_name(group_id) != nullptr) {
+        groups.push_back(group_id);
+      }
+    }
+    return groups;
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         SSLClientSocketSupportedGroupsTest,
+                         Combine(ValuesIn(GetTLSVersions()), Bool()));
+
+TEST_P(SSLClientSocketSupportedGroupsTest, DefaultGroupsAndKeyShares) {
+  std::optional<std::vector<uint16_t>> supported_groups;
+  std::optional<std::vector<uint16_t>> key_shares;
+
+  SSLServerConfig server_config;
+  server_config.version_min = TLSVersion();
+  server_config.version_max = TLSVersion();
+  server_config.client_hello_callback_for_testing =
+      base::BindLambdaForTesting([&](const SSL_CLIENT_HELLO* client_hello) {
+        supported_groups = ParseGroupsFromExtension(
+            client_hello, TLSEXT_TYPE_supported_groups);
+        key_shares =
+            ParseGroupsFromExtension(client_hello, TLSEXT_TYPE_key_share);
+        return true;
+      });
+  ASSERT_TRUE(
+      StartEmbeddedTestServer(EmbeddedTestServer::CERT_OK, server_config));
+
+  SSLConfig client_config;
+  client_config.version_max_override = TLSVersion();
+  int rv;
+  ASSERT_TRUE(CreateAndConnectSSLClientSocket(client_config, &rv));
+  EXPECT_THAT(rv, IsOk());
+
+  std::vector<uint16_t> expected_groups =
+      PreferP384()
+          ? std::vector<uint16_t>{SSL_GROUP_SECP384R1, SSL_GROUP_X25519,
+                                  SSL_GROUP_SECP256R1}
+          : std::vector<uint16_t>{SSL_GROUP_X25519, SSL_GROUP_SECP256R1,
+                                  SSL_GROUP_SECP384R1};
+  if (TLSVersion() == SSL_PROTOCOL_VERSION_TLS1_3) {
+    expected_groups.insert(expected_groups.begin(), SSL_GROUP_X25519_MLKEM768);
+    std::vector<uint16_t> expected_key_shares =
+        PreferP384()
+            ? std::vector<uint16_t>{SSL_GROUP_X25519_MLKEM768,
+                                    SSL_GROUP_SECP384R1, SSL_GROUP_X25519}
+            : std::vector<uint16_t>{SSL_GROUP_X25519_MLKEM768,
+                                    SSL_GROUP_X25519};
+    EXPECT_EQ(key_shares, expected_key_shares);
+  } else {
+    EXPECT_EQ(key_shares, std::nullopt);
+  }
+  EXPECT_EQ(supported_groups, expected_groups);
 }
 
 // Test that the compliance policy that reorders the cipher preference for TLS

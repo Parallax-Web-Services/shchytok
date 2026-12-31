@@ -2,7 +2,7 @@
 
 Parallax is a full Chromium source fork. The Chromium snapshot lives in `src/`; Parallax branding, build presets and maintenance tools live in `parallax/`. The browser is compiled from Chromium's `chrome` target.
 
-The source is pinned to Chromium **155.0.8059.84**, revision `5869fe313571d75152b77813cf0a4ee26a4e6df0`. The exact depot_tools revision and original orbital logo checksum are recorded in [upstream.json](upstream.json). The logo is copied from the existing marketing repository's `public/assets/Parallax Mark.svg`, preserving its SVG paths.
+The source is pinned to Chromium **159.0.8154.113**, revision `d5259508ce2741a8a95a777bc5322901f84ffbf2`. The exact depot_tools revision and original orbital logo checksum are recorded in [upstream.json](upstream.json). The logo is copied from the existing marketing repository's `public/assets/Parallax Mark.svg`, preserving its SVG paths.
 
 The same source also supports the native Ash `os-development` target. See [the Parallax Station guide](os/README.md) for its build, separate profile, native resource validation, and the future bootable ChromiumOS image milestone.
 
@@ -139,6 +139,6 @@ The read-only verifier checks the compiled English product names and company, re
 
 Use `--configuration development` to select `src/out/ParallaxDevelopment` automatically. For the native system build, [the Parallax Station resource instructions](os/README.md#validate-native-system-branding) add `ash/strings:strings_grit` and `--configuration os-development`, which also validates the compiled Parallax Station identity in the browser and Ash packs.
 
-Upstream references: [Linux build instructions](https://chromium.googlesource.com/chromium/src/+/refs/tags/155.0.8059.84/docs/linux/build_instructions.md), [pinned DEPS](https://chromium.googlesource.com/chromium/src/+/5869fe313571d75152b77813cf0a4ee26a4e6df0/DEPS), and [gclient source](https://chromium.googlesource.com/chromium/tools/depot_tools/+/d38909eb68d85b91259f4bf20fe5ebcd38461bc2/gclient.py).
+Upstream references: [Linux build instructions](https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.113/docs/linux/build_instructions.md), [pinned DEPS](https://chromium.googlesource.com/chromium/src/+/d5259508ce2741a8a95a777bc5322901f84ffbf2/DEPS), and [gclient source](https://chromium.googlesource.com/chromium/tools/depot_tools/+/d38909eb68d85b91259f4bf20fe5ebcd38461bc2/gclient.py).
 
 Chromium and its dependencies retain their own licenses and notices in the source tree. Preserve them in redistributed source and browser packages.

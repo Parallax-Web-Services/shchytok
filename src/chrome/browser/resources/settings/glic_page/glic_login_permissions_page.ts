@@ -29,9 +29,6 @@ import {getHtml} from './glic_login_permissions_page.html.js';
 const SettingsGlicLoginPermissionsPageElementBase =
     RouteObserverMixinLit(WebUiListenerMixinLit(I18nMixinLit(CrLitElement)));
 
-export type GlicLoginPermissionsPageElement =
-    SettingsGlicLoginPermissionsPageElement;
-
 export class SettingsGlicLoginPermissionsPageElement extends
     SettingsGlicLoginPermissionsPageElementBase {
   static get is() {
@@ -51,8 +48,11 @@ export class SettingsGlicLoginPermissionsPageElement extends
       actorLoginPermissions_: {type: Array},
       isOnline_: {type: Boolean},
       selectedPermissionToRemove_: {type: Object},
+      routePath: {type: String},
     };
   }
+
+  accessor routePath: string = '';
 
   protected accessor actorLoginPermissions_: LoginPermission[] = [];
   protected accessor selectedPermissionToRemove_: LoginPermission|null = null;

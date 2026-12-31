@@ -5,17 +5,23 @@
 #include "content/browser/file_system_access/file_system_access_handle_base.h"
 
 #include <memory>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "base/barrier_callback.h"
 #include "base/base_paths.h"
 #include "base/feature_list.h"
+#include "base/files/file_enumerator.h"
 #include "base/files/file_path.h"
+#include "base/files/file_util.h"
 #include "base/files/safe_base_name.h"
 #include "base/functional/bind.h"
 #include "base/path_service.h"
 #include "base/strings/strcat.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/sequenced_task_runner.h"
+#include "base/task/thread_pool.h"
 #include "content/browser/file_system_access/features.h"
 #include "content/browser/file_system_access/file_system_access_directory_handle_impl.h"
 #include "content/browser/file_system_access/file_system_access_error.h"
@@ -33,6 +39,7 @@
 #include "storage/common/file_system/file_system_types.h"
 #include "storage/common/file_system/file_system_util.h"
 #include "third_party/blink/public/common/features_generated.h"
+#include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/mojom/file_system_access/file_system_access_error.mojom-forward.h"
 
 namespace content {
@@ -42,6 +49,158 @@ using LockHandle = FileSystemAccessLockManager::LockHandle;
 namespace {
 std::string GetURLDisplayName(const storage::FileSystemURL& url) {
   return base::UTF16ToUTF8(url.path().BaseName().LossyDisplayName());
+}
+
+using HandleType = FileSystemAccessPermissionContext::HandleType;
+using EntryList = std::vector<std::pair<base::FilePath, HandleType>>;
+
+// Returns whether the sensitive entry blocklist matches `url` by its path. It
+// never matches external paths, and it matches Android content URIs by their
+// provider, which a move does not change.
+bool IsMatchedByPath(const storage::FileSystemURL& url) {
+  return url.type() == storage::kFileSystemTypeLocal
+#if BUILDFLAG(IS_ANDROID)
+         && !url.path().IsContentUri()
+#endif
+      ;
+}
+
+// Lists the entries under `dir` as paths relative to it with handle types, or
+// returns std::nullopt if any entry cannot be listed, so that none escapes a
+// check. Walks one directory at a time instead of using a recursive
+// base::FileEnumerator, which silently skips subtrees it cannot inspect, such
+// as OneDrive placeholders on Windows. Must run on a blocking thread.
+std::optional<EntryList> GetDescendants(const base::FilePath& dir) {
+  int file_type =
+      base::FileEnumerator::FILES | base::FileEnumerator::DIRECTORIES;
+#if BUILDFLAG(IS_POSIX) || BUILDFLAG(IS_FUCHSIA)
+  file_type |= base::FileEnumerator::SHOW_SYM_LINKS;
+#endif
+  EntryList descendants;
+  std::vector<base::FilePath> pending_dirs = {dir};
+  while (!pending_dirs.empty()) {
+    const base::FilePath current_dir = std::move(pending_dirs.back());
+    pending_dirs.pop_back();
+    base::FileEnumerator enumerator(
+        current_dir, /*recursive=*/false, file_type,
+        base::FilePath::StringType(),
+        base::FileEnumerator::FolderSearchPolicy::ALL,
+        base::FileEnumerator::ErrorPolicy::STOP_ENUMERATION);
+    // Read only by the POSIX check below.
+    [[maybe_unused]] size_t entry_count = 0;
+    for (base::FilePath path = enumerator.Next(); !path.empty();
+         path = enumerator.Next()) {
+      ++entry_count;
+      // List links as files instead of descending into them: a move carries the
+      // link, not its target.
+      const bool is_directory =
+          enumerator.GetInfo().IsDirectory() && !base::IsLink(path);
+      base::FilePath relative_path;
+      if (!dir.AppendRelativePath(path, &relative_path)) {
+        return std::nullopt;
+      }
+      descendants.emplace_back(
+          std::move(relative_path),
+          is_directory ? HandleType::kDirectory : HandleType::kFile);
+      if (is_directory) {
+        pending_dirs.push_back(std::move(path));
+      }
+    }
+    if (enumerator.GetError() != base::File::FILE_OK) {
+      return std::nullopt;
+    }
+#if BUILDFLAG(IS_POSIX) || BUILDFLAG(IS_FUCHSIA)
+    // Even with STOP_ENUMERATION, the enumerator skips entries it cannot
+    // lstat(), such as those of a directory that is readable but not
+    // searchable. Count the names with readdir() alone, and fail closed if an
+    // entry is missing.
+    base::FileEnumerator names(
+        current_dir, /*recursive=*/false, base::FileEnumerator::NAMES_ONLY,
+        base::FilePath::StringType(),
+        base::FileEnumerator::FolderSearchPolicy::ALL,
+        base::FileEnumerator::ErrorPolicy::STOP_ENUMERATION);
+    size_t name_count = 0;
+    for (base::FilePath name = names.Next(); !name.empty();
+         name = names.Next()) {
+      ++name_count;
+    }
+    if (names.GetError() != base::File::FILE_OK || name_count != entry_count) {
+      return std::nullopt;
+    }
+#endif
+  }
+  return descendants;
+}
+
+// Lists the entries under `source` at the paths they would have under
+// `destination`, or returns std::nullopt as GetDescendants() does.
+std::optional<EntryList> GetMovedDescendants(
+    const base::FilePath& source,
+    const base::FilePath& destination) {
+  std::optional<EntryList> descendants = GetDescendants(source);
+  if (descendants.has_value()) {
+    for (auto& [path, handle_type] : *descendants) {
+      path = destination.Append(path);
+    }
+  }
+  return descendants;
+}
+
+// Checks each of `entries` for writing against the sensitive entry blocklist
+// one at a time, then runs `callback` with whether all of them are allowed;
+// std::nullopt counts as blocked. Each step is posted to avoid deep recursion
+// when the permission context replies synchronously.
+// TODO(crbug.com/40198034): Before directory moves ship, check a subtree in one
+// batched FileSystemAccessPermissionContext call. That avoids a block rule
+// copy, a thread-pool task, and a duration sample per entry, and keeps the
+// path-matching policy out of content.
+void ConfirmSensitiveEntriesAccess(
+    base::WeakPtr<FileSystemAccessHandleBase> handle,
+    base::OnceCallback<void(bool)> callback,
+    std::optional<EntryList> entries) {
+  using SensitiveEntryResult =
+      FileSystemAccessPermissionContext::SensitiveEntryResult;
+
+  if (!handle) {
+    return;
+  }
+  auto* permission_context = handle->manager()->permission_context();
+  if (!entries.has_value() || !permission_context) {
+    std::move(callback).Run(false);
+    return;
+  }
+  if (entries->empty()) {
+    std::move(callback).Run(true);
+    return;
+  }
+
+  auto [path, handle_type] = std::move(entries->back());
+  entries->pop_back();
+  const auto origin = handle->context().storage_key.origin();
+  const auto frame_id = handle->context().frame_id;
+  auto on_checked = base::BindOnce(
+      [](base::WeakPtr<FileSystemAccessHandleBase> handle,
+         base::OnceCallback<void(bool)> callback,
+         std::optional<EntryList> entries, SensitiveEntryResult result) {
+        if (!handle) {
+          return;
+        }
+        if (result != SensitiveEntryResult::kAllowed) {
+          std::move(callback).Run(false);
+          return;
+        }
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE,
+            base::BindOnce(&ConfirmSensitiveEntriesAccess, std::move(handle),
+                           std::move(callback), std::move(entries)));
+      },
+      std::move(handle), std::move(callback), std::move(entries));
+  permission_context->ConfirmSensitiveEntryAccess(
+      origin, PathInfo(std::move(path)), handle_type,
+      FileSystemAccessPermissionContext::AccessTrigger::kProgrammaticWrite,
+      frame_id,
+      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+          std::move(on_checked), SensitiveEntryResult::kAbort));
 }
 
 }  // namespace
@@ -64,15 +223,17 @@ FileSystemAccessHandleBase::FileSystemAccessHandleBase(
          url_.type() == storage::kFileSystemTypeTest)
       << url_.type();
 
+  if (auto* rfh = RenderFrameHost::FromID(context_.frame_id)) {
+    outermost_main_frame_id_ = rfh->GetOutermostMainFrame()->GetGlobalId();
+    web_contents_ = WebContents::FromRenderFrameHost(rfh)->GetWeakPtr();
+  }
+
   if (ShouldTrackUsage(url_)) {
     DCHECK(url_.mount_type() == storage::kFileSystemTypeLocal ||
            url_.mount_type() == storage::kFileSystemTypeExternal)
         << url_.mount_type();
 
-    WebContents* web_contents =
-        WebContentsImpl::FromRenderFrameHostID(context_.frame_id);
-    if (web_contents) {
-      web_contents_ = web_contents->GetWeakPtr();
+    if (web_contents_) {
       static_cast<WebContentsImpl*>(web_contents_.get())
           ->IncrementFileSystemAccessHandleCount();
     }
@@ -91,7 +252,39 @@ FileSystemAccessHandleBase::~FileSystemAccessHandleBase() {
 FileSystemAccessHandleBase::PermissionStatus
 FileSystemAccessHandleBase::GetReadPermissionStatus() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  return handle_state_.read_grant->GetStatus();
+  // In 3P contexts, user permission prompts are blocked and ambient origin
+  // permissions cannot be upgraded. Read access is permitted only if the
+  // handle already holds an active `GRANTED` capability minted for explicit
+  // Drag & Drop user gestures. Write access remains blocked regardless of
+  // grant status.
+  const PermissionStatus status = handle_state_.read_grant->GetStatus();
+  if (IsThirdPartyContext() && status != PermissionStatus::GRANTED) {
+    return PermissionStatus::DENIED;
+  }
+  return status;
+}
+
+base::expected<void, blink::mojom::FileSystemAccessErrorPtr>
+FileSystemAccessHandleBase::CheckReadAccess() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  // In 3P contexts, accessing non-sandboxed files without an active explicit
+  // grant (e.g. from user drop) violates the security boundary and must return
+  // `kSecurityError`, mapping to SecurityError in JS.
+  if (IsThirdPartyContext() &&
+      GetReadPermissionStatus() != PermissionStatus::GRANTED) {
+    return base::unexpected(file_system_access_error::FromStatus(
+        blink::mojom::FileSystemAccessStatus::kSecurityError,
+        "Not allowed to access files or directories in a third-party "
+        "context."));
+  }
+
+  // In 1P contexts, standard permission denial or unprompted state returns
+  // `kPermissionDenied`, mapping to `NotAllowedError` in JS.
+  if (GetReadPermissionStatus() != PermissionStatus::GRANTED) {
+    return base::unexpected(file_system_access_error::FromStatus(
+        blink::mojom::FileSystemAccessStatus::kPermissionDenied));
+  }
+  return base::ok();
 }
 
 FileSystemAccessHandleBase::PermissionStatus
@@ -105,12 +298,18 @@ FileSystemAccessHandleBase::GetWritePermissionStatus() {
     mojo::ReportBadMessage("feature 'FileSystemAccessWriteMode' not enabled");
     NOTREACHED();
   }
+  if (IsThirdPartyContext()) {
+    return PermissionStatus::DENIED;
+  }
   return handle_state_.write_grant->GetStatus();
 }
 
 FileSystemAccessHandleBase::PermissionStatus
 FileSystemAccessHandleBase::GetReadWritePermissionStatus() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (IsThirdPartyContext()) {
+    return PermissionStatus::DENIED;
+  }
   PermissionStatus read_status = GetReadPermissionStatus();
   if (read_status != PermissionStatus::GRANTED) {
     return read_status;
@@ -147,6 +346,15 @@ void FileSystemAccessHandleBase::DoRequestPermission(
     NOTREACHED();
   }
 
+  if (IsThirdPartyContext()) {
+    std::move(callback).Run(
+        file_system_access_error::FromStatus(
+            blink::mojom::FileSystemAccessStatus::kSecurityError,
+            "Not allowed to request permissions in a third-party context."),
+        PermissionStatus::DENIED);
+    return;
+  }
+
   PermissionStatus current_status = GetPermissionStatusForMode(mode);
   // If we already have a valid permission status, just return that. Also just
   // return the current permission status if this is called from a worker, as we
@@ -161,23 +369,30 @@ void FileSystemAccessHandleBase::DoRequestPermission(
     return;
   }
 
+  scoped_refptr<FileSystemAccessPermissionGrant> read_grant =
+      handle_state_.read_grant;
+  scoped_refptr<FileSystemAccessPermissionGrant> write_grant =
+      handle_state_.write_grant;
+  const GlobalRenderFrameHostId frame_id = context().frame_id;
+  base::WeakPtr<FileSystemAccessHandleBase> weak_this = AsWeakPtr();
+
   // 1. Request "read"-only permission.
   if (mode == blink::mojom::FileSystemAccessPermissionMode::kRead) {
-    handle_state_.read_grant->RequestPermission(
-        context().frame_id,
+    read_grant->RequestPermission(
+        frame_id,
         FileSystemAccessPermissionGrant::UserActivationState::kRequired,
         base::BindOnce(&FileSystemAccessHandleBase::DidRequestPermission,
-                       AsWeakPtr(), mode, std::move(callback)));
+                       weak_this, mode, std::move(callback)));
     return;
   }
 
   // 2. Request "write"-only permission.
   if (mode == blink::mojom::FileSystemAccessPermissionMode::kWrite) {
-    handle_state_.write_grant->RequestPermission(
-        context().frame_id,
+    write_grant->RequestPermission(
+        frame_id,
         FileSystemAccessPermissionGrant::UserActivationState::kRequired,
         base::BindOnce(&FileSystemAccessHandleBase::DidRequestPermission,
-                       AsWeakPtr(), mode, std::move(callback)));
+                       weak_this, mode, std::move(callback)));
     return;
   }
 
@@ -190,31 +405,34 @@ void FileSystemAccessHandleBase::DoRequestPermission(
     // write permission status.
     if (GetReadPermissionStatus() == PermissionStatus::ASK &&
         GetWritePermissionStatus() == PermissionStatus::ASK) {
-      handle_state_.read_grant->RequestPermission(
-          context().frame_id,
+      read_grant->RequestPermission(
+          frame_id,
           FileSystemAccessPermissionGrant::UserActivationState::kRequired,
           base::DoNothing());
-      handle_state_.write_grant->RequestPermission(
-          context().frame_id,
+      if (!weak_this) {
+        return;
+      }
+      write_grant->RequestPermission(
+          frame_id,
           FileSystemAccessPermissionGrant::UserActivationState::kRequired,
           base::BindOnce(&FileSystemAccessHandleBase::DidRequestPermission,
-                         AsWeakPtr(), mode, std::move(callback)));
+                         weak_this, mode, std::move(callback)));
       return;
     }
     if (GetReadPermissionStatus() == PermissionStatus::ASK) {
-      handle_state_.read_grant->RequestPermission(
-          context().frame_id,
+      read_grant->RequestPermission(
+          frame_id,
           FileSystemAccessPermissionGrant::UserActivationState::kRequired,
           base::BindOnce(&FileSystemAccessHandleBase::DidRequestPermission,
-                         AsWeakPtr(), mode, std::move(callback)));
+                         weak_this, mode, std::move(callback)));
       return;
     }
     if (GetWritePermissionStatus() == PermissionStatus::ASK) {
-      handle_state_.write_grant->RequestPermission(
-          context().frame_id,
+      write_grant->RequestPermission(
+          frame_id,
           FileSystemAccessPermissionGrant::UserActivationState::kRequired,
           base::BindOnce(&FileSystemAccessHandleBase::DidRequestPermission,
-                         AsWeakPtr(), mode, std::move(callback)));
+                         weak_this, mode, std::move(callback)));
       return;
     }
     NOTREACHED();
@@ -225,21 +443,23 @@ void FileSystemAccessHandleBase::DoRequestPermission(
     // the write permission request probably fails the same way. And we check
     // the final permission status after the permission request completes
     // anyway.
-    handle_state_.read_grant->RequestPermission(
-        context().frame_id,
+    read_grant->RequestPermission(
+        frame_id,
         FileSystemAccessPermissionGrant::UserActivationState::kRequired,
         base::DoNothing());
+    if (!weak_this) {
+      return;
+    }
   }
 
   // When the standalone write mode feature is disabled, we don't need to
   // check the write permission status as it's always requested with read
   // permission, i.e. only `GetReadWritePermissionStatus()` is valid here, and
   // it must be ASK.
-  handle_state_.write_grant->RequestPermission(
-      context().frame_id,
-      FileSystemAccessPermissionGrant::UserActivationState::kRequired,
+  write_grant->RequestPermission(
+      frame_id, FileSystemAccessPermissionGrant::UserActivationState::kRequired,
       base::BindOnce(&FileSystemAccessHandleBase::DidRequestPermission,
-                     AsWeakPtr(), mode, std::move(callback)));
+                     weak_this, mode, std::move(callback)));
   // Both read & write permission is either granted or denied at this point.
 }
 
@@ -256,7 +476,7 @@ void FileSystemAccessHandleBase::DidRequestPermission(
       std::move(callback).Run(
           file_system_access_error::FromStatus(
               blink::mojom::FileSystemAccessStatus::kSecurityError,
-              "Not allowed to request permissions in this context."),
+              "Not allowed to request permissions in a third-party context."),
           GetPermissionStatusForMode(mode));
       return;
     case Outcome::kNoUserActivation:
@@ -315,10 +535,12 @@ FileSystemAccessHandleBase::GetRenamePermission(
   SharedHandleState destination_shared_handle_state =
       manager()->GetSharedHandleStateForNonSandboxedPath(
           content::PathInfo(destination_url.virtual_path(), new_entry_name),
-          context().storage_key,
-          // TODO(crbug.com/40198034): Support directory moves.
-          FileSystemAccessPermissionContext::HandleType::kFile,
-          FileSystemAccessPermissionContext::UserAction::kNone);
+          context().storage_key, GetHandleType(),
+          // TODO(crbug.com/545006893): Rename queries write_grant and should
+          // use AccessTrigger::kProgrammaticWrite rather than
+          // kProgrammaticRead. This CL is a pure refactoring so we avoid making
+          // behavioral changes here; this will be addressed in a follow-up CL.
+          FileSystemAccessPermissionContext::AccessTrigger::kProgrammaticRead);
 
   if (destination_shared_handle_state.write_grant->GetStatus() ==
       PermissionStatus::GRANTED) {
@@ -366,7 +588,13 @@ FileSystemAccessHandleBase::GetRenamePermission(
                 destination_url.path().DirName()),
             context().storage_key,
             FileSystemAccessPermissionContext::HandleType::kDirectory,
-            FileSystemAccessPermissionContext::UserAction::kNone);
+            // TODO(crbug.com/545006893): Rename queries write_grant and should
+            // use AccessTrigger::kProgrammaticWrite rather than
+            // kProgrammaticRead. This CL is a pure refactoring so we avoid
+            // making behavioral changes here; this will be addressed in a
+            // follow-up CL.
+            FileSystemAccessPermissionContext::AccessTrigger::
+                kProgrammaticRead);
 
     if (parent_shared_handle_state.write_grant->GetStatus() ==
         PermissionStatus::GRANTED) {
@@ -568,54 +796,119 @@ void FileSystemAccessHandleBase::DidTakeMoveLocks(
     return;
   }
 
-  if (manager()->permission_context() &&
-      destination_url.type() !=
-          storage::FileSystemType::kFileSystemTypeTemporary) {
-    // So far the destination path is considered safe with write access.
-    // However, it might still point to a blocklisted file type. Request a
-    // sensitive entry access check which will decide if the destination path
-    // should be allowed or blocked, and may spawn a confirmation UI.
-    content::PathInfo path_info{
-        destination_url.type() == storage::FileSystemType::kFileSystemTypeLocal
-            ? PathType::kLocal
-            : PathType::kExternal,
-        destination_url.path()};
-    manager()->permission_context()->ConfirmSensitiveEntryAccess(
-        context().storage_key.origin(), path_info,
-        // TODO(crbug.com/40198034): Update once moving directory is supported.
-        FileSystemAccessPermissionContext::HandleType::kFile,
-        // This must be kSave as the move operation will save the file.
-        FileSystemAccessPermissionContext::UserAction::kSave,
-        context().frame_id,
-        base::BindOnce(
-            &FileSystemAccessHandleBase::DidVerifySensitiveEntryAccessForMove,
-            AsWeakPtr(), std::move(destination_url), has_overwrite_permission,
-            has_transient_user_activation, std::move(callback),
-            std::move(locks)));
-  } else {
-    // Skipping ConfirmSensitiveEntryAccess() as either of the following holds:
-    // (1) no permission context. Possibly because manager() is being destroyed
-    // or in a test.
-    // (2) destination file is in Bucket File System, i.e. not a real file.
-    DidVerifySensitiveEntryAccessForMove(
-        std::move(destination_url), has_overwrite_permission,
-        has_transient_user_activation, std::move(callback), std::move(locks),
-        FileSystemAccessPermissionContext::SensitiveEntryResult::kAllowed);
-  }
+  // Request a sensitive entry access check which will decide if the destination
+  // path should be allowed or blocked, and may spawn a confirmation UI.
+  RunWithSensitiveEntryAccess(
+      destination_url, /*display_name=*/"", GetHandleType(),
+      // TODO(crbug.com/545006893): Move currently passes kSave because the
+      // move operation will save the file, but it can spawn unexpected
+      // interactive UI dialogs when blocked. Revisit transitioning this to a
+      // programmatic write trigger or suppressing dialogs for programmatic
+      // moves. This CL is a pure refactoring so we avoid making behavioral
+      // changes here.
+      AccessTrigger::kSave,
+      base::BindOnce(
+          &FileSystemAccessHandleBase::DidVerifySensitiveEntryAccessForMove,
+          AsWeakPtr(), destination_url, has_overwrite_permission,
+          has_transient_user_activation, std::move(locks)),
+      base::BindOnce([](base::OnceCallback<void(
+                            blink::mojom::FileSystemAccessErrorPtr)> callback) {
+        std::move(callback).Run(file_system_access_error::FromStatus(
+            blink::mojom::FileSystemAccessStatus::kInvalidArgument));
+      }),
+      std::move(callback));
 }
 
 void FileSystemAccessHandleBase::DidVerifySensitiveEntryAccessForMove(
     storage::FileSystemURL destination_url,
     bool has_overwrite_permission,
     bool has_transient_user_activation,
-    base::OnceCallback<void(blink::mojom::FileSystemAccessErrorPtr)> callback,
     std::vector<scoped_refptr<LockHandle>> locks,
-    FileSystemAccessPermissionContext::SensitiveEntryResult
-        sensitive_entry_result) {
+    base::OnceCallback<void(blink::mojom::FileSystemAccessErrorPtr)> callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 
-  if (sensitive_entry_result !=
-      FileSystemAccessPermissionContext::SensitiveEntryResult::kAllowed) {
+  // Confirm that the source entry still exists and matches this handle's type
+  // while the exclusive lock on `url()` is held.
+  auto exists_operation =
+      GetHandleType() == HandleType::kDirectory
+          ? &storage::FileSystemOperationRunner::DirectoryExists
+          : &storage::FileSystemOperationRunner::FileExists;
+  manager()->DoFileSystemOperation(
+      FROM_HERE, exists_operation,
+      base::BindOnce(&FileSystemAccessHandleBase::DidConfirmSourceExistsForMove,
+                     AsWeakPtr(), std::move(destination_url),
+                     has_overwrite_permission, has_transient_user_activation,
+                     std::move(locks), std::move(callback)),
+      url());
+}
+
+void FileSystemAccessHandleBase::DidConfirmSourceExistsForMove(
+    storage::FileSystemURL destination_url,
+    bool has_overwrite_permission,
+    bool has_transient_user_activation,
+    std::vector<scoped_refptr<LockHandle>> locks,
+    base::OnceCallback<void(blink::mojom::FileSystemAccessErrorPtr)> callback,
+    base::File::Error result) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+
+  if (result != base::File::FILE_OK) {
+    locks.clear();
+    std::move(callback).Run(file_system_access_error::FromFileError(result));
+    return;
+  }
+
+  // Moving a directory also moves every entry under it, while only
+  // `destination_url` itself passed the sensitive entry check above. Validate
+  // each descendant's destination path so a move cannot create a write-blocked
+  // path such as `.git/config` (crbug.com/580389132). Exclusive move locks
+  // block writes, moves, and removals under `url()` in the meantime. Creating
+  // an entry takes no lock, so empty files and directories can still appear,
+  // but any later write into them is checked.
+  if (GetHandleType() == HandleType::kDirectory && url() != destination_url &&
+      manager()->permission_context() &&
+      base::FeatureList::IsEnabled(
+          features::kFileSystemAccessWriteBlocklistCheck) &&
+      IsMatchedByPath(destination_url)) {
+    // Fail closed when the source cannot be listed by path, such as an
+    // external path or an Android content URI.
+    if (!IsMatchedByPath(url())) {
+      DidVerifyMoveDescendants(std::move(destination_url),
+                               has_overwrite_permission,
+                               has_transient_user_activation, std::move(locks),
+                               std::move(callback), /*allowed=*/false);
+      return;
+    }
+    base::FilePath destination_path = destination_url.path();
+    base::ThreadPool::PostTaskAndReplyWithResult(
+        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
+        base::BindOnce(&GetMovedDescendants, url().path(),
+                       std::move(destination_path)),
+        base::BindOnce(
+            &ConfirmSensitiveEntriesAccess, AsWeakPtr(),
+            base::BindOnce(
+                &FileSystemAccessHandleBase::DidVerifyMoveDescendants,
+                AsWeakPtr(), std::move(destination_url),
+                has_overwrite_permission, has_transient_user_activation,
+                std::move(locks), std::move(callback))));
+    return;
+  }
+
+  DidVerifyMoveDescendants(std::move(destination_url), has_overwrite_permission,
+                           has_transient_user_activation, std::move(locks),
+                           std::move(callback), /*allowed=*/true);
+}
+
+void FileSystemAccessHandleBase::DidVerifyMoveDescendants(
+    storage::FileSystemURL destination_url,
+    bool has_overwrite_permission,
+    bool has_transient_user_activation,
+    std::vector<scoped_refptr<LockHandle>> locks,
+    base::OnceCallback<void(blink::mojom::FileSystemAccessErrorPtr)> callback,
+    bool allowed) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+
+  if (!allowed) {
+    locks.clear();
     std::move(callback).Run(file_system_access_error::FromStatus(
         blink::mojom::FileSystemAccessStatus::kInvalidArgument));
     return;
@@ -652,6 +945,7 @@ void FileSystemAccessHandleBase::ConfirmMoveWillNotOverwriteDestination(
       result == base::File::FILE_ERROR_NOT_EMPTY ||
       result == base::File::FILE_ERROR_NOT_A_FILE ||
       result == base::File::FILE_ERROR_INVALID_OPERATION) {
+    locks.clear();
     std::move(callback).Run(file_system_access_error::FromStatus(
         blink::mojom::FileSystemAccessStatus::kInvalidModificationError));
     return;
@@ -673,7 +967,8 @@ void FileSystemAccessHandleBase::DoPerformMoveOperation(
           manager()->AsWeakPtr(), context(), url(), destination_url,
           storage::FileSystemOperation::CopyOrMoveOptionSet(),
           GetContentClient()->browser()->GetQuarantineConnectionCallback(),
-          has_transient_user_activation);
+          has_transient_user_activation, web_contents(),
+          outermost_main_frame_id());
   // Allows the unique pointer to be bound to the callback so the helper stays
   // alive until the operation completes.
   FileSystemAccessSafeMoveHelper* raw_helper =
@@ -794,11 +1089,8 @@ void FileSystemAccessHandleBase::DoGetCloudIdentifiers(
     return;
   }
 
-  if (GetReadPermissionStatus() != PermissionStatus::GRANTED) {
-    std::move(callback).Run(
-        file_system_access_error::FromStatus(
-            blink::mojom::FileSystemAccessStatus::kPermissionDenied),
-        {});
+  if (auto read_access = CheckReadAccess(); !read_access.has_value()) {
+    std::move(callback).Run(std::move(read_access.error()), {});
     return;
   }
 
@@ -845,6 +1137,19 @@ FileSystemAccessHandleBase::GetPermissionStatusForMode(
     case blink::mojom::FileSystemAccessPermissionMode::kWrite:
       return GetWritePermissionStatus();
   }
+}
+
+bool FileSystemAccessHandleBase::IsThirdPartyContext() const {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  return IsThirdPartyContext(url_, context_);
+}
+
+// static
+bool FileSystemAccessHandleBase::IsThirdPartyContext(
+    const storage::FileSystemURL& url,
+    const BindingContext& context) {
+  return url.type() != storage::kFileSystemTypeTemporary &&
+         context.is_third_party_context;
 }
 
 }  // namespace content

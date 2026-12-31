@@ -40,7 +40,11 @@
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 
 @protocol AutofillCommands;
+@protocol FormInputAccessoryCommands;
 @class UIViewController;
+
+class IOSDeviceAuthAvailabilityChecker;
+class IOSDeviceAuthenticator;
 
 namespace affiliations {
 class AffiliationService;
@@ -68,8 +72,8 @@ class AutofillAiSaveEntityInfoBarDelegateIOS;
 class AutofillSuggestionDelegate;
 class LogRouter;
 class AutofillAiPersonalContextAccessManager;
-class EntitySuppressionManager;
 class FormPredictionsTracker;
+class PersonalContextEntityMetadataManager;
 
 enum class SuggestionType;
 
@@ -103,6 +107,15 @@ class ChromeAutofillClientIOS : public AutofillClientIOS {
   }
   id<AutofillCommands> commands_handler() const { return commands_handler_; }
 
+  void set_form_input_accessory_commands_handler(
+      id<FormInputAccessoryCommands> form_input_accessory_commands_handler) {
+    form_input_accessory_commands_handler_ =
+        form_input_accessory_commands_handler;
+  }
+  id<FormInputAccessoryCommands> form_input_accessory_commands_handler() const {
+    return form_input_accessory_commands_handler_;
+  }
+
   // AutofillClient:
   base::WeakPtr<AutofillClient> GetWeakPtr() override;
   const std::string& GetAppLocale() const override;
@@ -114,7 +127,8 @@ class ChromeAutofillClientIOS : public AutofillClientIOS {
   PersonalDataManager& GetPersonalDataManager() override;
   ValuablesDataManager* GetValuablesDataManager() override;
   EntityDataManager* GetEntityDataManager() override;
-  EntitySuppressionManager* GetEntitySuppressionManager() override;
+  PersonalContextEntityMetadataManager*
+  GetPersonalContextEntityMetadataManager() override;
   WalletPassAccessManager* GetWalletPassAccessManager() override;
   FieldClassificationModelHandler*
   GetAutofillFieldClassificationModelHandler() override;
@@ -167,12 +181,20 @@ class ChromeAutofillClientIOS : public AutofillClientIOS {
       const AutofillProfile* original_profile,
       AutofillClient::SaveAddressBubbleType save_address_bubble_type,
       AddressProfileSavePromptCallback callback) override;
-  SuggestionUiSessionId ShowAutofillSuggestions(
-      const PopupOpenArgs& open_args,
-      base::WeakPtr<AutofillSuggestionDelegate> delegate) override;
   void UpdateAutofillDataListValues(
       const LocalFrameToken& frame_token,
       base::span<const SelectOption> datalist) override;
+  std::optional<SuggestionUiSessionId>
+  GetSessionIdForCurrentAutofillSuggestions() const override;
+  base::span<const Suggestion> GetAutofillSuggestions() const override;
+  SuggestionUiSessionId ShowAutofillSuggestions(
+      const PopupOpenArgs& open_args,
+      base::WeakPtr<AutofillSuggestionDelegate> delegate) override;
+  void UpdateAutofillSuggestions(
+      const std::vector<Suggestion>& suggestions,
+      FillingProduct main_filling_product,
+      AutofillSuggestionTriggerSource trigger_source,
+      AutofillSuggestionsIgnoreFocusLoss ignore_focus_loss) override;
   void HideSuggestions(SuggestionHidingReason reason,
                        std::optional<FillingProduct> product) override;
   bool IsAutofillEnabled() const override;
@@ -184,6 +206,7 @@ class ChromeAutofillClientIOS : public AutofillClientIOS {
   bool IsAutocompleteEnabled() const override;
   bool IsPasswordManagerEnabled() const override;
   bool UsesPlatformAutofill() const override;
+  bool IsGlicEnabled() const override;
   bool IsContextSecure() const override;
   LogManager* GetCurrentLogManager() override;
   autofill_metrics::FormInteractionsUkmLogger& GetFormInteractionsUkmLogger()
@@ -196,6 +219,8 @@ class ChromeAutofillClientIOS : public AutofillClientIOS {
   // platform is not supported.
   std::unique_ptr<device_reauth::DeviceAuthenticator> GetDeviceAuthenticator(
       std::string histogram) const override;
+  std::unique_ptr<device_reauth::DeviceAuthAvailabilityChecker>
+  GetDeviceAuthAvailabilityChecker() const override;
   PasswordFormClassification ClassifyAsPasswordForm(
       AutofillManager& manager,
       FormGlobalId form_id,
@@ -204,6 +229,7 @@ class ChromeAutofillClientIOS : public AutofillClientIOS {
       EntityInstance new_entity,
       std::optional<EntityInstance> old_entity,
       bool save_is_synchronous,
+      LegalMessageLines public_passes_notice,
       EntityImportPromptResultCallback prompt_result_callback) override;
   void CloseEntityImportBubble() override;
   void ShowAutofillAiLocalSaveNotification() override;
@@ -231,6 +257,14 @@ class ChromeAutofillClientIOS : public AutofillClientIOS {
   // Searches for Autofill AI save entity infobar and returns its delegate.
   AutofillAiSaveEntityInfoBarDelegateIOS*
   GetAutofillAiSaveEntityInfoBarDelegateIOS();
+
+  // Returns an `IOSDeviceAuthAvailabilityChecker` for the profile.
+  std::unique_ptr<IOSDeviceAuthAvailabilityChecker>
+  GetIOSDeviceAuthAvailabilityChecker() const;
+
+  // Returns an `IOSDeviceAuthenticator` for the profile.
+  std::unique_ptr<IOSDeviceAuthenticator> GetIOSDeviceAuthenticator(
+      std::string histogram) const;
 
   // Shows the detailed save/update UI for Autofill AI entities.
   void ShowAutofillAiSaveUpdateUI();
@@ -275,9 +309,26 @@ class ChromeAutofillClientIOS : public AutofillClientIOS {
 
   __weak id<AutofillCommands> commands_handler_;
 
+  __weak id<FormInputAccessoryCommands> form_input_accessory_commands_handler_;
+
   // Holds a weak reference to the delegate driving the active suggestions
   // popup.
   base::WeakPtr<AutofillSuggestionDelegate> active_suggestion_delegate_;
+
+  // Generates the IDs of suggestion UI sessions. The IDs only need to be
+  // unique within this client, as they are only compared against
+  // `current_session_id_`.
+  SuggestionUiSessionId::Generator session_id_generator_;
+
+  // Session ID and suggestions currently displayed.
+  std::optional<SuggestionUiSessionId> current_session_id_;
+  std::vector<Suggestion> current_suggestions_;
+
+  // The form and field the active popup was opened for. Retained because
+  // suggestion updates don't carry `PopupOpenArgs`, yet the bridge needs
+  // these IDs to route suggestion acceptance back to the triggering field.
+  FormGlobalId current_form_id_;
+  FieldGlobalId current_field_id_;
 
   // If this is true, we consider the form to be secure.
   // Only use this for testing purposes!

@@ -15,6 +15,7 @@
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/ptr_util.h"
+#include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
@@ -24,6 +25,9 @@
 #include "base/time/time.h"
 #include "base/uuid.h"
 #include "content/browser/renderer_host/frame_tree_node.h"
+#include "content/browser/renderer_host/policy_container_host.h"
+#include "content/browser/renderer_host/render_frame_host_impl.h"
+#include "content/browser/renderer_host/render_widget_host_impl.h"
 #include "content/browser/service_worker/embedded_worker_test_helper.h"
 #include "content/browser/service_worker/fake_embedded_worker_instance_client.h"
 #include "content/browser/service_worker/fake_service_worker.h"
@@ -33,22 +37,35 @@
 #include "content/browser/service_worker/service_worker_info.h"
 #include "content/browser/service_worker/service_worker_metrics.h"
 #include "content/browser/service_worker/service_worker_ping_controller.h"
+#include "content/browser/service_worker/service_worker_process_manager.h"
 #include "content/browser/service_worker/service_worker_registration.h"
 #include "content/browser/service_worker/service_worker_security_utils.h"
 #include "content/browser/service_worker/service_worker_test_utils.h"
 #include "content/browser/storage_partition_impl.h"
 #include "content/common/features.h"
+#include "content/public/browser/service_worker_external_request_result.h"
+#include "content/public/browser/service_worker_external_request_timeout_type.h"
+#include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_delegate.h"
 #include "content/public/test/browser_task_environment.h"
 #include "content/public/test/mock_render_process_host.h"
 #include "content/public/test/test_browser_context.h"
 #include "content/public/test/test_content_browser_client.h"
+#include "content/public/test/test_renderer_host.h"
 #include "content/public/test/test_service.mojom.h"
 #include "content/public/test/test_utils.h"
+#include "content/public/test/web_contents_tester.h"
+#include "content/test/test_render_view_host.h"
+#include "mojo/public/cpp/bindings/pending_receiver.h"
+#include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/test_support/test_utils.h"
 #include "net/base/test_completion_callback.h"
 #include "net/cookies/site_for_cookies.h"
 #include "services/metrics/public/cpp/ukm_recorder.h"
+#include "services/network/public/mojom/cross_origin_embedder_policy.mojom-shared.h"
+#include "services/network/public/mojom/network_context.mojom.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/common/features_generated.h"
 #include "third_party/blink/public/common/service_worker/embedded_worker_status.h"
 #include "third_party/blink/public/common/service_worker/service_worker_router_rule.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
@@ -59,6 +76,7 @@
 #include "third_party/blink/public/mojom/service_worker/service_worker_installed_scripts_manager.mojom.h"
 #include "third_party/blink/public/mojom/service_worker/service_worker_registration.mojom.h"
 #include "third_party/blink/public/mojom/service_worker/service_worker_registration_options.mojom.h"
+#include "ui/gfx/geometry/size.h"
 
 namespace content {
 namespace service_worker_version_unittest {
@@ -165,6 +183,31 @@ class ServiceWorkerVersionTest
     int updated_count = 0;
   };
 
+  class NoWorkObserver : public ServiceWorkerVersion::Observer {
+   public:
+    explicit NoWorkObserver(ServiceWorkerVersion* version)
+        : weak_version_(version->GetWeakPtr()) {
+      version->AddObserver(this);
+    }
+    ~NoWorkObserver() override {
+      if (is_observing_ && weak_version_) {
+        weak_version_->RemoveObserver(this);
+      }
+    }
+    void OnNoWork(ServiceWorkerVersion* version) override {
+      EXPECT_TRUE(weak_version_);
+      ++no_work_count_;
+      is_observing_ = false;
+      version->RemoveObserver(this);
+    }
+    int no_work_count() const { return no_work_count_; }
+
+   private:
+    base::WeakPtr<ServiceWorkerVersion> weak_version_;
+    bool is_observing_ = true;
+    int no_work_count_ = 0;
+  };
+
   ServiceWorkerVersionTest()
       : task_environment_(BrowserTaskEnvironment::IO_MAINLOOP,
                           base::test::TaskEnvironment::TimeSource::MOCK_TIME) {}
@@ -236,6 +279,11 @@ class ServiceWorkerVersionTest
     version->OnScriptEvaluationStart();
   }
 
+  bool RequestTermination(ServiceWorkerVersion* version) {
+    return version->OnRequestTermination(
+        /*observed_keepalive_sequence_number=*/0);
+  }
+
   void SimulateDispatchEvent(ServiceWorkerMetrics::EventType event_type) {
     std::optional<blink::ServiceWorkerStatusCode> status;
     base::RunLoop run_loop;
@@ -287,6 +335,9 @@ class ServiceWorkerVersionTest
   // and friend access doesn't inherit in C++.
   bool is_update_scheduled() const { return version_->is_update_scheduled_; }
   bool IsRegistrationStale() { return version_->IsRegistrationStale(); }
+  bool HasStartCallbacks(ServiceWorkerVersion* version) const {
+    return !version->start_callbacks_.empty();
+  }
 
   void SetupTestTickClock() { version_->SetTickClockForTesting(&tick_clock_); }
 
@@ -1130,9 +1181,9 @@ TEST_P(ServiceWorkerVersionTest, RequestNowTimeout) {
   EXPECT_EQ(blink::ServiceWorkerStatusCode::kErrorTimeout, status.value());
 
   service_worker->FlushForTesting();
-  // Should try to set idle timeout if the last request has expired and is
-  // CONTINUE_ON_TIMEOUT.
-  EXPECT_TRUE(service_worker->idle_delay().has_value());
+  // Non-external CONTINUE_ON_TIMEOUT requests do not call AddKeepAlive(), so
+  // ClearKeepAlive() should not be sent when they expire.
+  EXPECT_FALSE(service_worker->idle_delay().has_value());
 
   EXPECT_FALSE(version_->FinishRequest(request_id, /*was_handled=*/true));
 
@@ -1945,6 +1996,30 @@ TEST_P(ServiceWorkerVersionTest, FailToStart_RestartStalledWorker) {
       version_->version_id()));
 }
 
+// Like FailToStart_RestartStalledWorker, but starting the worker is disallowed
+// by the time it stops, so it must not be restarted (crbug.com/531900625).
+TEST_P(ServiceWorkerVersionTest, FailToStart_DoNotRestartDisallowedWorker) {
+  std::optional<blink::ServiceWorkerStatusCode> status;
+  base::RunLoop run_loop;
+  // Stall in starting.
+  auto* client = helper_->AddNewPendingInstanceClient<
+      DelayedFakeEmbeddedWorkerInstanceClient>(helper_.get());
+  client->UnblockStopWorker();
+  version_->StartWorker(
+      ServiceWorkerMetrics::EventType::FETCH_MAIN_FRAME,
+      ReceiveServiceWorkerStatus(&status, run_loop.QuitClosure()));
+  base::RunLoop().RunUntilIdle();
+
+  DisallowServiceWorkerWithLogsContentBrowserClient test_browser_client;
+  ScopedContentBrowserClientSetting browser_client_setting(
+      &test_browser_client);
+  version_->StopWorker(base::DoNothing());
+  run_loop.Run();
+
+  EXPECT_EQ(blink::ServiceWorkerStatusCode::kErrorDisallowed, status.value());
+  EXPECT_EQ(blink::EmbeddedWorkerStatus::kStopped, version_->running_status());
+}
+
 TEST_P(ServiceWorkerVersionTest, InstalledFetchEventHandlerExists) {
   auto* service_worker =
       helper_->AddNewPendingServiceWorker<FakeServiceWorker>(helper_.get());
@@ -2162,6 +2237,54 @@ TEST_P(ServiceWorkerVersionTest, StaleRequestTerminationWithExternalKeepalive) {
   EXPECT_NE(blink::EmbeddedWorkerStatus::kRunning, version_->running_status());
 }
 
+TEST_P(ServiceWorkerVersionTest,
+       ClearKeepAliveAfterNonExternalRequestFinishes) {
+  using Result = ServiceWorkerExternalRequestResult;
+  using TimeoutType = ServiceWorkerExternalRequestTimeoutType;
+
+  auto* service_worker =
+      helper_->AddNewPendingServiceWorker<FakeServiceWorker>(helper_.get());
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+  service_worker->RunUntilInitializeGlobalScope();
+  ASSERT_EQ(blink::EmbeddedWorkerStatus::kRunning, version_->running_status());
+  version_->endpoint()->SetIdleDelay(base::Seconds(30));
+
+  // Start a standard (non-external) request such as ACTIVATE.
+  int request_id = version_->StartRequest(
+      ServiceWorkerMetrics::EventType::ACTIVATE, base::DoNothing());
+
+  // Start an external request, which sends AddKeepAlive() and clears the
+  // worker's idle delay.
+  const base::Uuid uuid = base::Uuid::GenerateRandomV4();
+  EXPECT_EQ(Result::kOk,
+            version_->StartExternalRequest(uuid, TimeoutType::kDefault));
+  service_worker->FlushForTesting();
+  EXPECT_FALSE(service_worker->idle_delay().has_value());
+
+  // Finish the external request while the ACTIVATE request is still in flight.
+  // ClearKeepAlive() should not be sent yet because HasWorkInBrowser() is true.
+  EXPECT_EQ(Result::kOk, version_->FinishExternalRequest(uuid));
+  service_worker->FlushForTesting();
+  EXPECT_FALSE(service_worker->idle_delay().has_value());
+
+  // When the remaining non-external request finishes and HasWorkInBrowser()
+  // becomes false, ClearKeepAlive() must be sent so the renderer schedules its
+  // idle timer.
+  EXPECT_TRUE(version_->FinishRequest(request_id, /*was_handled=*/true));
+  service_worker->FlushForTesting();
+  EXPECT_EQ(base::Seconds(30), service_worker->idle_delay());
+
+  // Subsequent non-external requests finishing should not re-send
+  // ClearKeepAlive().
+  version_->endpoint()->SetIdleDelay(base::Seconds(0));
+  int next_request_id = version_->StartRequest(
+      ServiceWorkerMetrics::EventType::ACTIVATE, base::DoNothing());
+  EXPECT_TRUE(version_->FinishRequest(next_request_id, /*was_handled=*/true));
+  service_worker->FlushForTesting();
+  EXPECT_EQ(base::Seconds(0), service_worker->idle_delay());
+}
+
 // Tests worker lifetime with ServiceWorkerVersion::StartExternalRequest.
 TEST_P(ServiceWorkerVersionTest, WorkerLifetimeWithExternalRequest) {
   SetupTestTickClock();
@@ -2172,6 +2295,9 @@ TEST_P(ServiceWorkerVersionTest, WorkerLifetimeWithExternalRequest) {
           bool expect_running) {
         SCOPED_TRACE(testing::Message()
                      << std::boolalpha << "expect_running: " << expect_running);
+        auto* service_worker =
+            helper_->AddNewPendingServiceWorker<FakeServiceWorker>(
+                helper_.get());
         {
           // Start worker.
           base::RunLoop run_loop;
@@ -2195,6 +2321,8 @@ TEST_P(ServiceWorkerVersionTest, WorkerLifetimeWithExternalRequest) {
         tick_clock_.Advance(kTestTimeoutBeyondRequestTimeout);
         version_->timeout_timer_.user_task().Run();
         base::RunLoop().RunUntilIdle();
+        service_worker->FlushForTesting();
+        EXPECT_EQ(!expect_running, service_worker->idle_delay().has_value());
 
         version_->OnPongFromWorker();  // Avoids ping timeout.
         const bool worker_stopped_or_stopping = version_->OnRequestTermination(
@@ -2725,7 +2853,9 @@ TEST_P(ServiceWorkerVersionTest, OpenPaymentHandlerWindow_WithPendingEvent) {
                          const std::optional<std::string>&>
       future;
 
-  service_worker->host()->OpenPaymentHandlerWindow(url, future.GetCallback());
+  service_worker->host()->OpenPaymentHandlerWindow(
+      url, blink::mojom::PaymentHandlerOpenWindowOptions::New(),
+      future.GetCallback());
   EXPECT_TRUE(future.Wait());
 
   EXPECT_FALSE(bad_message_observer.got_bad_message());
@@ -2752,7 +2882,9 @@ TEST_P(ServiceWorkerVersionTest, OpenPaymentHandlerWindow_CrossOrigin) {
                          const std::optional<std::string>&>
       future;
 
-  service_worker->host()->OpenPaymentHandlerWindow(url, future.GetCallback());
+  service_worker->host()->OpenPaymentHandlerWindow(
+      url, blink::mojom::PaymentHandlerOpenWindowOptions::New(),
+      future.GetCallback());
 
   EXPECT_EQ(
       "Received PaymentRequestEvent#openWindow() request for a cross-origin "
@@ -2778,12 +2910,127 @@ TEST_P(ServiceWorkerVersionTest, OpenPaymentHandlerWindow_NoPendingEvent) {
                          const std::optional<std::string>&>
       future;
 
-  service_worker->host()->OpenPaymentHandlerWindow(url, future.GetCallback());
+  service_worker->host()->OpenPaymentHandlerWindow(
+      url, blink::mojom::PaymentHandlerOpenWindowOptions::New(),
+      future.GetCallback());
 
   EXPECT_EQ(
       "Received PaymentRequestEvent#openWindow() request without a pending "
       "PaymentRequestEvent.",
       bad_message_observer.WaitForBadMessage());
+}
+
+TEST_P(ServiceWorkerVersionTest,
+       OpenPaymentHandlerWindow_PreferredSizeWithFeatureEnabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(
+      blink::features::kPaymentHandlerStaticCustomSize);
+
+  auto* service_worker =
+      helper_->AddNewPendingServiceWorker<FakeServiceWorker>(helper_.get());
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+  service_worker->RunUntilInitializeGlobalScope();
+  version_->SetStatus(ServiceWorkerVersion::ACTIVATED);
+
+  mojo::test::BadMessageObserver bad_message_observer;
+
+  // Simulate a pending PAYMENT_REQUEST event.
+  int request_id = version_->StartRequest(
+      ServiceWorkerMetrics::EventType::PAYMENT_REQUEST, base::DoNothing());
+
+  GURL url = scope_.Resolve("payment_handler.html");
+  auto options = blink::mojom::PaymentHandlerOpenWindowOptions::New();
+  options->preferred_inner_size = gfx::Size(400, 600);
+  base::test::TestFuture<bool, ServiceWorkerClientInfoPtr,
+                         const std::optional<std::string>&>
+      future;
+
+  service_worker->host()->OpenPaymentHandlerWindow(url, std::move(options),
+                                                   future.GetCallback());
+  EXPECT_TRUE(future.Wait());
+
+  EXPECT_FALSE(bad_message_observer.got_bad_message());
+
+  // Clean up the pending request.
+  version_->FinishRequest(request_id, /*was_handled=*/true);
+}
+
+TEST_P(ServiceWorkerVersionTest,
+       OpenPaymentHandlerWindow_PreferredSizeWithFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      blink::features::kPaymentHandlerStaticCustomSize);
+
+  auto* service_worker =
+      helper_->AddNewPendingServiceWorker<FakeServiceWorker>(helper_.get());
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+  service_worker->RunUntilInitializeGlobalScope();
+  version_->SetStatus(ServiceWorkerVersion::ACTIVATED);
+
+  mojo::test::BadMessageObserver bad_message_observer;
+
+  // Simulate a pending PAYMENT_REQUEST event, so that the request reaches the
+  // preferred size checks.
+  int request_id = version_->StartRequest(
+      ServiceWorkerMetrics::EventType::PAYMENT_REQUEST, base::DoNothing());
+
+  GURL url = scope_.Resolve("payment_handler.html");
+  auto options = blink::mojom::PaymentHandlerOpenWindowOptions::New();
+  options->preferred_inner_size = gfx::Size(400, 600);
+  base::test::TestFuture<bool, ServiceWorkerClientInfoPtr,
+                         const std::optional<std::string>&>
+      future;
+
+  service_worker->host()->OpenPaymentHandlerWindow(url, std::move(options),
+                                                   future.GetCallback());
+
+  EXPECT_EQ(
+      "Received PaymentRequestEvent#openWindow() request with a preferred "
+      "size while PaymentHandlerStaticCustomSize is disabled.",
+      bad_message_observer.WaitForBadMessage());
+
+  // Clean up the pending request.
+  version_->FinishRequest(request_id, /*was_handled=*/true);
+}
+
+TEST_P(ServiceWorkerVersionTest, OpenPaymentHandlerWindow_ZeroPreferredSize) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(
+      blink::features::kPaymentHandlerStaticCustomSize);
+
+  auto* service_worker =
+      helper_->AddNewPendingServiceWorker<FakeServiceWorker>(helper_.get());
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+  service_worker->RunUntilInitializeGlobalScope();
+  version_->SetStatus(ServiceWorkerVersion::ACTIVATED);
+
+  mojo::test::BadMessageObserver bad_message_observer;
+
+  // Simulate a pending PAYMENT_REQUEST event, so that the request reaches the
+  // preferred size checks.
+  int request_id = version_->StartRequest(
+      ServiceWorkerMetrics::EventType::PAYMENT_REQUEST, base::DoNothing());
+
+  GURL url = scope_.Resolve("payment_handler.html");
+  auto options = blink::mojom::PaymentHandlerOpenWindowOptions::New();
+  options->preferred_inner_size = gfx::Size(0, 600);
+  base::test::TestFuture<bool, ServiceWorkerClientInfoPtr,
+                         const std::optional<std::string>&>
+      future;
+
+  service_worker->host()->OpenPaymentHandlerWindow(url, std::move(options),
+                                                   future.GetCallback());
+
+  EXPECT_EQ(
+      "Received PaymentRequestEvent#openWindow() request with a non-positive "
+      "preferred size.",
+      bad_message_observer.WaitForBadMessage());
+
+  // Clean up the pending request.
+  version_->FinishRequest(request_id, /*was_handled=*/true);
 }
 
 class ServiceWorkerVersionFencedFrameTest : public ServiceWorkerVersionTest {
@@ -2866,7 +3113,9 @@ TEST_P(ServiceWorkerVersionFencedFrameTest, OpenPaymentHandlerWindow_Rejected) {
                          const std::optional<std::string>&>
       future;
 
-  service_worker->host()->OpenPaymentHandlerWindow(url, future.GetCallback());
+  service_worker->host()->OpenPaymentHandlerWindow(
+      url, blink::mojom::PaymentHandlerOpenWindowOptions::New(),
+      future.GetCallback());
 
   EXPECT_EQ(
       "Received PaymentRequestEvent#openWindow() request from a fenced frame.",
@@ -2982,6 +3231,404 @@ TEST_P(ServiceWorkerVersionTest, FocusClient_NoPendingEvent) {
       bad_message_observer.WaitForBadMessage());
 }
 
+namespace {
+
+// Test view that runs a callback from Focus() so tests can observe or inject
+// re-entrant WebContents destruction during RenderWidgetHostView::Focus() in
+// FocusWindowClient().
+class FocusCallbackRenderWidgetHostView : public TestRenderWidgetHostView {
+ public:
+  FocusCallbackRenderWidgetHostView(RenderWidgetHost* rwh,
+                                    base::OnceClosure on_focus)
+      : TestRenderWidgetHostView(rwh), on_focus_(std::move(on_focus)) {}
+  ~FocusCallbackRenderWidgetHostView() override = default;
+
+  void Focus() override {
+    if (on_focus_) {
+      // Move the callback to the stack before running it, as it may
+      // synchronously destroy the WebContents and `this`.
+      base::OnceClosure callback = std::move(on_focus_);
+      std::move(callback).Run();
+    }
+  }
+
+ private:
+  base::OnceClosure on_focus_;
+};
+
+// Test delegate that runs a callback from ActivateContents() so tests can
+// observe activation or inject synchronous destruction during
+// WebContentsImpl::Activate().
+class ActivateCallbackWebContentsDelegate : public WebContentsDelegate {
+ public:
+  explicit ActivateCallbackWebContentsDelegate(
+      base::OnceClosure on_activate = base::NullCallback())
+      : on_activate_(std::move(on_activate)) {}
+  ~ActivateCallbackWebContentsDelegate() override = default;
+
+  void set_on_activate(base::OnceClosure on_activate) {
+    on_activate_ = std::move(on_activate);
+  }
+
+  void ActivateContents(WebContents* contents) override {
+    if (on_activate_) {
+      // Move to the stack before running in case the callback destroys the
+      // WebContents or resets state referenced by `this`.
+      base::OnceClosure callback = std::move(on_activate_);
+      std::move(callback).Run();
+    }
+  }
+
+ private:
+  base::OnceClosure on_activate_;
+};
+
+// Embedder stub that synchronously hands a test WebContents to DidOpenURL()
+// when OpenWindow() calls ContentBrowserClient::OpenURL().
+class OpenURLCallbackContentBrowserClient : public TestContentBrowserClient {
+ public:
+  explicit OpenURLCallbackContentBrowserClient(WebContents* web_contents)
+      : web_contents_(web_contents) {}
+
+  void OpenURL(SiteInstance* site_instance,
+               const OpenURLParams& params,
+               base::OnceCallback<void(WebContents*)> callback) override {
+    // Clear `web_contents_` before running `callback` so the `raw_ptr` does
+    // not dangle if DidOpenURL() synchronously destroys the WebContents inside
+    // Activate().
+    WebContents* contents = web_contents_;
+    web_contents_ = nullptr;
+    std::move(callback).Run(contents);
+  }
+
+ private:
+  raw_ptr<WebContents> web_contents_;
+};
+
+// Bundles the WebContents, custom focus/activate hooks, and committed window
+// ServiceWorkerClient needed to drive FocusWindowClient() end-to-end.
+struct WindowClientFocusHarness {
+  WindowClientFocusHarness(EmbeddedWorkerTestHelper* helper,
+                           ServiceWorkerRegistration* registration,
+                           const GURL& scope,
+                           base::OnceClosure on_focus,
+                           base::OnceClosure on_activate)
+      : delegate(std::move(on_activate)) {
+    // 1. Create a WebContents backed by `delegate` so Activate() routes into
+    //    `on_activate`.
+    web_contents = WebContentsTester::CreateTestWebContents(
+        helper->browser_context(), nullptr);
+    web_contents->SetDelegate(&delegate);
+
+    // 2. Swap out the default TestRenderWidgetHostView with one that invokes
+    //    `on_focus` during Focus(). RenderWidgetHostViewBase is
+    //    self-owned; TestRenderWidgetHostView's constructor registers `this`
+    //    via `rwh->SetView(this)` and RenderWidgetHostImpl deletes it via
+    //    DestroyImpl(), so the raw `new` here does not leak.
+    auto* frame_host =
+        static_cast<RenderFrameHostImpl*>(web_contents->GetPrimaryMainFrame());
+    RenderWidgetHostImpl* rwh = frame_host->GetRenderWidgetHost();
+    CHECK(rwh->GetView());
+    rwh->GetView()->DestroyOrDefer();
+    new FocusCallbackRenderWidgetHostView(rwh, std::move(on_focus));
+
+    // 3. Register a committed window ServiceWorkerClient matching the worker's
+    //    storage key and bound to `frame_host` so FocusClient() resolves this
+    //    WebContents as the target client.
+    ScopedServiceWorkerClient sw_client =
+        CreateServiceWorkerClient(helper->context(), scope);
+    sw_client->UpdateUrls(registration->scope(), registration->key().origin(),
+                          registration->key());
+    client_uuid = sw_client->client_uuid();
+    committed_client.emplace(std::move(sw_client), frame_host->GetGlobalId());
+  }
+
+  ~WindowClientFocusHarness() {
+    if (web_contents) {
+      web_contents->SetDelegate(nullptr);
+    }
+  }
+
+  // Declaration order is load-bearing: `web_contents` must be destroyed before
+  // `rvh_test_enabler` (which owns the test RenderViewHost environment) and
+  // before `delegate` (to prevent `WebContentsImpl::delegate_` from dangling
+  // if a test fails before clearing it).
+  ActivateCallbackWebContentsDelegate delegate;
+  RenderViewHostTestEnabler rvh_test_enabler;
+  std::unique_ptr<WebContents> web_contents;
+  std::optional<CommittedServiceWorkerClient> committed_client;
+  std::string client_uuid;
+};
+
+}  // namespace
+
+// Verifies that FocusClient() focuses and activates the target window client
+// when a pending window interaction event is present.
+TEST_P(ServiceWorkerVersionTest, FocusClient_Success) {
+  // Start and activate the service worker so we can send FocusClient() over
+  // its ServiceWorkerHost Mojo interface.
+  auto* service_worker =
+      helper_->AddNewPendingServiceWorker<FakeServiceWorker>(helper_.get());
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+  service_worker->RunUntilInitializeGlobalScope();
+  version_->SetStatus(ServiceWorkerVersion::ACTIVATED);
+  registration_->SetActiveVersion(version_);
+
+  // Set up a live window client whose view and delegate record Focus() and
+  // Activate() without destroying any objects (baseline happy path).
+  bool focused = false;
+  bool activated = false;
+  WindowClientFocusHarness harness(
+      helper_.get(), registration_.get(), scope_,
+      base::BindLambdaForTesting([&]() { focused = true; }),
+      base::BindLambdaForTesting([&]() { activated = true; }));
+
+  // Start a NOTIFICATION_CLICK request to satisfy the browser-side window
+  // interaction gate; otherwise FocusClient() rejects with a bad message.
+  int request_id = version_->StartRequest(
+      ServiceWorkerMetrics::EventType::NOTIFICATION_CLICK, base::DoNothing());
+
+  EXPECT_FALSE(focused);
+  EXPECT_FALSE(activated);
+
+  // Trigger WindowClient#focus() and verify it focuses the view, activates the
+  // WebContents, and resolves with the target client's info.
+  base::test::TestFuture<blink::mojom::FocusResultPtr> future;
+  service_worker->host()->FocusClient(harness.client_uuid,
+                                      future.GetCallback());
+
+  blink::mojom::FocusResultPtr result = future.Take();
+  ASSERT_TRUE(result);
+  ASSERT_TRUE(result->is_client());
+  EXPECT_EQ(harness.client_uuid, result->get_client()->client_uuid);
+  EXPECT_TRUE(focused);
+  EXPECT_TRUE(activated);
+
+  version_->FinishRequest(request_id, /*was_handled=*/true);
+}
+
+// Verifies that FocusClient() handles synchronous WebContents destruction
+// during RenderWidgetHostView::Focus() and returns CLIENT_NOT_FOUND.
+TEST_P(ServiceWorkerVersionTest, FocusClient_WebContentsDestroyedDuringFocus) {
+  // Start and activate the service worker to obtain its ServiceWorkerHost.
+  auto* service_worker =
+      helper_->AddNewPendingServiceWorker<FakeServiceWorker>(helper_.get());
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+  service_worker->RunUntilInitializeGlobalScope();
+  version_->SetStatus(ServiceWorkerVersion::ACTIVATED);
+  registration_->SetActiveVersion(version_);
+
+  // Inject synchronous WebContents destruction inside view->Focus(), modeling
+  // a synchronous platform or delegate callback that destroys the WebContents.
+  // Only `web_contents` is destroyed here (matching production, where
+  // ServiceWorkerClient teardown waits for async Mojo pipe disconnect), and
+  // `harness` is heap-allocated so the focus callback can capture it before
+  // construction completes.
+  bool activated = false;
+  std::unique_ptr<WindowClientFocusHarness> harness;
+  harness = std::make_unique<WindowClientFocusHarness>(
+      helper_.get(), registration_.get(), scope_,
+      base::BindLambdaForTesting([&]() { harness->web_contents.reset(); }),
+      base::BindLambdaForTesting([&]() { activated = true; }));
+
+  // Satisfy the browser-side window interaction gate for FocusClient().
+  int request_id = version_->StartRequest(
+      ServiceWorkerMetrics::EventType::NOTIFICATION_CLICK, base::DoNothing());
+
+  ASSERT_TRUE(harness->web_contents);
+
+  // Call FocusClient(). After view->Focus() destroys the WebContents,
+  // FocusWindowClient() must detect the invalidated WeakPtr, skip Activate(),
+  // and return CLIENT_NOT_FOUND.
+  base::test::TestFuture<blink::mojom::FocusResultPtr> future;
+  service_worker->host()->FocusClient(harness->client_uuid,
+                                      future.GetCallback());
+
+  blink::mojom::FocusResultPtr result = future.Take();
+  ASSERT_TRUE(result);
+  ASSERT_TRUE(result->is_error_code());
+  EXPECT_EQ(blink::mojom::FocusError::CLIENT_NOT_FOUND,
+            result->get_error_code());
+  EXPECT_FALSE(harness->web_contents);
+  EXPECT_FALSE(activated);
+
+  version_->FinishRequest(request_id, /*was_handled=*/true);
+}
+
+// Verifies that FocusClient() handles synchronous WebContents destruction
+// during WebContents::Activate() and returns CLIENT_NOT_FOUND.
+TEST_P(ServiceWorkerVersionTest,
+       FocusClient_WebContentsDestroyedDuringActivate) {
+  // Start and activate the service worker to obtain its ServiceWorkerHost.
+  auto* service_worker =
+      helper_->AddNewPendingServiceWorker<FakeServiceWorker>(helper_.get());
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+  service_worker->RunUntilInitializeGlobalScope();
+  version_->SetStatus(ServiceWorkerVersion::ACTIVATED);
+  registration_->SetActiveVersion(version_);
+
+  // Allow view->Focus() to succeed, then synchronously destroy only
+  // `web_contents` inside WebContents::Activate() to isolate the
+  // `!weak_web_contents` / `!weak_render_frame_host` post-Activate() check.
+  bool focused = false;
+  std::unique_ptr<WindowClientFocusHarness> harness;
+  harness = std::make_unique<WindowClientFocusHarness>(
+      helper_.get(), registration_.get(), scope_,
+      base::BindLambdaForTesting([&]() { focused = true; }),
+      base::BindLambdaForTesting([&]() { harness->web_contents.reset(); }));
+
+  // Satisfy the browser-side window interaction gate for FocusClient().
+  int request_id = version_->StartRequest(
+      ServiceWorkerMetrics::EventType::NOTIFICATION_CLICK, base::DoNothing());
+
+  ASSERT_TRUE(harness->web_contents);
+
+  // Call FocusClient(). Focus() runs normally, Activate() destroys the
+  // WebContents, and FocusWindowClient() must return CLIENT_NOT_FOUND.
+  base::test::TestFuture<blink::mojom::FocusResultPtr> future;
+  service_worker->host()->FocusClient(harness->client_uuid,
+                                      future.GetCallback());
+
+  blink::mojom::FocusResultPtr result = future.Take();
+  ASSERT_TRUE(result);
+  ASSERT_TRUE(result->is_error_code());
+  EXPECT_EQ(blink::mojom::FocusError::CLIENT_NOT_FOUND,
+            result->get_error_code());
+  EXPECT_TRUE(focused);
+  EXPECT_FALSE(harness->web_contents);
+
+  version_->FinishRequest(request_id, /*was_handled=*/true);
+}
+
+// Verifies that FocusClient() handles synchronous ServiceWorkerClient
+// destruction during WebContents::Activate() and returns CLIENT_NOT_FOUND.
+TEST_P(ServiceWorkerVersionTest,
+       FocusClient_ServiceWorkerClientDestroyedDuringActivate) {
+  // Start and activate the service worker to obtain its ServiceWorkerHost.
+  auto* service_worker =
+      helper_->AddNewPendingServiceWorker<FakeServiceWorker>(helper_.get());
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+  service_worker->RunUntilInitializeGlobalScope();
+  version_->SetStatus(ServiceWorkerVersion::ACTIVATED);
+  registration_->SetActiveVersion(version_);
+
+  // Allow view->Focus() to succeed, then synchronously destroy only the
+  // ServiceWorkerClient inside WebContents::Activate() while keeping
+  // `web_contents` alive so `!weak_service_worker_client` is exercised without
+  // short-circuiting on `!weak_web_contents`.
+  bool focused = false;
+  std::unique_ptr<WindowClientFocusHarness> harness;
+  harness = std::make_unique<WindowClientFocusHarness>(
+      helper_.get(), registration_.get(), scope_,
+      base::BindLambdaForTesting([&]() { focused = true; }),
+      base::BindLambdaForTesting([&]() {
+        helper_->context()
+            ->service_worker_client_owner()
+            .DestroyServiceWorkerClient(harness->committed_client->AsWeakPtr());
+      }));
+
+  // Satisfy the browser-side window interaction gate for FocusClient().
+  int request_id = version_->StartRequest(
+      ServiceWorkerMetrics::EventType::NOTIFICATION_CLICK, base::DoNothing());
+
+  ASSERT_TRUE(harness->web_contents);
+  ASSERT_TRUE(harness->committed_client->AsWeakPtr());
+
+  // Call FocusClient(). Focus() runs normally, Activate() destroys only the
+  // ServiceWorkerClient, and FocusWindowClient() must bail with
+  // CLIENT_NOT_FOUND before reading fields from `weak_service_worker_client`.
+  base::test::TestFuture<blink::mojom::FocusResultPtr> future;
+  service_worker->host()->FocusClient(harness->client_uuid,
+                                      future.GetCallback());
+
+  blink::mojom::FocusResultPtr result = future.Take();
+  ASSERT_TRUE(result);
+  ASSERT_TRUE(result->is_error_code());
+  EXPECT_EQ(blink::mojom::FocusError::CLIENT_NOT_FOUND,
+            result->get_error_code());
+  EXPECT_TRUE(focused);
+  EXPECT_TRUE(harness->web_contents);
+  EXPECT_FALSE(harness->committed_client->AsWeakPtr());
+
+  version_->FinishRequest(request_id, /*was_handled=*/true);
+}
+
+// Verifies that OpenNewTab() handles synchronous WebContents destruction during
+// WebContents::Activate() in DidOpenURL().
+TEST_P(ServiceWorkerVersionTest,
+       OpenNewTab_WebContentsDestroyedDuringActivate) {
+  // Start and activate the service worker to obtain its ServiceWorkerHost.
+  auto* service_worker =
+      helper_->AddNewPendingServiceWorker<FakeServiceWorker>(helper_.get());
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+  service_worker->RunUntilInitializeGlobalScope();
+  version_->SetStatus(ServiceWorkerVersion::ACTIVATED);
+
+  // Create the WebContents that OpenURL() will return to DidOpenURL(), and
+  // wire its delegate to destroy it synchronously inside Activate().
+  // Note that `delegate` is declared before `web_contents` (and its callback is
+  // bound afterward) so `web_contents` is always torn down before `delegate`
+  // even if an assertion fails early.
+  ActivateCallbackWebContentsDelegate delegate;
+  RenderViewHostTestEnabler rvh_test_enabler;
+  std::unique_ptr<WebContents> web_contents =
+      WebContentsTester::CreateTestWebContents(helper_->browser_context(),
+                                               nullptr);
+  delegate.set_on_activate(
+      base::BindLambdaForTesting([&]() { web_contents.reset(); }));
+  web_contents->SetDelegate(&delegate);
+
+  // EmbeddedWorkerTestHelper sets `process_id_for_test_`, which
+  // short-circuits AllocateWorkerProcess() and leaves `worker_process_map_`
+  // empty. Clear that shortcut and allocate a real SiteInstance for the
+  // running worker so OpenWindow() resolves a non-null SiteInstance and
+  // reaches ContentBrowserClient::OpenURL() -> DidOpenURL().
+  ServiceWorkerProcessManager* process_manager =
+      helper_->context_wrapper()->process_manager();
+  process_manager->SetProcessIdForTest(ChildProcessId());
+  ServiceWorkerProcessManager::AllocatedProcessInfo allocated_info;
+  ASSERT_EQ(
+      blink::ServiceWorkerStatusCode::kOk,
+      process_manager->AllocateWorkerProcess(
+          version_->embedded_worker()->embedded_worker_id(),
+          version_->script_url(),
+          network::mojom::CrossOriginEmbedderPolicyValue::kNone,
+          /*can_use_existing_process=*/true,
+          blink::mojom::AncestorFrameType::kNormalFrame, &allocated_info));
+
+  // Override the ContentBrowserClient for this test so OpenURL() invokes
+  // DidOpenURL() with our test WebContents; restore the prior client on exit.
+  OpenURLCallbackContentBrowserClient browser_client(web_contents.get());
+  ScopedContentBrowserClientSetting browser_client_setting(&browser_client);
+
+  // Satisfy the browser-side window interaction gate for OpenNewTab().
+  int request_id = version_->StartRequest(
+      ServiceWorkerMetrics::EventType::NOTIFICATION_CLICK, base::DoNothing());
+
+  ASSERT_TRUE(web_contents);
+
+  // Trigger Clients#openWindow(). DidOpenURL() calls Activate(), which
+  // destroys `web_contents`; DidOpenURL() must detect the invalid WeakPtr,
+  // skip GetPrimaryMainFrame() / OpenURLObserver creation, and report failure.
+  base::test::TestFuture<bool, ServiceWorkerClientInfoPtr,
+                         const std::optional<std::string>&>
+      future;
+  service_worker->host()->OpenNewTab(scope_.Resolve("page.html"),
+                                     future.GetCallback());
+
+  ASSERT_TRUE(future.Wait());
+  EXPECT_FALSE(std::get<0>(future.Get()));
+  EXPECT_FALSE(std::get<1>(future.Get()));
+  EXPECT_FALSE(web_contents);
+
+  version_->FinishRequest(request_id, /*was_handled=*/true);
+}
+
 TEST_P(ServiceWorkerVersionTest, SetStatus_ReentrantSkipWaiting) {
   registration_->SetWaitingVersion(version_);
   version_->SetStatus(ServiceWorkerVersion::INSTALLED);
@@ -3032,6 +3679,468 @@ TEST_P(ServiceWorkerVersionTest, OnStopped_MultipleInflightRequests) {
 
   EXPECT_TRUE(error_callback1_called);
   EXPECT_TRUE(error_callback2_called);
+}
+
+// Regression test for crbug.com/562219084: StartWorker() requests arriving
+// while the registration of network restrictions is in flight must wait for
+// it. If they started the worker themselves, the reply to the first request
+// would start it a second time.
+TEST_P(ServiceWorkerVersionTest,
+       StartWorker_ConcurrentWithNetworkRestrictions) {
+  PolicyContainerPolicies policies;
+  policies.connection_allowlists.enforced.emplace();
+  version_->SetPolicyContainerHost(
+      base::MakeRefCounted<PolicyContainerHost>(std::move(policies)));
+
+  std::optional<blink::ServiceWorkerStatusCode> status1;
+  std::optional<blink::ServiceWorkerStatusCode> status2;
+  base::RunLoop run_loop1;
+  base::RunLoop run_loop2;
+
+  version_->StartWorker(
+      ServiceWorkerMetrics::EventType::UNKNOWN,
+      ReceiveServiceWorkerStatus(&status1, run_loop1.QuitClosure()));
+  version_->StartWorker(
+      ServiceWorkerMetrics::EventType::UNKNOWN,
+      ReceiveServiceWorkerStatus(&status2, run_loop2.QuitClosure()));
+  EXPECT_EQ(blink::EmbeddedWorkerStatus::kStopped, version_->running_status());
+  // Requests waiting for the registration count as work in the browser.
+  EXPECT_FALSE(version_->HasNoWork());
+
+  run_loop1.Run();
+  run_loop2.Run();
+  ASSERT_TRUE(status1.has_value());
+  ASSERT_TRUE(status2.has_value());
+  EXPECT_EQ(blink::ServiceWorkerStatusCode::kOk, status1.value());
+  EXPECT_EQ(blink::ServiceWorkerStatusCode::kOk, status2.value());
+  EXPECT_EQ(blink::EmbeddedWorkerStatus::kRunning, version_->running_status());
+}
+
+// Verifies that WARM_UP and regular StartWorker() requests arriving while the
+// registration of network restrictions is in flight all complete and leave the
+// worker running. In particular they must not reach
+// EmbeddedWorkerInstance::SetPauseInitializingGlobalScope() twice, which
+// CHECKs.
+TEST_P(ServiceWorkerVersionTest,
+       StartWorker_WarmUpWhileRegisteringNetworkRestrictions) {
+  PolicyContainerPolicies policies;
+  policies.connection_allowlists.enforced.emplace();
+  version_->SetPolicyContainerHost(
+      base::MakeRefCounted<PolicyContainerHost>(std::move(policies)));
+
+  std::optional<blink::ServiceWorkerStatusCode> status1;
+  std::optional<blink::ServiceWorkerStatusCode> status2;
+  std::optional<blink::ServiceWorkerStatusCode> status3;
+  base::RunLoop run_loop1;
+  base::RunLoop run_loop2;
+  base::RunLoop run_loop3;
+
+  version_->StartWorker(
+      ServiceWorkerMetrics::EventType::WARM_UP,
+      ReceiveServiceWorkerStatus(&status1, run_loop1.QuitClosure()));
+  version_->StartWorker(
+      ServiceWorkerMetrics::EventType::WARM_UP,
+      ReceiveServiceWorkerStatus(&status2, run_loop2.QuitClosure()));
+  version_->StartWorker(
+      ServiceWorkerMetrics::EventType::FETCH_MAIN_FRAME,
+      ReceiveServiceWorkerStatus(&status3, run_loop3.QuitClosure()));
+  EXPECT_EQ(blink::EmbeddedWorkerStatus::kStopped, version_->running_status());
+
+  run_loop1.Run();
+  run_loop2.Run();
+  run_loop3.Run();
+
+  ASSERT_TRUE(status1.has_value());
+  ASSERT_TRUE(status2.has_value());
+  ASSERT_TRUE(status3.has_value());
+  EXPECT_EQ(blink::ServiceWorkerStatusCode::kOk, status1.value());
+  EXPECT_EQ(blink::ServiceWorkerStatusCode::kOk, status2.value());
+  EXPECT_EQ(blink::ServiceWorkerStatusCode::kOk, status3.value());
+  EXPECT_EQ(blink::EmbeddedWorkerStatus::kRunning, version_->running_status());
+}
+
+// Verifies that StartWorker() requests waiting for network restrictions
+// registration fail with kErrorRedundant, without starting the worker, if the
+// version is doomed in the meantime.
+TEST_P(ServiceWorkerVersionTest,
+       StartWorker_DoomWhileRegisteringNetworkRestrictions) {
+  PolicyContainerPolicies policies;
+  policies.connection_allowlists.enforced.emplace();
+  version_->SetPolicyContainerHost(
+      base::MakeRefCounted<PolicyContainerHost>(std::move(policies)));
+
+  std::optional<blink::ServiceWorkerStatusCode> status1;
+  std::optional<blink::ServiceWorkerStatusCode> status2;
+  base::RunLoop run_loop1;
+  base::RunLoop run_loop2;
+
+  version_->StartWorker(
+      ServiceWorkerMetrics::EventType::UNKNOWN,
+      ReceiveServiceWorkerStatus(&status1, run_loop1.QuitClosure()));
+  version_->StartWorker(
+      ServiceWorkerMetrics::EventType::UNKNOWN,
+      ReceiveServiceWorkerStatus(&status2, run_loop2.QuitClosure()));
+  EXPECT_EQ(blink::EmbeddedWorkerStatus::kStopped, version_->running_status());
+
+  version_->Doom();
+
+  run_loop1.Run();
+  run_loop2.Run();
+
+  ASSERT_TRUE(status1.has_value());
+  ASSERT_TRUE(status2.has_value());
+  EXPECT_EQ(blink::ServiceWorkerStatusCode::kErrorRedundant, status1.value());
+  EXPECT_EQ(blink::ServiceWorkerStatusCode::kErrorRedundant, status2.value());
+  EXPECT_EQ(blink::EmbeddedWorkerStatus::kStopped, version_->running_status());
+}
+
+// Verifies that destroying the version while network restrictions registration
+// is in flight aborts the waiting StartWorker() requests with kErrorAbort.
+TEST_P(ServiceWorkerVersionTest,
+       StartWorker_DestroyVersionWhileRegisteringNetworkRestrictions) {
+  PolicyContainerPolicies policies;
+  policies.connection_allowlists.enforced.emplace();
+  version_->SetPolicyContainerHost(
+      base::MakeRefCounted<PolicyContainerHost>(std::move(policies)));
+
+  std::optional<blink::ServiceWorkerStatusCode> status;
+  base::RunLoop run_loop;
+
+  version_->StartWorker(
+      ServiceWorkerMetrics::EventType::UNKNOWN,
+      ReceiveServiceWorkerStatus(&status, run_loop.QuitClosure()));
+  EXPECT_EQ(blink::EmbeddedWorkerStatus::kStopped, version_->running_status());
+
+  base::WeakPtr<ServiceWorkerVersion> weak_version = version_->GetWeakPtr();
+  registration_.reset();
+  version_.reset();
+  EXPECT_FALSE(weak_version);
+
+  run_loop.Run();
+  ASSERT_TRUE(status.has_value());
+  EXPECT_EQ(blink::ServiceWorkerStatusCode::kErrorAbort, status.value());
+}
+
+// Verifies that a StartWorker() request waiting for network restrictions
+// registration proceeds if the network context is disconnected before it
+// replies, rather than waiting forever.
+TEST_P(
+    ServiceWorkerVersionTest,
+    StartWorker_NetworkContextDisconnectedWhileRegisteringNetworkRestrictions) {
+  PolicyContainerPolicies policies;
+  policies.connection_allowlists.enforced.emplace();
+  version_->SetPolicyContainerHost(
+      base::MakeRefCounted<PolicyContainerHost>(std::move(policies)));
+
+  // Send the registration to a network context that never replies.
+  mojo::PendingRemote<network::mojom::NetworkContext> network_context;
+  mojo::PendingReceiver<network::mojom::NetworkContext> receiver =
+      network_context.InitWithNewPipeAndPassReceiver();
+  helper_->context_wrapper()->storage_partition()->SetNetworkContextForTesting(
+      std::move(network_context));
+
+  std::optional<blink::ServiceWorkerStatusCode> status;
+  base::RunLoop run_loop;
+
+  version_->StartWorker(
+      ServiceWorkerMetrics::EventType::UNKNOWN,
+      ReceiveServiceWorkerStatus(&status, run_loop.QuitClosure()));
+  EXPECT_EQ(blink::EmbeddedWorkerStatus::kStopped, version_->running_status());
+
+  receiver.reset();
+
+  run_loop.Run();
+  ASSERT_TRUE(status.has_value());
+  EXPECT_EQ(blink::ServiceWorkerStatusCode::kOk, status.value());
+}
+
+// Verifies that NavigateClient() keeps the version alive across
+// service_worker_client_utils::NavigateClient() when the last external
+// reference is dropped before NotifyClientNavigated() runs
+// (crbug.com/583907056).
+TEST_P(ServiceWorkerVersionTest,
+       NavigateClient_VersionDestroyedDuringNavigation) {
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+  StopTimeoutTimer(version_.get());
+  ResetWorkerHost(version_.get());
+  std::optional<CommittedServiceWorkerClient> client = ActivateWithControllee();
+
+  ServiceWorkerVersion* raw_version = version_.get();
+  base::WeakPtr<ServiceWorkerVersion> weak_version = version_->GetWeakPtr();
+  bool callback_called = false;
+
+  static_cast<blink::mojom::ServiceWorkerHost*>(raw_version)
+      ->NavigateClient(
+          (*client)->client_uuid(), scope_.Resolve("page.html"),
+          base::BindLambdaForTesting(
+              [&](bool success,
+                  blink::mojom::ServiceWorkerClientInfoPtr client_info,
+                  const std::optional<std::string>& error_msg) {
+                callback_called = true;
+                (*client)->SetControllerRegistration(
+                    nullptr, /*notify_controllerchange=*/false);
+                registration_->SetActiveVersion(nullptr);
+                registration_.reset();
+                version_.reset();
+              }));
+
+  EXPECT_TRUE(callback_called);
+  EXPECT_FALSE(weak_version);
+}
+
+// Verifies that OpenWindow() keeps the version alive across
+// service_worker_client_utils::OpenWindow() when the last external reference is
+// dropped before NotifyWindowOpened() runs.
+TEST_P(ServiceWorkerVersionTest, OpenNewTab_VersionDestroyedDuringOpenWindow) {
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+  version_->SetStatus(ServiceWorkerVersion::ACTIVATED);
+  version_->StartRequest(ServiceWorkerMetrics::EventType::NOTIFICATION_CLICK,
+                         base::DoNothing());
+
+  StopTimeoutTimer(version_.get());
+  ResetWorkerHost(version_.get());
+  ServiceWorkerVersion* raw_version = version_.get();
+  base::WeakPtr<ServiceWorkerVersion> weak_version = version_->GetWeakPtr();
+  bool callback_called = false;
+
+  static_cast<blink::mojom::ServiceWorkerHost*>(raw_version)
+      ->OpenNewTab(scope_.Resolve("page.html"),
+                   base::BindLambdaForTesting(
+                       [&](bool success,
+                           blink::mojom::ServiceWorkerClientInfoPtr client_info,
+                           const std::optional<std::string>& error_msg) {
+                         callback_called = true;
+                         registration_.reset();
+                         version_.reset();
+                       }));
+
+  EXPECT_TRUE(callback_called);
+  EXPECT_FALSE(weak_version);
+}
+
+// Verifies that OnNoWorkInBrowser() keeps the version alive across
+// ServiceWorkerRegistration::OnNoWork() when synchronous activation of a
+// waiting version drops `registration_->active_version_` before `observers_`
+// are notified.
+TEST_P(ServiceWorkerVersionTest,
+       OnNoWorkInBrowser_VersionDestroyedDuringActivation) {
+  auto* client = helper_->AddNewPendingInstanceClient<
+      DelayedFakeEmbeddedWorkerInstanceClient>(helper_.get());
+  client->UnblockStartWorker();
+
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+  ResetWorkerHost(version_.get());
+  version_->SetStatus(ServiceWorkerVersion::ACTIVATED);
+  registration_->SetActiveVersion(version_);
+
+  int request_id = version_->StartRequest(
+      ServiceWorkerMetrics::EventType::FETCH_MAIN_FRAME, base::DoNothing());
+
+  scoped_refptr<ServiceWorkerVersion> waiting_version =
+      CreateNewServiceWorkerVersion(
+          helper_->context()->registry(), registration_.get(),
+          GURL("https://www.example.com/test/service_worker_v2.js"),
+          blink::mojom::ScriptType::kClassic);
+  waiting_version->set_fetch_handler_type(
+      ServiceWorkerVersion::FetchHandlerType::kNotSkippable);
+  waiting_version->SetStatus(ServiceWorkerVersion::INSTALLED);
+  registration_->SetWaitingVersion(waiting_version);
+
+  // Calling SkipWaiting() while `version_` has an in-flight request marks
+  // `registration_` ready to activate once work finishes and requests idle
+  // termination ASAP (`needs_to_be_terminated_asap_ = true`).
+  static_cast<blink::mojom::ServiceWorkerHost*>(waiting_version.get())
+      ->SkipWaiting(base::DoNothing());
+  waiting_version.reset();
+
+  // With DevTools attached and `needs_to_be_terminated_asap_` set,
+  // OnRequestTermination() transitions `version_` to `kStopping` with
+  // `worker_is_idle_on_renderer_ = true` while `request_id` is still in-flight.
+  version_->SetDevToolsAttached(true);
+  EXPECT_TRUE(RequestTermination(version_.get()));
+  EXPECT_EQ(blink::EmbeddedWorkerStatus::kStopping, version_->running_status());
+
+  struct NoWorkObserver : public ServiceWorkerVersion::Observer {
+    void OnNoWork(ServiceWorkerVersion* version) override {
+      ++no_work_count;
+      version->RemoveObserver(this);
+    }
+    int no_work_count = 0;
+  } observer;
+  version_->AddObserver(&observer);
+
+  StopTimeoutTimer(version_.get());
+  ServiceWorkerVersion* raw_version = version_.get();
+  base::WeakPtr<ServiceWorkerVersion> weak_version = version_->GetWeakPtr();
+  // Drop the test's reference so `registration_->active_version_` holds the
+  // sole reference to `raw_version`.
+  version_.reset();
+  ASSERT_TRUE(weak_version);
+  EXPECT_TRUE(raw_version->HasOneRef());
+
+  // Finishing the last request calls OnNoWorkInBrowser(), which invokes
+  // registration_->OnNoWork() -> ActivateWaitingVersion(), replacing
+  // `registration_->active_version_` before `observers_` are notified.
+  EXPECT_TRUE(raw_version->FinishRequest(request_id, /*was_handled=*/true));
+  EXPECT_EQ(1, observer.no_work_count);
+  EXPECT_FALSE(weak_version);
+}
+
+// Verifies that FinishRequestWithFetchCount() keeps the version alive until it
+// returns when removing the in-flight request destroys an error callback
+// holding the sole remaining reference to the version.
+TEST_P(ServiceWorkerVersionTest,
+       FinishRequest_VersionDestroyedByErrorCallback) {
+  auto* client = helper_->AddNewPendingInstanceClient<
+      DelayedFakeEmbeddedWorkerInstanceClient>(helper_.get());
+  client->UnblockStartWorker();
+
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+  ResetWorkerHost(version_.get());
+  version_->SetStatus(ServiceWorkerVersion::ACTIVATED);
+
+  int request_id = version_->StartRequest(
+      ServiceWorkerMetrics::EventType::FETCH_MAIN_FRAME,
+      base::BindOnce([](scoped_refptr<ServiceWorkerVersion>,
+                        blink::ServiceWorkerStatusCode) {},
+                     version_));
+
+  // Transition `version_` to `kStopping` with `worker_is_idle_on_renderer_`
+  // set while `request_id` is still in-flight so FinishRequest() reaches
+  // OnNoWorkInBrowser() and notifies observers after removing `request_id`.
+  version_->SetDevToolsAttached(true);
+  version_->TriggerIdleTerminationAsap();
+  ASSERT_TRUE(RequestTermination(version_.get()));
+  ASSERT_EQ(blink::EmbeddedWorkerStatus::kStopping, version_->running_status());
+
+  ServiceWorkerVersion* raw_version = version_.get();
+  base::WeakPtr<ServiceWorkerVersion> weak_version = version_->GetWeakPtr();
+  NoWorkObserver observer(raw_version);
+
+  StopTimeoutTimer(version_.get());
+  // Drop all external references so the in-flight request's error callback
+  // holds the sole reference to `raw_version`.
+  registration_.reset();
+  version_.reset();
+  ASSERT_TRUE(weak_version);
+  ASSERT_TRUE(raw_version->HasOneRef());
+
+  EXPECT_TRUE(raw_version->FinishRequest(request_id, /*was_handled=*/true));
+  EXPECT_EQ(1, observer.no_work_count());
+  EXPECT_FALSE(weak_version);
+}
+
+// Verifies that a non-timing-out external request does not retain a
+// self-reference cycle that keeps a doomed, otherwise unreferenced version
+// alive.
+TEST_P(ServiceWorkerVersionTest,
+       StartExternalRequest_DoesNotHoldSelfReference) {
+  using Result = ServiceWorkerExternalRequestResult;
+  using TimeoutType = ServiceWorkerExternalRequestTimeoutType;
+
+  auto* client = helper_->AddNewPendingInstanceClient<
+      DelayedFakeEmbeddedWorkerInstanceClient>(helper_.get());
+  client->UnblockStartWorker();
+
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+
+  const base::Uuid active_uuid = base::Uuid::GenerateRandomV4();
+  ASSERT_EQ(Result::kOk, version_->StartExternalRequest(
+                             active_uuid, TimeoutType::kDoesNotTimeout));
+  ASSERT_EQ(1u, version_->GetExternalRequestCountForTest());
+
+  version_->Doom();
+  ASSERT_EQ(blink::EmbeddedWorkerStatus::kStopping, version_->running_status());
+  ASSERT_EQ(1u, version_->GetExternalRequestCountForTest());
+
+  StopTimeoutTimer(version_.get());
+  ResetWorkerHost(version_.get());
+  base::WeakPtr<ServiceWorkerVersion> weak_version = version_->GetWeakPtr();
+
+  registration_.reset();
+  EXPECT_TRUE(version_->HasOneRef());
+  version_.reset();
+  EXPECT_FALSE(weak_version);
+}
+
+// Verifies that a default-timeout external request is still cleaned up via
+// WeakPtr on timeout while the version is alive.
+TEST_P(ServiceWorkerVersionTest, StartExternalRequest_CleanedUpOnTimeout) {
+  using Result = ServiceWorkerExternalRequestResult;
+  using TimeoutType = ServiceWorkerExternalRequestTimeoutType;
+
+  SetupTestTickClock();
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+
+  const base::Uuid timeout_uuid = base::Uuid::GenerateRandomV4();
+  ASSERT_EQ(Result::kOk, version_->StartExternalRequest(timeout_uuid,
+                                                        TimeoutType::kDefault));
+  EXPECT_EQ(1u, version_->GetExternalRequestCountForTest());
+
+  tick_clock_.Advance(kTestTimeoutBeyondRequestTimeout);
+  version_->RunUserTasksForTesting();
+  EXPECT_EQ(0u, version_->GetExternalRequestCountForTest());
+}
+
+// Verifies that FinishRequestWithFetchCount() does not resurrect the refcount,
+// schedule updates, or notify OnNoWorkInBrowser() if re-entered from a
+// callback run during ~ServiceWorkerVersion().
+TEST_P(ServiceWorkerVersionTest, FinishRequest_ReenteredDuringDestructor) {
+  auto* client = helper_->AddNewPendingInstanceClient<
+      DelayedFakeEmbeddedWorkerInstanceClient>(helper_.get());
+  client->UnblockStartWorker();
+
+  ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk,
+            StartServiceWorker(version_.get()));
+  version_->SetStatus(ServiceWorkerVersion::ACTIVATED);
+  registration_->set_last_update_check(GetYesterday());
+  ASSERT_TRUE(IsRegistrationStale());
+
+  int request_id = version_->StartRequestForFunctionalEvent(
+      ServiceWorkerMetrics::EventType::FETCH_MAIN_FRAME, base::DoNothing());
+
+  // Transition `version_` to `kStopping` with `worker_is_idle_on_renderer_`
+  // set while `request_id` is still in-flight so all three `!in_dtor_` guards
+  // (`protect`, `ScheduleUpdate`, and `OnNoWorkInBrowser`) are exercised when
+  // `FinishRequest()` runs inside `~ServiceWorkerVersion()`.
+  version_->SetDevToolsAttached(true);
+  version_->TriggerIdleTerminationAsap();
+  ASSERT_TRUE(RequestTermination(version_.get()));
+  ASSERT_EQ(blink::EmbeddedWorkerStatus::kStopping, version_->running_status());
+  StopTimeoutTimer(version_.get());
+
+  base::WeakPtr<ServiceWorkerVersion> weak_version = version_->GetWeakPtr();
+  NoWorkObserver observer(version_.get());
+  bool callback_called = false;
+  // In `kStopping`, StartWorker() queues into `start_callbacks_` without
+  // resetting `worker_is_idle_on_renderer_`.
+  version_->StartWorker(
+      ServiceWorkerMetrics::EventType::FETCH_MAIN_FRAME,
+      base::BindLambdaForTesting([&](blink::ServiceWorkerStatusCode status) {
+        callback_called = true;
+        EXPECT_EQ(blink::ServiceWorkerStatusCode::kErrorAbort, status);
+        ASSERT_TRUE(weak_version);
+        EXPECT_TRUE(
+            weak_version->FinishRequest(request_id, /*was_handled=*/false));
+      }));
+  ASSERT_TRUE(HasStartCallbacks(version_.get()));
+
+  ResetWorkerHost(version_.get());
+  ASSERT_TRUE(version_->HasOneRef());
+
+  // Dropping the last reference runs `start_callbacks_` synchronously inside
+  // `~ServiceWorkerVersion()` while `in_dtor_` is true and `weak_version` is
+  // still valid.
+  version_.reset();
+  EXPECT_TRUE(callback_called);
+  EXPECT_EQ(0, observer.no_work_count());
+  EXPECT_FALSE(weak_version);
 }
 
 }  // namespace service_worker_version_unittest

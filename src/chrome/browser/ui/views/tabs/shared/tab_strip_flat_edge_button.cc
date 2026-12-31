@@ -4,6 +4,7 @@
 
 #include "chrome/browser/ui/views/tabs/shared/tab_strip_flat_edge_button.h"
 
+#include "chrome/browser/ui/actions/chrome_action_properties.h"
 #include "chrome/browser/ui/color/chrome_color_id.h"
 #include "chrome/browser/ui/layout_constants.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_ink_drop_util.h"
@@ -11,7 +12,6 @@
 #include "third_party/skia/include/core/SkRRect.h"
 #include "ui/actions/actions.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
-#include "ui/base/ui_base_features.h"
 #include "ui/compositor/layer.h"
 #include "ui/gfx/canvas.h"
 #include "ui/gfx/geometry/skia_conversions.h"
@@ -58,7 +58,11 @@ class TabStripFlatEdgeButtonActionViewInterface
 
   void InvokeActionImpl(actions::ActionItem* action_item) override {
     action_view_->NotifyWillInvokeAction();
-    LabelButtonActionViewInterface::InvokeActionImpl(action_item);
+    action_item->InvokeAction(
+        actions::ActionInvocationContext::Builder()
+            .SetProperty(chrome::kActionInvocationSourceKey,
+                         chrome::ActionInvocationSource::kViewButton)
+            .Build());
   }
 
  private:
@@ -174,7 +178,7 @@ void TabStripFlatEdgeButton::NotifyWillInvokeAction() {
 }
 
 void TabStripFlatEdgeButton::OnPaintBackground(gfx::Canvas* canvas) {
-  if (paint_transparent_for_glass_ && features::IsGlassFrameEnabled()) {
+  if (paint_transparent_) {
     return;
   }
   const SkColor color = GetColorProvider()->GetColor(GetBackgroundColor());
@@ -197,6 +201,13 @@ void TabStripFlatEdgeButton::OnThemeChanged() {
   if (should_show_label_) {
     UpdateLabelColor();
   }
+  const bool frame_active = GetWidget() && GetWidget()->ShouldPaintAsActive();
+  ConfigureToolbarInkdropForRefresh2023(
+      this,
+      frame_active ? kColorTabStripControlButtonInkDrop
+                   : kColorTabStripControlButtonInkDropFrameInactive,
+      frame_active ? kColorTabStripControlButtonInkDropRipple
+                   : kColorTabStripControlButtonInkDropRippleFrameInactive);
 }
 
 bool TabStripFlatEdgeButton::GetHitTestMask(SkPath* mask) const {
@@ -235,12 +246,11 @@ void TabStripFlatEdgeButton::UpdateHighlightPathAndInkDrop() {
   SchedulePaint();
 }
 
-void TabStripFlatEdgeButton::SetPaintTransparentForGlass(
-    bool paint_transparent) {
-  if (paint_transparent_for_glass_ == paint_transparent) {
+void TabStripFlatEdgeButton::SetPaintTransparent(bool paint_transparent) {
+  if (paint_transparent_ == paint_transparent) {
     return;
   }
-  paint_transparent_for_glass_ = paint_transparent;
+  paint_transparent_ = paint_transparent;
   SchedulePaint();
 }
 
@@ -317,18 +327,7 @@ gfx::RoundedCornersF TabStripFlatEdgeButton::GetButtonCornerRadii() const {
 }
 
 SkRRect TabStripFlatEdgeButton::GetButtonShape() const {
-  const gfx::RoundedCornersF corners = GetButtonCornerRadii();
-  const SkRect rect = gfx::RectToSkRect(GetLocalBounds());
-
-  SkVector radii[4];
-  radii[0] = {corners.upper_left(), corners.upper_left()};
-  radii[1] = {corners.upper_right(), corners.upper_right()};
-  radii[2] = {corners.lower_right(), corners.lower_right()};
-  radii[3] = {corners.lower_left(), corners.lower_left()};
-
-  SkRRect rrect;
-  rrect.setRectRadii(rect, radii);
-  return rrect;
+  return gfx::RoundedRectToSkRRect(GetLocalBounds(), GetButtonCornerRadii());
 }
 
 void TabStripFlatEdgeButton::UpdateLabel(bool should_show) {

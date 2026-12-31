@@ -4,8 +4,8 @@
 
 package org.chromium.chrome.browser.tabmodel;
 
-import org.chromium.base.Token;
 import org.chromium.build.annotations.NullMarked;
+import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabCreationState;
 import org.chromium.chrome.browser.tab.TabLaunchType;
@@ -39,7 +39,8 @@ public interface TabModelObserver {
      * @param tab The newly added tab.
      * @param type The type of tab launch.
      * @param creationState How the tab was created.
-     * @param markedForSelection Indicates whether the added tab will be selected.
+     * @param markedForSelection Indicates whether the added tab will become the current (active)
+     *     tab.
      */
     default void didAddTab(
             Tab tab,
@@ -50,14 +51,15 @@ public interface TabModelObserver {
     // Tab Selection
 
     /**
-     * Called when a tab is selected. This may not be called in some cases if this model is not the
-     * active model. If observing the current tab in this model is desired consider using {@link
-     * TabModel#getCurrentTabSupplier()} and observing that instead.
+     * Called when a tab is activated to become the current tab in this model. This may not be
+     * called in some cases if this model is not the active model. If observing the current tab in
+     * this model is desired consider using {@link TabModel#getCurrentTabSupplier()} and observing
+     * that instead.
      *
-     * @param tab The newly selected tab.
+     * @param tab The newly activated (current) tab.
      * @param type The type of selection.
-     * @param lastId The ID of the last selected tab, or {@link Tab#INVALID_TAB_ID} if no tab was
-     *     selected.
+     * @param lastId The ID of the last activated (current) tab, or {@link Tab#INVALID_TAB_ID} if no
+     *     tab was active.
      */
     default void didSelectTab(Tab tab, @TabSelectionType int type, int lastId) {}
 
@@ -94,13 +96,6 @@ public interface TabModelObserver {
      * @param curIndex The old index of the tab in the model.
      */
     default void didMoveTab(Tab tab, int newIndex, int curIndex) {}
-
-    /**
-     * Called when a tab's pin state is about to change.
-     *
-     * @param tab The tab whose pin state is about to change.
-     */
-    default void willChangePinState(Tab tab) {}
 
     /**
      * Called when a tab's pin state has changed.
@@ -261,7 +256,13 @@ public interface TabModelObserver {
      */
     default void tabClosureCommitted(Tab tab) {}
 
-    /** Called when an "all tabs" closure has been committed and can't be undone anymore. */
+    /**
+     * Called when all pending tab closures have been committed and can't be undone anymore, or when
+     * {@link TabModel#commitAllTabClosures()} is invoked to dismiss any active undo affordances
+     * even if no closures were pending.
+     *
+     * @param isIncognito Indicates whether the committed closures are from the incognito model.
+     */
     default void allTabsClosureCommitted(boolean isIncognito) {}
 
     /**
@@ -285,45 +286,43 @@ public interface TabModelObserver {
      * TabModel#closeAllTabs()}, and {@link TabModel#closeMultipleTabs()} will all trigger one event
      * when the tabs associated with a particular closure commit to closing.
      *
+     * <p>TODO(crbug.com/557182836): Remove this overload once observers migrate to {@link
+     * #onFinishingMultipleTabClosure(List, boolean, int, Runnable, boolean, boolean)} and {@link
+     * #onTabCloseCommitted}.
+     *
      * @param tabs The list of {@link Tab} that were closed.
      * @param canRestore Whether the closed tabs can be restored to the TabRestoreService.
      */
     default void onFinishingMultipleTabClosure(List<Tab> tabs, boolean canRestore) {}
 
-    // Tab Group
-
     /**
-     * Called after a tab group is created. Note that new code should prefer using {@link
-     * TabGroupObserver} for tab groups over this interface and method.
+     * Called right before each of {@code tabs} will be destroyed, with additional details about the
+     * closure event. Fired by tab models in place of {@link #onFinishingMultipleTabClosure(List,
+     * boolean)}; the default implementation delegates to that method so observers that only
+     * override it keep receiving the event.
      *
-     * @param groupId The ID of the group that was created.
-     */
-    default void onTabGroupCreated(Token groupId) {}
-
-    /**
-     * Called just before a tab group is removed. Note that new code should prefer using {@link
-     * TabGroupObserver} for tab groups over this interface and method.
+     * <p>TODO(crbug.com/381471263): Consolidate with {@link #onTabCloseCommitted}.
      *
-     * @param groupId The ID of the group that will be removed.
+     * @param tabs The list of {@link Tab} that were closed.
+     * @param canRestore Whether the closed tabs can be restored to the TabRestoreService.
+     * @param closingSource The tab closing source, e.g. the tablet tab strip, or {@link
+     *     TabClosingSource#UNKNOWN} if not known when the closure is finalized.
+     * @param undoRunnable The runnable supplied with the closure to run if it is undone, or null if
+     *     none was supplied or it is not known when the closure is finalized.
+     * @param isAllTabs Whether the closure was a close-all; false if not known when the closure is
+     *     finalized.
+     * @param isUndoable Whether the closure is undoable and is being finalized while {@code tabs}
+     *     are still in the model, so that it can be undone by restoring them.
      */
-    default void onTabGroupRemoving(Token groupId) {}
-
-    /**
-     * Called after a tab group is moved to a new position. Note that new code should prefer using
-     * {@link TabGroupObserver} for tab groups over this interface and method.
-     *
-     * @param groupId The ID of the group that was moved.
-     * @param oldIndex The previous index of the group in the tab strip.
-     */
-    default void onTabGroupMoved(Token groupId, int oldIndex) {}
-
-    /**
-     * Called after a tab group's visual data (title, color, etc.) is changed. Note that new code
-     * should prefer using {@link TabGroupObserver} for tab groups over this interface and method.
-     *
-     * @param groupId The ID of the group that was changed.
-     */
-    default void onTabGroupVisualsChanged(Token groupId) {}
+    default void onFinishingMultipleTabClosure(
+            List<Tab> tabs,
+            boolean canRestore,
+            @TabClosingSource int closingSource,
+            @Nullable Runnable undoRunnable,
+            boolean isAllTabs,
+            boolean isUndoable) {
+        onFinishingMultipleTabClosure(tabs, canRestore);
+    }
 
     // Misc
 

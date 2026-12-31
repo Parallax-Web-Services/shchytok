@@ -26,6 +26,7 @@
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/web/model/web_view_proxy/web_view_proxy_tab_helper.h"
 #import "ios/chrome/browser/web/model/web_view_proxy/web_view_proxy_tab_helper_observer_bridge.h"
+#import "ios/web/public/content_type_util.h"
 #import "ios/web/public/navigation/navigation_context.h"
 #import "ios/web/public/ui/crw_web_view_proxy.h"
 #import "ios/web/public/ui/crw_web_view_scroll_view_proxy.h"
@@ -86,6 +87,16 @@ inline base::PassKey<FullscreenMediatorPassKeyFactory> PassKey() {
   // Whether the time spent scrolling to bottom has been recorded for the
   // current page session.
   BOOL _isScrollingTimeRecorded;
+  // Whether the current drag gesture started while scrolled to the bottom of
+  // the page.
+  BOOL _startedDragAtBottom;
+  // Last recorded content height to detect programmatic scroll clamping during
+  // contentSize updates.
+  CGFloat _lastContentHeight;
+  // Last recorded vertical translation of the scroll view's pan gesture.
+  CGFloat _lastPanTranslationY;
+  // Last scroll delta driven by the user's touch while tracking.
+  CGFloat _lastTrackingScrollDelta;
 }
 
 #pragma mark - Public
@@ -159,6 +170,10 @@ inline base::PassKey<FullscreenMediatorPassKeyFactory> PassKey() {
   [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
+- (BOOL)isScrolledToBottomForTesting {
+  return [self isScrolledToBottom];
+}
+
 #pragma mark - Properties
 
 - (void)setWebState:(web::WebState*)webState {
@@ -171,8 +186,7 @@ inline base::PassKey<FullscreenMediatorPassKeyFactory> PassKey() {
         _webViewProxyObserver.get());
   }
   _webState = webState;
-  _startScrollingTime = std::nullopt;
-  _isScrollingTimeRecorded = NO;
+  [self resetScrollTrackingState];
   if (_webState) {
     _webState->AddObserver(_webStateObserver.get());
     WebViewProxyTabHelper* tabHelper =
@@ -237,18 +251,17 @@ inline base::PassKey<FullscreenMediatorPassKeyFactory> PassKey() {
   } else {
     [self setViewportInsetRange];
   }
-  [self updateViewportInsets:_browserAgent->insets()];
+  [self updateViewportInsets];
 }
 
 - (void)webState:(web::WebState*)webState
     didFinishNavigation:(web::NavigationContext*)navigationContext {
   if (!navigationContext->IsSameDocument()) {
-    _startScrollingTime = std::nullopt;
-    _isScrollingTimeRecorded = NO;
+    [self resetScrollTrackingState];
     _browserAgent->ExitFullscreen(
         PassKey(), FullscreenModeTransitionTrigger::kForcedByCode,
         /*animated=*/true);
-    [self updateViewportInsets:_browserAgent->insets()];
+    [self updateViewportInsets];
   }
 }
 
@@ -270,11 +283,12 @@ inline base::PassKey<FullscreenMediatorPassKeyFactory> PassKey() {
 #pragma mark - CRWWebViewScrollViewProxyObserver
 
 - (void)webViewScrollViewDidScroll:(CRWWebViewScrollViewProxy*)scrollView {
+  CGFloat previousContentOffset = _lastContentOffset;
   CGFloat contentOffset = scrollView.contentOffset.y;
   CGFloat delta = contentOffset - _lastContentOffset;
   _lastContentOffset = contentOffset;
 
-  if (IsFullscreenEasedTransitionsEnabled() && _browserAgent->is_animating()) {
+  if (_handlingScroll || _updatingInsets) {
     return;
   }
 
@@ -284,32 +298,79 @@ inline base::PassKey<FullscreenMediatorPassKeyFactory> PassKey() {
     return;
   }
 
-  // Check if content is scrolled past the top.
-  CGFloat topInsetRemaining =
-      _browserAgent->max_insets().top - _browserAgent->insets().top;
-  if (contentOffset + topInsetRemaining <= -scrollView.contentInset.top) {
-    return;
-  }
-  // Check if content is scrolled past the bottom.
-  CGFloat scrollViewHeight = CGRectGetHeight(scrollView.frame);
   CGFloat contentHeight = scrollView.contentSize.height;
-  if (contentOffset + scrollViewHeight - scrollView.contentInset.bottom >
-      contentHeight) {
+  BOOL contentHeightChanged = contentHeight != _lastContentHeight;
+  _lastContentHeight = contentHeight;
+
+  CGPoint panTranslation = [scrollView.panGestureRecognizer
+      translationInView:scrollView.panGestureRecognizer.view];
+  CGFloat panTransDelta = panTranslation.y - _lastPanTranslationY;
+  _lastPanTranslationY = panTranslation.y;
+
+  if (delta == 0) {
     return;
   }
 
-  if (_handlingScroll || _updatingInsets) {
+  CGFloat minOffset = -scrollView.contentInset.top;
+  CGFloat scrollViewHeight = CGRectGetHeight(scrollView.frame);
+  CGFloat maxOffset =
+      contentHeight - scrollViewHeight + scrollView.contentInset.bottom;
+
+  // Check if content is scrolled past the top.
+  CGFloat topInsetRemaining =
+      _browserAgent->max_insets().top - _browserAgent->insets().top;
+  if (contentOffset + topInsetRemaining <= minOffset) {
+    return;
+  }
+  // Check if content is scrolled past the bottom.
+  if (contentOffset > maxOffset) {
+    return;
+  }
+
+  // Ignore programmatic `contentOffset` adjustments triggered by WebKit layer
+  // tree commits (e.g., `adjustMainFrameDelegatedScrollPosition` or
+  // `contentSize` clamping) while a drag or deceleration is active. When WebKit
+  // snaps `contentOffset` without pan gesture movement or against active
+  // deceleration within the scrollable bounds, restore `previousContentOffset`
+  // so the page does not visibly jump. Check `panTransDelta == 0` rather than
+  // requiring opposite signs because dragging the native scroll indicator moves
+  // the pan gesture in the same direction as `contentOffset`.
+  if (contentHeightChanged) {
+    return;
+  }
+
+  BOOL isProgrammaticTrackingScroll =
+      scrollView.isTracking && panTransDelta == 0;
+  BOOL isOpposingDecelerationScroll =
+      !scrollView.isTracking && scrollView.isDecelerating &&
+      _lastTrackingScrollDelta != 0 && delta * _lastTrackingScrollDelta < 0;
+  if (isProgrammaticTrackingScroll || isOpposingDecelerationScroll) {
+    BOOL canRestoreOffset =
+        previousContentOffset > minOffset && previousContentOffset < maxOffset;
+    if (canRestoreOffset) {
+      _lastContentOffset = previousContentOffset;
+      _updatingInsets = YES;
+      scrollView.contentOffset =
+          CGPointMake(scrollView.contentOffset.x, previousContentOffset);
+      _updatingInsets = NO;
+    }
+    return;
+  }
+
+  if (scrollView.isTracking) {
+    _lastTrackingScrollDelta = delta;
+  }
+
+  if (IsFullscreenEasedTransitionsEnabled() && _browserAgent->is_animating()) {
     return;
   }
   _handlingScroll = YES;
 
-  if (delta != 0) {
-    // If the direction changed, reset the _scrollTotal.
-    if ((delta > 0 && _scrollTotal < 0) || (delta < 0 && _scrollTotal > 0)) {
-      _scrollTotal = delta;
-    } else {
-      _scrollTotal += delta;
-    }
+  // If the direction changed, reset the _scrollTotal.
+  if ((delta > 0 && _scrollTotal < 0) || (delta < 0 && _scrollTotal > 0)) {
+    _scrollTotal = delta;
+  } else {
+    _scrollTotal += delta;
   }
 
   CGFloat scrollVelocity = 0.0;
@@ -351,10 +412,28 @@ inline base::PassKey<FullscreenMediatorPassKeyFactory> PassKey() {
 - (void)webViewScrollViewWillBeginDragging:
     (CRWWebViewScrollViewProxy*)webViewScrollViewProxy {
   _lastContentOffset = webViewScrollViewProxy.contentOffset.y;
+  _lastContentHeight = webViewScrollViewProxy.contentSize.height;
+  // Reset to 0 rather than reading `translationInView:` because UIKit has
+  // already accumulated the initial pan translation when `willBeginDragging`
+  // fires, and applies that initial translation on the first `didScroll`.
+  _lastPanTranslationY = 0;
+  _lastTrackingScrollDelta = 0;
   _scrollTotal = 0;
+  _startedDragAtBottom =
+      [self isScrolledToBottom] &&
+      _browserAgent->State() == FullscreenState::kUICollapsed;
   if (!_startScrollingTime.has_value() && [self canCollapseToolbar]) {
     _startScrollingTime = base::TimeTicks::Now();
     _isScrollingTimeRecorded = NO;
+  }
+}
+
+- (void)webViewScrollViewWillEndDragging:
+            (CRWWebViewScrollViewProxy*)webViewScrollViewProxy
+                            withVelocity:(CGPoint)velocity
+                     targetContentOffset:(inout CGPoint*)targetContentOffset {
+  if (velocity.y != 0) {
+    _lastTrackingScrollDelta = velocity.y;
   }
 }
 
@@ -363,6 +442,7 @@ inline base::PassKey<FullscreenMediatorPassKeyFactory> PassKey() {
                          willDecelerate:(BOOL)decelerate {
   if (!decelerate) {
     [self snap];
+    _startedDragAtBottom = NO;
     [self recordScrollToBottomMetricIfApplicable];
   }
 }
@@ -370,6 +450,7 @@ inline base::PassKey<FullscreenMediatorPassKeyFactory> PassKey() {
 - (void)webViewScrollViewDidEndDecelerating:
     (CRWWebViewScrollViewProxy*)webViewScrollViewProxy {
   [self snap];
+  _startedDragAtBottom = NO;
   [self recordScrollToBottomMetricIfApplicable];
 }
 
@@ -461,8 +542,8 @@ inline base::PassKey<FullscreenMediatorPassKeyFactory> PassKey() {
 #pragma mark - FullscreenBrowserAgentObserving
 
 - (void)fullscreenDidUpdateState:(FullscreenBrowserAgent*)agent {
-  [self updateViewportInsets:agent->insets()
-             initialVelocity:agent->animation_initial_velocity()];
+  [self updateViewportInsetsWithInitialVelocity:
+            agent->animation_initial_velocity()];
 }
 
 - (void)fullscreenDidUpdateObscuredInsetRange:(FullscreenBrowserAgent*)agent {
@@ -490,43 +571,71 @@ inline base::PassKey<FullscreenMediatorPassKeyFactory> PassKey() {
 
 // Updates the WebView's obscuredContentInset and the scroll view's
 // contentInset to adjust for the current position and size of
-// the toolbars.
-- (void)updateViewportInsets:(UIEdgeInsets)insets {
-  [self updateViewportInsets:insets initialVelocity:0.0];
+// the toolbars and keyboard.
+- (void)updateViewportInsets {
+  [self updateViewportInsetsWithInitialVelocity:0.0];
 }
 
-- (void)updateViewportInsets:(UIEdgeInsets)insets
-             initialVelocity:(CGFloat)initialVelocity {
-  if (!self.webState) {
+- (void)updateViewportInsetsWithInitialVelocity:(CGFloat)initialVelocity {
+  if (!self.webState || !_browserAgent) {
     return;
+  }
+
+  UIEdgeInsets obscuredInsets = _browserAgent->insets();
+  UIEdgeInsets contentInsets = _browserAgent->content_insets();
+  CGFloat bottomContentInset = contentInsets.bottom;
+  if (!@available(iOS 26, *)) {
+    if (!web::IsContentTypePdf(self.webState->GetContentsMimeType())) {
+      // Below iOS 26, CRWWebViewContentView insets the WebView's frame by
+      // `obscuredInsets` (except for PDFs), so the scroll view only needs to be
+      // inset by the portion of the keyboard extending above the bottom
+      // toolbar.
+      bottomContentInset -= obscuredInsets.bottom;
+    }
   }
 
   id<CRWWebViewProxy> webView =
       WebViewProxyTabHelper::FromWebState(self.webState)->GetWebViewProxy();
   CRWWebViewScrollViewProxy* scrollView = webView.scrollViewProxy;
 
-  if (UIEdgeInsetsEqualToEdgeInsets(insets, scrollView.contentInset) &&
-      UIEdgeInsetsEqualToEdgeInsets(insets, webView.obscuredInsets)) {
-    return;
-  }
-
   _updatingInsets = YES;
   if (_browserAgent->invalidating_inset_range()) {
     // Do not allow the perceived scroll position to change when the obscured
     // inset is updated due to a device rotation or omnibox position change.
-    CGPoint offset = _scrollViewProxy.contentOffset;
-    offset.y += _scrollViewProxy.contentInset.top;
-    [webView setObscuredInsets:insets initialVelocity:initialVelocity];
-    offset.y -= _scrollViewProxy.contentInset.top;
-    _scrollViewProxy.contentOffset = offset;
+    CGPoint offset = scrollView.contentOffset;
+    offset.y += scrollView.contentInset.top;
+    [webView setObscuredInsets:obscuredInsets initialVelocity:initialVelocity];
+    offset.y -= scrollView.contentInset.top;
+    scrollView.contentOffset = offset;
   } else {
-    [webView setObscuredInsets:insets initialVelocity:initialVelocity];
+    [webView setObscuredInsets:obscuredInsets initialVelocity:initialVelocity];
+  }
+  if (scrollView.contentInset.bottom != bottomContentInset) {
+    UIEdgeInsets updatedContentInset = scrollView.contentInset;
+    updatedContentInset.bottom = bottomContentInset;
+    scrollView.contentInset = updatedContentInset;
   }
   _updatingInsets = NO;
 }
 
 // Snaps the fullscreen progress to 0.0 or 1.0.
 - (void)snap {
+  if (!_browserAgent->IsEnabled() || _browserAgent->IsForceFullscreen()) {
+    return;
+  }
+
+  // Show the toolbars if the user started dragging at the bottom of the page
+  // and finished dragging while still at the bottom with the toolbars fully
+  // collapsed.
+  if (_startedDragAtBottom && [self isScrolledToBottom] &&
+      _browserAgent->State() != FullscreenState::kUIExpanded &&
+      [self canCollapseToolbar]) {
+    _browserAgent->ExitFullscreen(
+        PassKey(), FullscreenModeTransitionTrigger::kBottomReached,
+        /*animated=*/true);
+    return;
+  }
+
   CGFloat topProgress = _browserAgent->top_progress();
   CGFloat bottomProgress = _browserAgent->bottom_progress();
   if (_lastContentOffset != 0) {
@@ -615,6 +724,18 @@ inline base::PassKey<FullscreenMediatorPassKeyFactory> PassKey() {
   return contentOffset + scrollViewHeight -
              _scrollViewProxy.contentInset.bottom >=
          contentHeight - 1.0;
+}
+
+// Resets per-page and per-gesture scroll tracking state.
+- (void)resetScrollTrackingState {
+  _startScrollingTime = std::nullopt;
+  _isScrollingTimeRecorded = NO;
+  _startedDragAtBottom = NO;
+  _lastContentOffset = 0;
+  _lastContentHeight = 0;
+  _lastPanTranslationY = 0;
+  _lastTrackingScrollDelta = 0;
+  _scrollTotal = 0;
 }
 
 // Records the time spent scrolling to the bottom if applicable.

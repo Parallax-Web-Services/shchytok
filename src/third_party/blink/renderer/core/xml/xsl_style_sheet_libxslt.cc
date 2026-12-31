@@ -119,6 +119,9 @@ xmlDocPtr XSLStyleSheet::GetDocument() {
 }
 
 void XSLStyleSheet::ClearDocuments() {
+  if (!stylesheet_doc_taken_) {
+    xmlFreeDoc(stylesheet_doc_);
+  }
   stylesheet_doc_ = nullptr;
   for (unsigned i = 0; i < children_.size(); ++i)
     children_.at(i)->ClearDocuments();
@@ -205,13 +208,17 @@ void XSLStyleSheet::LoadChildSheets() {
       if (IS_XSLT_ELEM(curr) && IS_XSLT_NAME(curr, "import")) {
         xmlChar* uri_ref =
             xsltGetNsProp(curr, (const xmlChar*)"href", XSLT_NAMESPACE);
-        LoadChildSheet(String::FromUtf8((const char*)uri_ref));
-        xmlFree(uri_ref);
+        // The href attribute may be missing, in which case there is no child
+        // sheet to load. libxslt will report the error during compilation.
+        if (uri_ref) {
+          LoadChildSheet(String::FromUtf8((const char*)uri_ref));
+          xmlFree(uri_ref);
 
-        // crbug.com/496271580: LoadChildSheet() can trigger synchronous
-        // destruction of the stylesheet's xmlDoc. Bail out to avoid UAF.
-        if (stylesheet_doc_taken_) {
-          return;
+          // crbug.com/496271580: LoadChildSheet() can trigger synchronous
+          // destruction of the stylesheet's xmlDoc. Bail out to avoid UAF.
+          if (stylesheet_doc_taken_) {
+            return;
+          }
         }
       } else {
         break;
@@ -225,13 +232,15 @@ void XSLStyleSheet::LoadChildSheets() {
           IS_XSLT_NAME(curr, "include")) {
         xmlChar* uri_ref =
             xsltGetNsProp(curr, (const xmlChar*)"href", XSLT_NAMESPACE);
-        LoadChildSheet(String::FromUtf8((const char*)uri_ref));
-        xmlFree(uri_ref);
+        if (uri_ref) {
+          LoadChildSheet(String::FromUtf8((const char*)uri_ref));
+          xmlFree(uri_ref);
 
-        // crbug.com/496271580: LoadChildSheet() can trigger synchronous
-        // destruction of the stylesheet's xmlDoc. Bail out to avoid UAF.
-        if (stylesheet_doc_taken_) {
-          return;
+          // crbug.com/496271580: LoadChildSheet() can trigger synchronous
+          // destruction of the stylesheet's xmlDoc. Bail out to avoid UAF.
+          if (stylesheet_doc_taken_) {
+            return;
+          }
         }
       }
       curr = curr->next;
@@ -268,7 +277,6 @@ void XSLStyleSheet::LoadChildSheet(const String& href) {
       this, url_string, resource->GetResponse().CurrentRequestUrl());
   children_.push_back(style_sheet);
   style_sheet->ParseString(resource->Sheet());
-  CheckLoaded();
 }
 
 xsltStylesheetPtr XSLStyleSheet::CompileStyleSheet() {

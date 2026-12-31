@@ -27,6 +27,7 @@ import android.os.Bundle;
 import android.os.Process;
 import android.text.TextUtils;
 
+import androidx.annotation.VisibleForTesting;
 import androidx.browser.trusted.FileHandlingData;
 import androidx.browser.trusted.LaunchHandlerClientMode.ClientMode;
 import androidx.browser.trusted.sharing.ShareData;
@@ -35,17 +36,19 @@ import org.jni_zero.JNINamespace;
 import org.jni_zero.JniType;
 import org.jni_zero.NativeMethods;
 
+import org.chromium.base.ContentUriOwner;
 import org.chromium.base.ContentUriUtils;
 import org.chromium.base.IntentUtils;
 import org.chromium.base.Log;
+import org.chromium.base.ThreadUtils;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.ShortcutHelper;
 import org.chromium.chrome.browser.browserservices.intents.BrowserServicesIntentDataProvider;
 import org.chromium.chrome.browser.browserservices.intents.SessionHolder;
+import org.chromium.chrome.browser.browserservices.intents.WebappIntentUtils;
 import org.chromium.chrome.browser.browserservices.ui.controller.CurrentPageVerifier;
 import org.chromium.chrome.browser.browserservices.ui.controller.Verifier;
-import org.chromium.chrome.browser.customtabs.CustomTabIntentDataProvider;
 import org.chromium.chrome.browser.customtabs.CustomTabsConnection;
 import org.chromium.chrome.browser.customtabs.content.WebAppLaunchHandlerHistogram.ClientModeAction;
 import org.chromium.chrome.browser.customtabs.content.WebAppLaunchHandlerHistogram.FailureReasonAction;
@@ -58,7 +61,10 @@ import org.chromium.content_public.browser.WebContents;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 /**
  * Manages web application launch configurations based on client mode. Provides methods to process
@@ -69,6 +75,176 @@ import java.util.List;
 public class WebAppLaunchHandler {
     private static final String TAG = "WebAppLaunchHandler";
     private static final @ClientMode int DEFAULT_CLIENT_MODE = NAVIGATE_EXISTING;
+    // Per-map FIFO cap on unconsumed verified launch payloads kept in memory (e.g. concurrent or
+    // abandoned launches).
+    @VisibleForTesting static final int MAX_VERIFIED_DATA_ENTRIES = 8;
+
+    @VisibleForTesting
+    public static final String EXTRA_VERIFIED_SHARE_DATA_TOKEN =
+            "org.chromium.chrome.browser.customtabs.content.VERIFIED_SHARE_DATA_TOKEN";
+
+    @VisibleForTesting
+    public static final String EXTRA_VERIFIED_FILE_HANDLING_DATA_TOKEN =
+            "org.chromium.chrome.browser.customtabs.content.VERIFIED_FILE_HANDLING_DATA_TOKEN";
+
+    private static final class VerifiedFileHandlingData {
+        public final FileHandlingData data;
+        public final boolean @Nullable [] canWrite;
+
+        VerifiedFileHandlingData(List<Uri> uris, boolean @Nullable [] canWrite) {
+            assert canWrite == null || canWrite.length == uris.size()
+                    : "canWrite length must match uris size";
+            this.data = new FileHandlingData(new ArrayList<>(uris));
+            this.canWrite = canWrite == null ? null : canWrite.clone();
+        }
+
+        VerifiedFileHandlingData copy() {
+            return new VerifiedFileHandlingData(data.uris, canWrite);
+        }
+    }
+
+    private static <T> Map<String, T> createBoundedMap() {
+        return new LinkedHashMap<>(0, 0.75f, /* accessOrder= */ false) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, T> eldest) {
+                return size() > MAX_VERIFIED_DATA_ENTRIES;
+            }
+        };
+    }
+
+    private static ShareData copyShareData(ShareData data) {
+        return new ShareData(
+                data.title, data.text, data.uris == null ? null : new ArrayList<>(data.uris));
+    }
+
+    /**
+     * Share data verified against the launching caller, by single-use token. Entries are removed on
+     * first consumption in {@link #filterShareData} and bounded to {@link
+     * #MAX_VERIFIED_DATA_ENTRIES} in FIFO order for unconsumed/abandoned launches; if a token extra
+     * is present on the intent but missing from this map, {@link #filterShareData} fails closed.
+     * Only accessed on the UI thread.
+     */
+    private static final Map<String, ShareData> sVerifiedShareData = createBoundedMap();
+
+    /**
+     * File handling data and paired write-permission flags verified against the launching caller,
+     * by single-use token. Entries are removed on first consumption in {@link
+     * #filterFileHandlingData} and bounded to {@link #MAX_VERIFIED_DATA_ENTRIES} in FIFO order for
+     * unconsumed/abandoned launches; if a token extra is present on the intent but missing from
+     * this map, {@link #filterFileHandlingData} fails closed. Only accessed on the UI thread.
+     */
+    private static final Map<String, VerifiedFileHandlingData> sVerifiedFileHandlingData =
+            createBoundedMap();
+
+    /**
+     * Strips internal verified-data tokens from an incoming intent.
+     *
+     * @param intent The incoming intent to sanitize.
+     */
+    public static void stripVerifiedDataTokens(Intent intent) {
+        IntentUtils.safeRemoveExtra(intent, EXTRA_VERIFIED_SHARE_DATA_TOKEN);
+        IntentUtils.safeRemoveExtra(intent, EXTRA_VERIFIED_FILE_HANDLING_DATA_TOKEN);
+    }
+
+    private static void stashVerifiedShareData(Intent targetIntent, ShareData shareData) {
+        ThreadUtils.assertOnUiThread();
+        String token = UUID.randomUUID().toString();
+        sVerifiedShareData.put(token, copyShareData(shareData));
+        targetIntent.putExtra(EXTRA_VERIFIED_SHARE_DATA_TOKEN, token);
+    }
+
+    private static @Nullable ShareData takeVerifiedShareData(@Nullable Intent intent) {
+        ThreadUtils.assertOnUiThread();
+        if (intent == null) {
+            return null;
+        }
+        String token = IntentUtils.safeGetStringExtra(intent, EXTRA_VERIFIED_SHARE_DATA_TOKEN);
+        if (token == null) {
+            return null;
+        }
+        return sVerifiedShareData.remove(token);
+    }
+
+    private static @Nullable ShareData peekVerifiedShareData(@Nullable Intent intent) {
+        ThreadUtils.assertOnUiThread();
+        if (intent == null) {
+            return null;
+        }
+        String token = IntentUtils.safeGetStringExtra(intent, EXTRA_VERIFIED_SHARE_DATA_TOKEN);
+        if (token == null) {
+            return null;
+        }
+        ShareData data = sVerifiedShareData.get(token);
+        return data == null ? null : copyShareData(data);
+    }
+
+    private static void stashVerifiedFileHandlingData(
+            Intent targetIntent, VerifiedFileHandlingData data) {
+        ThreadUtils.assertOnUiThread();
+        String token = UUID.randomUUID().toString();
+        sVerifiedFileHandlingData.put(token, data.copy());
+        targetIntent.putExtra(EXTRA_VERIFIED_FILE_HANDLING_DATA_TOKEN, token);
+    }
+
+    private static @Nullable VerifiedFileHandlingData takeVerifiedFileHandlingData(
+            @Nullable Intent intent) {
+        ThreadUtils.assertOnUiThread();
+        if (intent == null) {
+            return null;
+        }
+        String token =
+                IntentUtils.safeGetStringExtra(intent, EXTRA_VERIFIED_FILE_HANDLING_DATA_TOKEN);
+        if (token == null) {
+            return null;
+        }
+        return sVerifiedFileHandlingData.remove(token);
+    }
+
+    private static @Nullable VerifiedFileHandlingData peekVerifiedFileHandlingData(
+            @Nullable Intent intent) {
+        ThreadUtils.assertOnUiThread();
+        if (intent == null) {
+            return null;
+        }
+        String token =
+                IntentUtils.safeGetStringExtra(intent, EXTRA_VERIFIED_FILE_HANDLING_DATA_TOKEN);
+        if (token == null) {
+            return null;
+        }
+        VerifiedFileHandlingData data = sVerifiedFileHandlingData.get(token);
+        return data == null ? null : data.copy();
+    }
+
+    public static @Nullable ShareData getVerifiedShareDataForTesting(@Nullable Intent intent) {
+        return peekVerifiedShareData(intent);
+    }
+
+    public static @Nullable FileHandlingData getVerifiedFileHandlingDataForTesting(
+            @Nullable Intent intent) {
+        VerifiedFileHandlingData data = peekVerifiedFileHandlingData(intent);
+        return data == null ? null : data.data;
+    }
+
+    public static boolean @Nullable [] getVerifiedFileCanWriteForTesting(@Nullable Intent intent) {
+        VerifiedFileHandlingData data = peekVerifiedFileHandlingData(intent);
+        return data == null ? null : data.canWrite;
+    }
+
+    public static void stashVerifiedShareDataForTesting(Intent targetIntent, ShareData shareData) {
+        stashVerifiedShareData(targetIntent, shareData);
+    }
+
+    public static void stashVerifiedFileHandlingDataForTesting(
+            Intent targetIntent, List<Uri> uris, boolean @Nullable [] canWrite) {
+        stashVerifiedFileHandlingData(targetIntent, new VerifiedFileHandlingData(uris, canWrite));
+    }
+
+    public static void clearVerifiedDataForTesting() {
+        ThreadUtils.assertOnUiThread();
+        sVerifiedShareData.clear();
+        sVerifiedFileHandlingData.clear();
+    }
+
     private final WebContents mWebContents;
     private final CustomTabActivityNavigationController mNavigationController;
     private final Verifier mVerifier;
@@ -146,17 +322,23 @@ public class WebAppLaunchHandler {
         return true;
     }
 
-    public static boolean isValidLaunchUri(Uri uri) {
+    public static boolean isValidLaunchUri(@Nullable Uri uri) {
         if (uri == null) return false;
 
-        // Only content URIs are allowed. Legitimate file launching on Android should
-        // use Content URIs.
-        if (!ContentResolver.SCHEME_CONTENT.equalsIgnoreCase(uri.getScheme())) {
+        // Only canonical lowercase content:// URIs with a non-empty provider authority are allowed.
+        if (!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) {
+            return false;
+        }
+        String authority = uri.getAuthority();
+        if (authority == null || authority.substring(authority.lastIndexOf('@') + 1).isEmpty()) {
             return false;
         }
 
-        // Block Chrome's own Content URIs.
-        if (ContentUriUtils.isUriFromThisApp(uri)) {
+        // Block Chrome's own Content URIs and any Uri whose object components disagree with its
+        // serialized string representation.
+        @ContentUriOwner int owner = ContentUriUtils.resolveContentUriOwner(uri);
+        if (owner == ContentUriOwner.EXPORTED_FROM_CURRENT_APP
+                || owner == ContentUriOwner.NON_EXPORTED_FROM_CURRENT_APP) {
             return false;
         }
 
@@ -170,6 +352,8 @@ public class WebAppLaunchHandler {
      * @param targetUrl The URL to launch.
      * @param packageName Android package name of the web app is being launched.
      * @param fileHandlingData Files to be opened for a case it's file open launch. Optional param.
+     * @param verifiedCanWrite Pre-verified write permission flags aligned with {@code
+     *     fileHandlingData.uris}, or null to check permissions dynamically.
      * @return The generated WebAppLaunchParams object.
      */
     private WebAppLaunchParams getLaunchParams(
@@ -177,8 +361,8 @@ public class WebAppLaunchHandler {
             String targetUrl,
             String packageName,
             @Nullable FileHandlingData fileHandlingData,
-            @Nullable SessionHolder<?> session,
-            @Nullable Intent intent,
+            boolean @Nullable [] verifiedCanWrite,
+            @Nullable SessionHolder session,
             @Nullable Object caller) {
         List<Uri> fileUris = null;
         @FileHandlingAction int action = FileHandlingAction.NO_FILES;
@@ -194,14 +378,11 @@ public class WebAppLaunchHandler {
         }
 
         WebAppLaunchHandlerHistogram.logFileHandling(action);
-        boolean[] canWrite = null;
+        boolean[] canWrite;
         if (fileUris != null) {
-            if (intent != null) {
-                canWrite =
-                        intent.getBooleanArrayExtra(
-                                CustomTabIntentDataProvider.EXTRA_VERIFIED_FILE_CAN_WRITE);
-            }
-            if (canWrite == null || canWrite.length != fileUris.size()) {
+            if (verifiedCanWrite != null && verifiedCanWrite.length == fileUris.size()) {
+                canWrite = verifiedCanWrite;
+            } else {
                 canWrite = new boolean[fileUris.size()];
                 for (int i = 0; i < fileUris.size(); i++) {
                     canWrite[i] =
@@ -245,7 +426,9 @@ public class WebAppLaunchHandler {
             }
         }
 
-        FileHandlingData filteredData = filterFileHandlingData(intentDataProvider, caller);
+        VerifiedFileHandlingData filtered = filterFileHandlingData(intentDataProvider, caller);
+        FileHandlingData filteredData = filtered == null ? null : filtered.data;
+        boolean[] verifiedCanWrite = filtered == null ? null : filtered.canWrite;
         String urlToLoad = assertNonNull(intentDataProvider.getUrlToLoad());
         WebAppLaunchParams launchParams =
                 getLaunchParams(
@@ -253,8 +436,8 @@ public class WebAppLaunchHandler {
                         urlToLoad,
                         assertNonNull(intentDataProvider.getClientPackageName()),
                         filteredData,
+                        verifiedCanWrite,
                         intentDataProvider.getSession(),
-                        intentDataProvider.getIntent(),
                         caller);
 
         boolean isHidden = mTabProvider.getInitialTabCreationMode() == TabCreationMode.HIDDEN;
@@ -298,7 +481,9 @@ public class WebAppLaunchHandler {
             }
         }
 
-        FileHandlingData filteredData = filterFileHandlingData(intentDataProvider, caller);
+        VerifiedFileHandlingData filtered = filterFileHandlingData(intentDataProvider, caller);
+        FileHandlingData filteredData = filtered == null ? null : filtered.data;
+        boolean[] verifiedCanWrite = filtered == null ? null : filtered.canWrite;
 
         CurrentPageVerifier.VerificationState state = mCurrentPageVerifier.getState();
         // If the current page is not fully verified (including if verification is still PENDING),
@@ -330,8 +515,8 @@ public class WebAppLaunchHandler {
                             urlToLoad,
                             packageName,
                             filteredData,
+                            verifiedCanWrite,
                             intentDataProvider.getSession(),
-                            intentDataProvider.getIntent(),
                             caller);
 
             String speculatedUrl = mTabProvider.getSpeculatedUrl();
@@ -476,23 +661,20 @@ public class WebAppLaunchHandler {
      * permission to access.
      *
      * @param intentDataProvider Provides incoming intent and session customization data.
-     * @return The filtered FileHandlingData object containing authorized URIs, or null if all URIs
-     *     were denied or no file data was provided.
+     * @return The filtered {@link VerifiedFileHandlingData} containing authorized URIs and paired
+     *     write flags if pre-verified, or null if all URIs were denied or no file data was
+     *     provided.
      */
-    private @Nullable FileHandlingData filterFileHandlingData(
+    private @Nullable VerifiedFileHandlingData filterFileHandlingData(
             BrowserServicesIntentDataProvider intentDataProvider, @Nullable Object caller) {
         Intent intent = intentDataProvider.getIntent();
-        if (intent != null) {
-            Bundle verifiedBundle =
-                    IntentUtils.safeGetBundleExtra(
-                            intent, CustomTabIntentDataProvider.EXTRA_VERIFIED_FILE_HANDLING_DATA);
-            if (verifiedBundle != null) {
-                try {
-                    return FileHandlingData.fromBundle(verifiedBundle);
-                } catch (Throwable e) {
-                    Log.w(TAG, "Failed to unparcel verified file handling data", e);
-                }
-            }
+        if (intent != null
+                && IntentUtils.safeHasExtra(intent, EXTRA_VERIFIED_FILE_HANDLING_DATA_TOKEN)) {
+            // Fail closed when a verified file-handling token is present on the intent: consume and
+            // return the stored entry on hit, or null on miss (forged, non-String, already
+            // consumed, evicted, or post-process-death), rather than falling back to
+            // clientUid-only verification.
+            return takeVerifiedFileHandlingData(intent);
         }
 
         FileHandlingData fileHandlingData = intentDataProvider.getFileHandlingData();
@@ -503,7 +685,7 @@ public class WebAppLaunchHandler {
         List<Uri> filteredUris = new ArrayList<>();
         for (Uri uri : fileHandlingData.uris) {
             if (!isValidLaunchUri(uri)) {
-                Log.w(TAG, "Invalid launch URI: " + uri);
+                Log.w(TAG, "Invalid launch URI: %s", uri);
                 continue;
             }
             if (!doesCallerHavePermissionForUri(
@@ -512,7 +694,7 @@ public class WebAppLaunchHandler {
                     intentDataProvider.getSession(),
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION)) {
-                Log.w(TAG, "Caller does not have read permission for URI: " + uri);
+                Log.w(TAG, "Caller does not have read permission for URI: %s", uri);
                 continue;
             }
             filteredUris.add(uri);
@@ -521,10 +703,7 @@ public class WebAppLaunchHandler {
         if (filteredUris.isEmpty()) {
             return null;
         }
-        if (filteredUris.size() == fileHandlingData.uris.size()) {
-            return fileHandlingData;
-        }
-        return new FileHandlingData(filteredUris);
+        return new VerifiedFileHandlingData(filteredUris, /* canWrite= */ null);
     }
 
     /**
@@ -574,7 +753,7 @@ public class WebAppLaunchHandler {
                 return activity.checkUriPermission(uri, clientPid, clientUid, requestedPermission)
                         == PackageManager.PERMISSION_GRANTED;
             } catch (Exception e) {
-                Log.w(TAG, "Failed to check URI permission for UID: " + clientUid, e);
+                Log.w(TAG, "Failed to check URI permission for UID: %d", clientUid, e);
             }
         }
         return false;
@@ -596,7 +775,7 @@ public class WebAppLaunchHandler {
     public static boolean doesCallerHavePermissionForUri(
             Activity activity,
             @Nullable Object caller,
-            @Nullable SessionHolder<?> session,
+            @Nullable SessionHolder session,
             Uri uri,
             int requestedPermission) {
         int uid = -1;
@@ -609,8 +788,8 @@ public class WebAppLaunchHandler {
     }
 
     /**
-     * Checks caller permissions for any file URIs in sourceIntent and stashes the verified results
-     * in targetIntent.
+     * Checks caller permissions for any file URIs in sourceIntent and stashes a verified-data token
+     * in targetIntent, keeping the verified URIs and write flags in process memory.
      *
      * @param activity The launcher activity.
      * @param sourceIntent The incoming intent containing client extras.
@@ -618,12 +797,9 @@ public class WebAppLaunchHandler {
      */
     public static void copyFilePermissions(
             Activity activity, Intent sourceIntent, Intent targetIntent) {
-        // Strip EXTRA_VERIFIED_FILE_HANDLING_DATA/EXTRA_VERIFIED_FILE_CAN_WRITE if present on
-        // targetIntent so that they cannot be set by external client apps.
-        IntentUtils.safeRemoveExtra(
-                targetIntent, CustomTabIntentDataProvider.EXTRA_VERIFIED_FILE_HANDLING_DATA);
-        IntentUtils.safeRemoveExtra(
-                targetIntent, CustomTabIntentDataProvider.EXTRA_VERIFIED_FILE_CAN_WRITE);
+        // Strip EXTRA_VERIFIED_FILE_HANDLING_DATA_TOKEN if present on targetIntent so that it
+        // cannot be set by external client apps.
+        IntentUtils.safeRemoveExtra(targetIntent, EXTRA_VERIFIED_FILE_HANDLING_DATA_TOKEN);
 
         Bundle fileHandlingBundle =
                 IntentUtils.safeGetBundleExtra(sourceIntent, EXTRA_FILE_HANDLING_DATA);
@@ -651,17 +827,17 @@ public class WebAppLaunchHandler {
             }
         }
 
-        SessionHolder<?> session = SessionHolder.getSessionHolderFromIntent(sourceIntent);
+        SessionHolder session = SessionHolder.getSessionHolderFromIntent(sourceIntent);
         List<Uri> verifiedUris = new ArrayList<>();
         List<Boolean> canWriteList = new ArrayList<>();
         for (Uri uri : fileHandlingData.uris) {
             if (!isValidLaunchUri(uri)) {
-                Log.w(TAG, "Invalid launch URI: " + uri);
+                Log.w(TAG, "Invalid launch URI: %s", uri);
                 continue;
             }
             if (!doesCallerHavePermissionForUri(
                     activity, caller, session, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)) {
-                Log.w(TAG, "Caller does not have read permission for URI: " + uri);
+                Log.w(TAG, "Caller does not have read permission for URI: %s", uri);
                 continue;
             }
             verifiedUris.add(uri);
@@ -672,44 +848,25 @@ public class WebAppLaunchHandler {
         }
 
         if (verifiedUris.isEmpty()) {
-            // All filtered out, put empty data to indicate we checked but none allowed.
-            FileHandlingData verifiedData = new FileHandlingData(new ArrayList<>());
-            targetIntent.putExtra(
-                    CustomTabIntentDataProvider.EXTRA_VERIFIED_FILE_HANDLING_DATA,
-                    verifiedData.toBundle());
+            // All filtered out, stash empty data to indicate we checked but none allowed.
+            stashVerifiedFileHandlingData(
+                    targetIntent,
+                    new VerifiedFileHandlingData(new ArrayList<>(), /* canWrite= */ null));
             return;
         }
 
-        FileHandlingData verifiedData = new FileHandlingData(verifiedUris);
-        targetIntent.putExtra(
-                CustomTabIntentDataProvider.EXTRA_VERIFIED_FILE_HANDLING_DATA,
-                verifiedData.toBundle());
         boolean[] canWriteArray = new boolean[canWriteList.size()];
         for (int i = 0; i < canWriteList.size(); i++) {
             canWriteArray[i] = canWriteList.get(i);
         }
-        targetIntent.putExtra(
-                CustomTabIntentDataProvider.EXTRA_VERIFIED_FILE_CAN_WRITE, canWriteArray);
+        stashVerifiedFileHandlingData(
+                targetIntent, new VerifiedFileHandlingData(verifiedUris, canWriteArray));
     }
 
-    /**
-     * Checks caller permissions for any file URIs in sourceIntent's share data and stashes the
-     * verified results in targetIntent.
-     *
-     * @param activity The launcher activity.
-     * @param sourceIntent The incoming intent containing client extras.
-     * @param targetIntent The launch intent being prepared for CustomTabActivity.
-     */
-    public static void copyShareDataPermissions(
-            Activity activity, Intent sourceIntent, Intent targetIntent) {
-        // Strip EXTRA_VERIFIED_SHARE_DATA if present on targetIntent so that it cannot be set
-        // by external client apps.
-        IntentUtils.safeRemoveExtra(
-                targetIntent, CustomTabIntentDataProvider.EXTRA_VERIFIED_SHARE_DATA);
-
+    private static @Nullable ShareData verifyShareData(Activity activity, Intent sourceIntent) {
         Bundle shareDataBundle = IntentUtils.safeGetBundleExtra(sourceIntent, EXTRA_SHARE_DATA);
         if (shareDataBundle == null) {
-            return;
+            return null;
         }
 
         ShareData shareData;
@@ -717,15 +874,12 @@ public class WebAppLaunchHandler {
             shareData = ShareData.fromBundle(shareDataBundle);
         } catch (Throwable e) {
             Log.w(TAG, "Failed to parse share data", e);
-            return;
+            return null;
         }
-        if (shareData == null) {
-            return;
-        }
-        if (shareData.uris == null || shareData.uris.isEmpty()) {
-            targetIntent.putExtra(
-                    CustomTabIntentDataProvider.EXTRA_VERIFIED_SHARE_DATA, shareData.toBundle());
-            return;
+        // TwaSharingController skips filterShareData() when there are no URIs, so stashing
+        // text-only shares would leave an unconsumed entry in sVerifiedShareData.
+        if (shareData == null || shareData.uris == null || shareData.uris.isEmpty()) {
+            return null;
         }
 
         Object caller = null;
@@ -737,33 +891,52 @@ public class WebAppLaunchHandler {
             }
         }
 
-        SessionHolder<?> session = SessionHolder.getSessionHolderFromIntent(sourceIntent);
+        SessionHolder session = SessionHolder.getSessionHolderFromIntent(sourceIntent);
         List<Uri> verifiedUris = new ArrayList<>();
         for (Uri uri : shareData.uris) {
             if (!isValidLaunchUri(uri)) {
-                Log.w(TAG, "Invalid launch URI: " + uri);
+                Log.w(TAG, "Invalid launch URI: %s", uri);
                 continue;
             }
             if (!doesCallerHavePermissionForUri(
                     activity, caller, session, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)) {
-                Log.w(TAG, "Caller does not have read permission for share URI: " + uri);
+                Log.w(TAG, "Caller does not have read permission for share URI: %s", uri);
                 continue;
             }
             verifiedUris.add(uri);
         }
 
-        ShareData verifiedShareData = new ShareData(shareData.title, shareData.text, verifiedUris);
-        targetIntent.putExtra(
-                CustomTabIntentDataProvider.EXTRA_VERIFIED_SHARE_DATA,
-                verifiedShareData.toBundle());
+        return new ShareData(shareData.title, shareData.text, verifiedUris);
     }
 
     /**
-     * Checks caller permissions for any file URIs in a WebAPK share intent and stashes the verified
-     * results in targetIntent.
+     * Checks caller permissions for any file URIs in sourceIntent's share data and stashes a
+     * verified-data token in targetIntent, keeping the verified ShareData in process memory.
      *
      * @param activity The launcher activity.
      * @param sourceIntent The incoming intent containing client extras.
+     * @param targetIntent The launch intent being prepared for CustomTabActivity.
+     */
+    public static void copyShareDataPermissions(
+            Activity activity, Intent sourceIntent, Intent targetIntent) {
+        // Strip EXTRA_VERIFIED_SHARE_DATA_TOKEN if present on targetIntent so that it cannot be set
+        // by external client apps or replayed.
+        IntentUtils.safeRemoveExtra(targetIntent, EXTRA_VERIFIED_SHARE_DATA_TOKEN);
+
+        ShareData verifiedShareData = verifyShareData(activity, sourceIntent);
+        if (verifiedShareData != null) {
+            stashVerifiedShareData(targetIntent, verifiedShareData);
+        }
+    }
+
+    /**
+     * Checks caller permissions for any file URIs in a WebAPK share intent and stashes a
+     * verified-data token in targetIntent, keeping the verified ShareData in process memory. {@code
+     * sourceIntent} and {@code targetIntent} may refer to the same {@link Intent} instance.
+     *
+     * @param activity The launcher activity.
+     * @param sourceIntent The intent containing client share extras (may alias {@code
+     *     targetIntent}).
      * @param targetIntent The launch intent being prepared for WebappActivity.
      * @param webApkPackageName The package name of the WebAPK.
      */
@@ -773,19 +946,16 @@ public class WebAppLaunchHandler {
             Intent sourceIntent,
             Intent targetIntent,
             @Nullable String webApkPackageName) {
-        // Strip EXTRA_VERIFIED_SHARE_DATA if present on targetIntent so that it cannot be set
-        // by external client apps.
-        IntentUtils.safeRemoveExtra(
-                targetIntent, CustomTabIntentDataProvider.EXTRA_VERIFIED_SHARE_DATA);
-
+        // Extract share data before stripping targetIntent so sourceIntent == targetIntent is safe.
         ShareData shareData = extractWebApkShareData(sourceIntent);
-        if (shareData == null) {
-            return;
-        }
 
-        if (shareData.uris == null || shareData.uris.isEmpty()) {
-            targetIntent.putExtra(
-                    CustomTabIntentDataProvider.EXTRA_VERIFIED_SHARE_DATA, shareData.toBundle());
+        // Strip EXTRA_VERIFIED_SHARE_DATA_TOKEN if present on targetIntent so that it cannot be set
+        // by external client apps.
+        IntentUtils.safeRemoveExtra(targetIntent, EXTRA_VERIFIED_SHARE_DATA_TOKEN);
+
+        // TwaSharingController skips filterShareData() when there are no URIs, so skip stashing
+        // text-only shares to avoid leaving an unconsumed entry in sVerifiedShareData.
+        if (shareData == null || shareData.uris == null || shareData.uris.isEmpty()) {
             return;
         }
 
@@ -803,14 +973,14 @@ public class WebAppLaunchHandler {
             try {
                 webApkUid = activity.getPackageManager().getPackageUid(webApkPackageName, 0);
             } catch (PackageManager.NameNotFoundException e) {
-                Log.w(TAG, "WebAPK package not found: " + webApkPackageName, e);
+                Log.w(TAG, "WebAPK package not found: %s", webApkPackageName, e);
             }
         }
 
         List<Uri> verifiedUris = new ArrayList<>();
         for (Uri uri : shareData.uris) {
             if (!isValidLaunchUri(uri)) {
-                Log.w(TAG, "Invalid launch URI: " + uri);
+                Log.w(TAG, "Invalid launch URI: %s", uri);
                 continue;
             }
             if (!doesCallerHavePermissionForUri(
@@ -820,29 +990,20 @@ public class WebAppLaunchHandler {
                     /* clientPid= */ 0,
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION)) {
-                Log.w(TAG, "Caller does not have read permission for share URI: " + uri);
+                Log.w(TAG, "Caller does not have read permission for share URI: %s", uri);
                 continue;
             }
             verifiedUris.add(uri);
         }
 
         ShareData verifiedShareData = new ShareData(shareData.title, shareData.text, verifiedUris);
-        targetIntent.putExtra(
-                CustomTabIntentDataProvider.EXTRA_VERIFIED_SHARE_DATA,
-                verifiedShareData.toBundle());
+        stashVerifiedShareData(targetIntent, verifiedShareData);
     }
 
     private static @Nullable ShareData extractWebApkShareData(Intent intent) {
         String subject = IntentUtils.safeGetStringExtra(intent, Intent.EXTRA_SUBJECT);
         String text = IntentUtils.safeGetStringExtra(intent, Intent.EXTRA_TEXT);
-        List<Uri> files = IntentUtils.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM);
-        if (files == null) {
-            Uri file = IntentUtils.safeGetParcelableExtra(intent, Intent.EXTRA_STREAM);
-            if (file != null) {
-                files = new ArrayList<>();
-                files.add(file);
-            }
-        }
+        List<Uri> files = WebappIntentUtils.safeGetStreamUris(intent);
         if (subject == null && text == null && files == null) {
             return null;
         }
@@ -863,17 +1024,19 @@ public class WebAppLaunchHandler {
             @Nullable Activity activity,
             @Nullable Object caller) {
         Intent intent = intentDataProvider.getIntent();
-        if (intent != null) {
-            Bundle verifiedBundle =
-                    IntentUtils.safeGetBundleExtra(
-                            intent, CustomTabIntentDataProvider.EXTRA_VERIFIED_SHARE_DATA);
-            if (verifiedBundle != null) {
-                try {
-                    return ShareData.fromBundle(verifiedBundle);
-                } catch (Throwable e) {
-                    Log.w(TAG, "Failed to unparcel verified share data", e);
-                }
+        if (intent != null && IntentUtils.safeHasExtra(intent, EXTRA_VERIFIED_SHARE_DATA_TOKEN)) {
+            ShareData verifiedShareData = takeVerifiedShareData(intent);
+            if (verifiedShareData != null) {
+                return verifiedShareData;
             }
+            // Fail closed when a verified share token is present on the intent but missing from the
+            // in-process store (forged, non-String, already consumed, evicted, or
+            // post-process-death), rather than falling back to clientUid-only verification.
+            ShareData rawShareData = intentDataProvider.getShareData();
+            if (rawShareData == null || rawShareData.uris == null || rawShareData.uris.isEmpty()) {
+                return rawShareData;
+            }
+            return new ShareData(rawShareData.title, rawShareData.text, new ArrayList<>());
         }
 
         ShareData shareData = intentDataProvider.getShareData();
@@ -887,7 +1050,7 @@ public class WebAppLaunchHandler {
 
         // Resolve client UID: from CCT session for TWAs, or from WebAPK package for WebAPKs.
         // For WebAPKs, this is a defense-in-depth fallback for cases where
-        // EXTRA_VERIFIED_SHARE_DATA was not stashed by WebappLauncherActivity.
+        // verified share data was not stashed by WebappLauncherActivity.
         // Note: caller is null when invoked by TwaSharingController, so on Android 15+ this falls
         // back to checkUriPermission against clientUid.
         int clientUid = -1;
@@ -903,7 +1066,7 @@ public class WebAppLaunchHandler {
                 try {
                     clientUid = activity.getPackageManager().getPackageUid(webApkPackage, 0);
                 } catch (PackageManager.NameNotFoundException e) {
-                    Log.w(TAG, "WebAPK package not found: " + webApkPackage, e);
+                    Log.w(TAG, "WebAPK package not found: %s", webApkPackage, e);
                 }
             }
         }
@@ -911,7 +1074,7 @@ public class WebAppLaunchHandler {
         List<Uri> filteredUris = new ArrayList<>();
         for (Uri uri : shareData.uris) {
             if (!isValidLaunchUri(uri)) {
-                Log.w(TAG, "Invalid launch URI: " + uri);
+                Log.w(TAG, "Invalid launch URI: %s", uri);
                 continue;
             }
             if (!doesCallerHavePermissionForUri(
@@ -921,7 +1084,7 @@ public class WebAppLaunchHandler {
                     clientPid,
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION)) {
-                Log.w(TAG, "Caller does not have read permission for share URI: " + uri);
+                Log.w(TAG, "Caller does not have read permission for share URI: %s", uri);
                 continue;
             }
             filteredUris.add(uri);

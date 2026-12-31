@@ -14,6 +14,7 @@
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "components/content_settings/core/common/content_settings.h"
 #include "components/content_settings/core/common/content_settings_utils.h"
 #include "components/content_settings/core/common/features.h"
@@ -240,11 +241,6 @@ class ContentSettingsAgentImplBrowserTest
     }
     void ClearCodeCacheEntry(blink::mojom::CodeCacheType cache_type,
                              const GURL& url) override {}
-    void DidGenerateCacheableMetadataInCacheStorage(
-        const GURL& url,
-        base::Time expected_response_time,
-        mojo_base::BigBuffer data,
-        const std::string& cache_storage_cache_name) override {}
 
    private:
     mojo::Receiver<blink::mojom::CodeCacheHost> receiver_{this};
@@ -381,8 +377,16 @@ TEST_P(ContentSettingsAgentImplBrowserTest, MixedAutoupgradesNoSettingsSet) {
   EXPECT_TRUE(agent->ShouldAutoupgradeMixedContent());
 }
 
+// TODO(crbug.com/596576777): Times out on Linux ASan LSan on M159.
+#if BUILDFLAG(IS_LINUX) && defined(ADDRESS_SANITIZER)
+#define MAYBE_EagerStorageAccessPermissionCheckEnabled \
+  DISABLED_EagerStorageAccessPermissionCheckEnabled
+#else
+#define MAYBE_EagerStorageAccessPermissionCheckEnabled \
+  EagerStorageAccessPermissionCheckEnabled
+#endif
 TEST_P(ContentSettingsAgentImplBrowserTest,
-       EagerStorageAccessPermissionCheckEnabled) {
+       MAYBE_EagerStorageAccessPermissionCheckEnabled) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitAndEnableFeature(
       features::kEagerStorageAccessPermissionCheck);
@@ -407,8 +411,16 @@ TEST_P(ContentSettingsAgentImplBrowserTest,
       [&]() { return mock_agent.allow_storage_access_count() == 1; }));
 }
 
+// TODO(crbug.com/596576777): Times out on Linux ASan LSan on M159.
+#if BUILDFLAG(IS_LINUX) && defined(ADDRESS_SANITIZER)
+#define MAYBE_EagerStorageAccessPermissionCheckDisabled \
+  DISABLED_EagerStorageAccessPermissionCheckDisabled
+#else
+#define MAYBE_EagerStorageAccessPermissionCheckDisabled \
+  EagerStorageAccessPermissionCheckDisabled
+#endif
 TEST_P(ContentSettingsAgentImplBrowserTest,
-       EagerStorageAccessPermissionCheckDisabled) {
+       MAYBE_EagerStorageAccessPermissionCheckDisabled) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitAndDisableFeature(
       features::kEagerStorageAccessPermissionCheck);

@@ -15,9 +15,11 @@
 #include "content/browser/cache_storage/cache_storage_manager.h"
 #include "content/public/browser/browser_thread.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+#include "net/base/net_errors.h"
 #include "net/filter/source_stream.h"
 #include "net/filter/source_stream_type.h"
 #include "services/network/public/cpp/source_stream_to_data_pipe.h"
+#include "services/network/public/mojom/data_pipe_getter.mojom.h"
 #include "storage/browser/blob/blob_data_builder.h"
 #include "storage/browser/blob/blob_impl.h"
 #include "storage/browser/blob/blob_storage_context.h"
@@ -94,18 +96,15 @@ class DiskCacheStream : public net::SourceStream {
 };
 
 // A |storage::mojom::BlobDataItemReader| implementation that
-// wraps a |DiskCacheBlobEntry|.  In addition, each |EntryReaderImpl| maps the
-// main and side data to particular disk_cache indices.
+// wraps a |DiskCacheBlobEntry| at a particular disk_cache index.
 class EntryReaderImpl : public storage::mojom::BlobDataItemReader {
  public:
   EntryReaderImpl(
       scoped_refptr<CacheStorageCacheEntryHandler::DiskCacheBlobEntry>
           blob_entry,
-      CacheStorageCache::EntryIndex disk_cache_index,
-      CacheStorageCache::EntryIndex side_data_disk_cache_index)
+      CacheStorageCache::EntryIndex disk_cache_index)
       : blob_entry_(std::move(blob_entry)),
-        disk_cache_index_(disk_cache_index),
-        side_data_disk_cache_index_(side_data_disk_cache_index) {}
+        disk_cache_index_(disk_cache_index) {}
 
   EntryReaderImpl(const EntryReaderImpl&) = delete;
   EntryReaderImpl& operator=(const EntryReaderImpl&) = delete;
@@ -137,45 +136,62 @@ class EntryReaderImpl : public storage::mojom::BlobDataItemReader {
         std::move(callback), std::move(adapter)));
   }
 
-  void ReadSideData(ReadSideDataCallback callback) override {
+  void ReadSideData(ReadSideDataCallback callback) override { NOTREACHED(); }
+
+ private:
+  const scoped_refptr<CacheStorageCacheEntryHandler::DiskCacheBlobEntry>
+      blob_entry_;
+  const CacheStorageCache::EntryIndex disk_cache_index_;
+
+  SEQUENCE_CHECKER(sequence_checker_);
+};
+
+// Like `EntryReaderImpl`, but adapts the CacheStorage entry to a
+// `DataPipeGetter` without plumbing through the `BlobStorageContext`.
+class EntryDataPipeGetterAdapter : public network::mojom::DataPipeGetter {
+ public:
+  EntryDataPipeGetterAdapter(
+      scoped_refptr<CacheStorageCacheEntryHandler::DiskCacheBlobEntry>
+          blob_entry,
+      CacheStorageCache::EntryIndex disk_cache_index)
+      : blob_entry_(std::move(blob_entry)),
+        disk_cache_index_(disk_cache_index) {}
+
+  EntryDataPipeGetterAdapter(const EntryDataPipeGetterAdapter&) = delete;
+  EntryDataPipeGetterAdapter& operator=(const EntryDataPipeGetterAdapter&) =
+      delete;
+
+  // network::mojom::DataPipeGetter implementation:
+  void Read(mojo::ScopedDataPipeProducerHandle pipe,
+            ReadCallback callback) override {
     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-    // Use a WrappedIOBuffer so that the DiskCacheBlobEntry writes directly
-    // to the BigBuffer without a copy.
-    int length = blob_entry_->GetSize(side_data_disk_cache_index_);
-    if (length <= 0) {
-      std::move(callback).Run(length, mojo_base::BigBuffer());
+    uint64_t size = blob_entry_->GetSize(disk_cache_index_);
+    if (!size) {
+      std::move(callback).Run(base::unexpected(net::ERR_FAILED));
       return;
     }
-    mojo_base::BigBuffer output_buf(static_cast<size_t>(length));
-    auto wrapped_buf = base::MakeRefCounted<net::WrappedIOBuffer>(output_buf);
+    std::move(callback).Run(base::ByteSize(size));
 
-    auto split_callback = base::SplitOnceCallback(base::BindOnce(
-        [](int expected_length, mojo_base::BigBuffer output_buf,
-           ReadSideDataCallback callback, int result) {
-          if (result != expected_length) {
-            std::move(callback).Run(result < 0 ? result : net::ERR_FAILED,
-                                    mojo_base::BigBuffer());
-            return;
-          }
-          std::move(callback).Run(result, std::move(output_buf));
-        },
-        length, std::move(output_buf), std::move(callback)));
+    auto stream = std::make_unique<DiskCacheStream>(blob_entry_,
+                                                    disk_cache_index_, 0, size);
+    auto adapter = std::make_unique<network::SourceStreamToDataPipe>(
+        std::move(stream), std::move(pipe));
+    network::SourceStreamToDataPipe* adapter_raw = adapter.get();
+    adapter_raw->Start(base::DoNothingWithBoundArgs(std::move(adapter)));
+  }
 
-    uint64_t offset = 0;
-    int result =
-        blob_entry_->Read(std::move(wrapped_buf), side_data_disk_cache_index_,
-                          offset, length, std::move(split_callback.first));
-
-    if (result == net::ERR_IO_PENDING)
-      return;
-    std::move(split_callback.second).Run(result);
+  void Clone(
+      mojo::PendingReceiver<network::mojom::DataPipeGetter> receiver) override {
+    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+    mojo::MakeSelfOwnedReceiver(std::make_unique<EntryDataPipeGetterAdapter>(
+                                    blob_entry_, disk_cache_index_),
+                                std::move(receiver));
   }
 
  private:
   const scoped_refptr<CacheStorageCacheEntryHandler::DiskCacheBlobEntry>
       blob_entry_;
   const CacheStorageCache::EntryIndex disk_cache_index_;
-  const CacheStorageCache::EntryIndex side_data_disk_cache_index_;
 
   SEQUENCE_CHECKER(sequence_checker_);
 };
@@ -199,8 +215,18 @@ int CacheStorageCacheEntryHandler::DiskCacheBlobEntry::Read(
     base::OnceCallback<void(int)> callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 
-  if (!disk_cache_entry_)
+  if (!disk_cache_entry_) {
     return net::ERR_CACHE_READ_FAILURE;
+  }
+
+  // Side data that was overwritten in place can't be read consistently. It is
+  // enough to check this before each read: a read that was issued before the
+  // overwrite still returns old bytes, because the disk cache runs the
+  // operations on an entry in order.
+  if (disk_cache_index == CacheStorageCache::INDEX_SIDE_DATA &&
+      side_data_invalidated_) {
+    return net::ERR_CACHE_READ_FAILURE;
+  }
 
   return disk_cache_entry_->ReadData(disk_cache_index, offset, dst_buffer.get(),
                                      bytes_to_read, std::move(callback));
@@ -220,6 +246,10 @@ int64_t CacheStorageCacheEntryHandler::DiskCacheBlobEntry::GetSize(
       return disk_cache_entry_->GetDataSize(
           CacheStorageCache::INDEX_RESPONSE_BODY);
     case CacheStorageCache::INDEX_SIDE_DATA:
+      // Report overwritten side data as empty, consistent with `Read()`.
+      if (side_data_invalidated_) {
+        return 0;
+      }
       return disk_cache_entry_->GetDataSize(CacheStorageCache::INDEX_SIDE_DATA);
   }
   NOTREACHED();
@@ -230,6 +260,11 @@ void CacheStorageCacheEntryHandler::DiskCacheBlobEntry::Invalidate() {
   cache_handle_ = std::nullopt;
   entry_handler_ = nullptr;
   disk_cache_entry_ = nullptr;
+}
+
+void CacheStorageCacheEntryHandler::DiskCacheBlobEntry::InvalidateSideData() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  side_data_invalidated_ = true;
 }
 
 disk_cache::ScopedEntryPtr&
@@ -250,6 +285,7 @@ PutContext::PutContext(blink::mojom::FetchAPIRequestPtr request,
                        uint64_t blob_size,
                        mojo::PendingRemote<blink::mojom::Blob> side_data_blob,
                        uint64_t side_data_blob_size,
+                       std::optional<mojo_base::BigBuffer> side_data_buffer,
                        int64_t trace_id)
     : request(std::move(request)),
       response(std::move(response)),
@@ -257,7 +293,10 @@ PutContext::PutContext(blink::mojom::FetchAPIRequestPtr request,
       blob_size(blob_size),
       side_data_blob(std::move(side_data_blob)),
       side_data_blob_size(side_data_blob_size),
-      trace_id(trace_id) {}
+      side_data_buffer(std::move(side_data_buffer)),
+      trace_id(trace_id) {
+  CHECK(!(this->side_data_blob && this->side_data_buffer));
+}
 
 PutContext::~PutContext() = default;
 
@@ -276,40 +315,35 @@ class CacheStorageCacheEntryHandlerImpl : public CacheStorageCacheEntryHandler {
     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
     mojo::PendingRemote<blink::mojom::Blob> blob;
     uint64_t blob_size = blink::BlobUtils::kUnknownSize;
-    mojo::PendingRemote<blink::mojom::Blob> side_data_blob;
-    uint64_t side_data_blob_size = blink::BlobUtils::kUnknownSize;
+    std::optional<mojo_base::BigBuffer> side_data_buffer;
 
     if (response->blob) {
       blob = std::move(response->blob->blob);
       blob_size = response->blob->size;
     }
-    if (response->side_data_blob_for_cache_put) {
-      side_data_blob = std::move(response->side_data_blob_for_cache_put->blob);
-      side_data_blob_size = response->side_data_blob_for_cache_put->size;
+    if (response->side_data_for_cache_put) {
+      side_data_buffer = std::move(response->side_data_for_cache_put);
+      response->side_data_for_cache_put.reset();
     }
 
     return std::make_unique<PutContext>(
         std::move(request), std::move(response), std::move(blob), blob_size,
-        std::move(side_data_blob), side_data_blob_size, trace_id);
+        mojo::NullRemote(),
+        /*side_data_blob_size=*/blink::BlobUtils::kUnknownSize,
+        std::move(side_data_buffer), trace_id);
   }
 
   void PopulateResponseBody(scoped_refptr<DiskCacheBlobEntry> blob_entry,
                             blink::mojom::FetchAPIResponse* response) override {
     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 
-    // First create the blob and store it in the field for the main body
-    // loading.
-    response->blob = CreateBlobWithSideData(
-        std::move(blob_entry), CacheStorageCache::INDEX_RESPONSE_BODY,
-        CacheStorageCache::INDEX_SIDE_DATA);
+    response->blob =
+        CreateBlob(blob_entry, CacheStorageCache::INDEX_RESPONSE_BODY);
 
-    // Then clone the blob to the |side_data_blob| field for loading code_cache.
-    mojo::Remote<blink::mojom::Blob> blob_remote(
-        std::move(response->blob->blob));
-    blob_remote->Clone(response->blob->blob.InitWithNewPipeAndPassReceiver());
-    response->side_data_blob = blink::mojom::SerializedBlob::New(
-        response->blob->uuid, response->blob->content_type,
-        response->blob->size, blob_remote.Unbind());
+    if (blob_entry->GetSize(CacheStorageCache::INDEX_SIDE_DATA) > 0) {
+      response->cached_metadata =
+          CreateBlob(std::move(blob_entry), CacheStorageCache::INDEX_SIDE_DATA);
+    }
   }
 
   void PopulateRequestBody(scoped_refptr<DiskCacheBlobEntry> blob_entry,
@@ -356,10 +390,26 @@ void CacheStorageCacheEntryHandler::InvalidateDiskCacheBlobEntrys() {
   }
 }
 
+// All open handles of a live disk cache entry point to the same
+// `disk_cache::Entry`, while an entry that was doomed (e.g. replaced by `Put`
+// or removed by `Delete`) is a different object. So matching by pointer only
+// affects blobs that read `entry` itself.
+void CacheStorageCacheEntryHandler::InvalidateSideDataForEntry(
+    const disk_cache::Entry* entry) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  for (DiskCacheBlobEntry* blob_entry : blob_entries_) {
+    if (blob_entry->disk_cache_entry().get() == entry) {
+      blob_entry->InvalidateSideData();
+    }
+  }
+}
+
 void CacheStorageCacheEntryHandler::EraseDiskCacheBlobEntry(
     DiskCacheBlobEntry* blob_entry) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK_NE(blob_entries_.count(blob_entry), 0u, base::NotFatalUntil::M158);
+  // TODO(crbug.com/570546905): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK_NE(blob_entries_.count(blob_entry), 0u);
   blob_entries_.erase(blob_entry);
 }
 
@@ -379,19 +429,22 @@ CacheStorageCacheEntryHandler::CreateCacheEntryHandler(
   NOTREACHED();
 }
 
-blink::mojom::SerializedBlobPtr CacheStorageCacheEntryHandler::CreateBlob(
+mojo::PendingRemote<network::mojom::DataPipeGetter>
+CacheStorageCacheEntryHandler::CreateDataPipeGetter(
     scoped_refptr<DiskCacheBlobEntry> blob_entry,
     CacheStorageCache::EntryIndex disk_cache_index) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  return CreateBlobWithSideData(std::move(blob_entry), disk_cache_index,
-                                CacheStorageCache::INDEX_INVALID);
+  mojo::PendingRemote<network::mojom::DataPipeGetter> data_pipe_getter;
+  mojo::MakeSelfOwnedReceiver(
+      std::make_unique<EntryDataPipeGetterAdapter>(std::move(blob_entry),
+                                                   disk_cache_index),
+      data_pipe_getter.InitWithNewPipeAndPassReceiver());
+  return data_pipe_getter;
 }
 
-blink::mojom::SerializedBlobPtr
-CacheStorageCacheEntryHandler::CreateBlobWithSideData(
+blink::mojom::SerializedBlobPtr CacheStorageCacheEntryHandler::CreateBlob(
     scoped_refptr<DiskCacheBlobEntry> blob_entry,
-    CacheStorageCache::EntryIndex disk_cache_index,
-    CacheStorageCache::EntryIndex side_data_disk_cache_index) {
+    CacheStorageCache::EntryIndex disk_cache_index) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   auto blob = blink::mojom::SerializedBlob::New();
   blob->size = blob_entry->GetSize(disk_cache_index);
@@ -399,14 +452,11 @@ CacheStorageCacheEntryHandler::CreateBlobWithSideData(
 
   auto element = storage::mojom::BlobDataItem::New();
   element->size = blob_entry->GetSize(disk_cache_index);
-  element->side_data_size =
-      side_data_disk_cache_index == CacheStorageCache::INDEX_INVALID
-          ? 0
-          : blob_entry->GetSize(side_data_disk_cache_index);
+  element->side_data_size = 0;
   element->type = storage::mojom::BlobDataItemType::kCacheStorage;
 
-  auto handle = std::make_unique<EntryReaderImpl>(
-      std::move(blob_entry), disk_cache_index, side_data_disk_cache_index);
+  auto handle = std::make_unique<EntryReaderImpl>(std::move(blob_entry),
+                                                  disk_cache_index);
   mojo::MakeSelfOwnedReceiver(std::move(handle),
                               element->reader.InitWithNewPipeAndPassReceiver());
 

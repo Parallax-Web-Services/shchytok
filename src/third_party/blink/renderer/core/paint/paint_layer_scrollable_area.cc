@@ -47,6 +47,8 @@
 #include <optional>
 #include <utility>
 
+#include "base/check.h"
+#include "base/check_deref.h"
 #include "base/numerics/checked_math.h"
 #include "base/task/single_thread_task_runner.h"
 #include "cc/animation/animation_timeline.h"
@@ -57,6 +59,7 @@
 #include "cc/input/snap_selection_strategy.h"
 #include "cc/layers/picture_layer.h"
 #include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/mojom/scroll/scroll_enums.mojom-blink.h"
 #include "third_party/blink/public/mojom/scroll/scroll_into_view_params.mojom-blink.h"
 #include "third_party/blink/public/mojom/scroll/scrollbar_mode.mojom-blink.h"
 #include "third_party/blink/public/platform/platform.h"
@@ -75,6 +78,7 @@
 #include "third_party/blink/renderer/core/dom/node.h"
 #include "third_party/blink/renderer/core/dom/scroll_marker_group_pseudo_element.h"
 #include "third_party/blink/renderer/core/dom/shadow_root.h"
+#include "third_party/blink/renderer/core/dom/tree_scope.h"
 #include "third_party/blink/renderer/core/editing/frame_selection.h"
 #include "third_party/blink/renderer/core/editing/markers/document_marker_controller.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
@@ -154,9 +158,6 @@ PaintLayerScrollableArea::PaintLayerScrollableArea(PaintLayer& layer)
       in_resize_mode_(false),
       scrolls_overflow_(false),
       needs_scroll_offset_clamp_(false),
-      needs_relayout_(false),
-      had_horizontal_scrollbar_before_relayout_(false),
-      had_vertical_scrollbar_before_relayout_(false),
       had_resizer_before_relayout_(false),
       scroll_origin_changed_(false),
       is_scrollbar_freeze_root_(false),
@@ -215,7 +216,11 @@ void PaintLayerScrollableArea::DisposeImpl() {
     probe::UpdateScrollableFlag(GetLayoutBox()->GetNode(), false);
   }
 
-  if (auto* element = DynamicTo<Element>(GetLayoutBox()->GetNode())) {
+  // The scroll offset of an ::-internal-overscroll-area-parent isn't saved, so
+  // that an overscroll area whose scroller is recreated (e.g. when its layout
+  // tree is reattached) comes back closed, at the initial scroll position.
+  if (auto* element = DynamicTo<Element>(GetLayoutBox()->GetNode());
+      element && !GetLayoutBox()->IsOverscrollAreaParent()) {
     element->SetSavedLayerScrollOffset(scroll_offset_);
   }
 
@@ -305,8 +310,8 @@ static int CornerStart(const LayoutBox& box,
                        int max_x,
                        int thickness) {
   if (box.ShouldPlaceBlockDirectionScrollbarOnLogicalLeft())
-    return min_x + box.StyleRef().BorderLeftWidth();
-  return max_x - thickness - box.StyleRef().BorderRightWidth();
+    return min_x + box.Style().BorderLeftWidth();
+  return max_x - thickness - box.Style().BorderRightWidth();
 }
 
 gfx::Rect PaintLayerScrollableArea::CornerRect() const {
@@ -360,7 +365,7 @@ gfx::Rect PaintLayerScrollableArea::CornerRect() const {
   return gfx::Rect(CornerStart(*GetLayoutBox(), 0, border_box_size.width(),
                                horizontal_thickness),
                    border_box_size.height() - vertical_thickness -
-                       GetLayoutBox()->StyleRef().BorderBottomWidth(),
+                       GetLayoutBox()->Style().BorderBottomWidth(),
                    horizontal_thickness, vertical_thickness);
 }
 
@@ -503,8 +508,9 @@ void PaintLayerScrollableArea::UpdateScrollOffset(
   // (*) https://html.spec.whatwg.org/C/#update-the-rendering steps
   if (scroll_type == mojom::blink::ScrollType::kClamping ||
       scroll_type == mojom::blink::ScrollType::kAnchoring) {
-    if (GetLayoutBox()->GetNode())
-      frame_view->SetNeedsEnqueueScrollEvent(this);
+    if (GetLayoutBox()->GetNode()) {
+      frame_view->SetNeedsEnqueueDeferredScrollEvent(this);
+    }
   } else {
     EnqueueScrollEventIfNeeded();
   }
@@ -521,7 +527,7 @@ void PaintLayerScrollableArea::UpdateScrollOffset(
   // when navigating back.
   if (is_root_layer) {
     frame_view->GetFrame().Loader().SaveScrollState();
-    frame_view->DidChangeScrollOffset();
+    frame_view->DidChangeScrollOffset(scroll_type);
     if (scroll_type == mojom::blink::ScrollType::kCompositor ||
         scroll_type == mojom::blink::ScrollType::kUser) {
       if (DocumentLoader* document_loader = frame->Loader().GetDocumentLoader())
@@ -595,7 +601,7 @@ bool PaintLayerScrollableArea::BackgroundNeedsRepaintOnScroll() const {
   bool background_paint_in_scrolling_contents =
       background_paint_location & kBackgroundPaintInContentsSpace;
 
-  const auto& background_layers = box->StyleRef().BackgroundLayers();
+  const auto& background_layers = box->Style().BackgroundLayers();
   if (background_layers.AnyLayerHasLocalAttachmentImage() &&
       background_paint_in_border_box) {
     // Local-attachment background image scrolls, so needs invalidation if it
@@ -623,17 +629,36 @@ ScrollOffset PaintLayerScrollableArea::GetScrollOffset() const {
   return scroll_offset_;
 }
 
-void PaintLayerScrollableArea::EnqueueScrollEventIfNeeded() {
+bool PaintLayerScrollableArea::EnqueueScrollEventIfNeeded() {
   if (scroll_offset_ == last_committed_scroll_offset_ &&
-      has_last_committed_scroll_offset_)
-    return;
+      has_last_committed_scroll_offset_) {
+    return false;
+  }
   last_committed_scroll_offset_ = scroll_offset_;
   has_last_committed_scroll_offset_ = true;
-  if (HasBeenDisposed())
-    return;
+  if (HasBeenDisposed()) {
+    // Disposed areas should not dispatch scroll or scrollend events.
+    return false;
+  }
   // Schedule the scroll DOM event.
-  if (auto* node = EventTargetNode())
+  if (auto* node = EventTargetNode()) {
     node->GetDocument().EnqueueScrollEventForNode(node);
+    return true;
+  }
+  return false;
+}
+
+void PaintLayerScrollableArea::ProcessDeferredScrollEvents() {
+  bool did_enqueue_scroll = EnqueueScrollEventIfNeeded();
+
+  // If we scrolled but aren't animating or gesture scrolling, it means the
+  // scroll is already finished and we should enqueue scrollend.
+  // TODO(crbug.com/564413058): Move scrollend handling logic into
+  // EnqueueScrollEventIfNeeded and eliminate ProcessDeferredScrollEvents.
+  if (did_enqueue_scroll && !HasRunningAnimation() &&
+      !IsLatchedForGestureScroll()) {
+    OnScrollFinished(/*enqueue_scrollend=*/true);
+  }
 }
 
 gfx::Vector2d PaintLayerScrollableArea::MinimumScrollOffsetInt() const {
@@ -681,7 +706,7 @@ gfx::Rect PaintLayerScrollableArea::VisibleContentRect(
 
 PhysicalRect PaintLayerScrollableArea::VisibleScrollSnapportRect(
     IncludeScrollbarsInRect scrollbar_inclusion) const {
-  const ComputedStyle& style = GetLayoutBox()->StyleRef();
+  const ComputedStyle& style = GetLayoutBox()->Style();
   PhysicalRect layout_content_rect(LayoutContentRect(scrollbar_inclusion));
   layout_content_rect.Move(PhysicalOffset(-ScrollOrigin().OffsetFromOrigin()));
   PhysicalBoxStrut padding(MinimumValueForLength(style.ScrollPaddingTop(),
@@ -699,7 +724,7 @@ PhysicalRect PaintLayerScrollableArea::VisibleScrollSnapportRect(
 gfx::Size PaintLayerScrollableArea::ContentsSize() const {
   // We need to take into account of the border/scrollbar/padding for
   // PaintLayerScrollableAreaTest.NotScrollsOverflowWithScrollableScrollbar.
-  // TODO(crbug.com/962299): The pixel snapping is incorrect in some cases.
+  // TODO(crbug.com/40105990): The pixel snapping is incorrect in some cases.
   return PixelSnappedContentsSize(
       GetLayoutBox()->PhysicalPaddingBoxRect().offset);
 }
@@ -849,8 +874,8 @@ bool PaintLayerScrollableArea::UserInputScrollable(
   }
 
   EOverflow overflow_style = (orientation == kHorizontalScrollbar)
-                                 ? GetLayoutBox()->StyleRef().OverflowX()
-                                 : GetLayoutBox()->StyleRef().OverflowY();
+                                 ? GetLayoutBox()->Style().OverflowX()
+                                 : GetLayoutBox()->Style().OverflowY();
   return (overflow_style == EOverflow::kScroll ||
           overflow_style == EOverflow::kAuto ||
           overflow_style == EOverflow::kOverlay);
@@ -1005,7 +1030,7 @@ void PaintLayerScrollableArea::SetScrollOffsetUnconditionally(
 }
 
 bool PaintLayerScrollableArea::ScrollByPageWithSnap(
-    ScrollDirectionPhysical direction,
+    mojom::blink::ScrollDirectionPhysical direction,
     mojom::blink::ScrollBehavior scroll_behavior) {
   gfx::Vector2dF displacement = ToScrollDelta(direction, 1);
   displacement.Scale(
@@ -1094,9 +1119,9 @@ void PaintLayerScrollableArea::UpdateAfterLayout() {
 
     // Our proprietary overflow: overlay value doesn't trigger a layout.
     if (((horizontal_scrollbar_should_change &&
-          GetLayoutBox()->StyleRef().OverflowX() != EOverflow::kOverlay) ||
+          GetLayoutBox()->Style().OverflowX() != EOverflow::kOverlay) ||
          (vertical_scrollbar_should_change &&
-          GetLayoutBox()->StyleRef().OverflowY() != EOverflow::kOverlay))) {
+          GetLayoutBox()->Style().OverflowY() != EOverflow::kOverlay))) {
       if ((vertical_scrollbar_should_change &&
            GetLayoutBox()->IsHorizontalWritingMode()) ||
           (horizontal_scrollbar_should_change &&
@@ -1201,7 +1226,7 @@ void PaintLayerScrollableArea::StopApplyingScrollStart() {
 void PaintLayerScrollableArea::DelayableClampScrollOffsetAfterOverflowChange() {
   if (HasBeenDisposed())
     return;
-  if (DelayScrollOffsetClampScope::ClampingIsDelayed()) {
+  if (DelayScrollOffsetClampScope::ClampingIsDelayed(*this)) {
     DelayScrollOffsetClampScope::SetNeedsClamp(this);
     return;
   }
@@ -1284,8 +1309,7 @@ void PaintLayerScrollableArea::DidChangeGlobalRootScroller() {
 
 bool PaintLayerScrollableArea::ShouldPerformScrollAnchoring() const {
   return scroll_anchor_.HasScroller() && GetLayoutBox() &&
-         GetLayoutBox()->StyleRef().OverflowAnchor() !=
-             EOverflowAnchor::kNone &&
+         GetLayoutBox()->Style().OverflowAnchor() != EOverflowAnchor::kNone &&
          !GetLayoutBox()->GetDocument().FinishingOrIsPrinting();
 }
 
@@ -1313,7 +1337,7 @@ PaintLayerScrollableArea::GetTimerTaskRunner() const {
 
 mojom::blink::ScrollBehavior PaintLayerScrollableArea::ScrollBehaviorStyle()
     const {
-  return GetLayoutBox()->StyleRef().GetScrollBehavior();
+  return GetLayoutBox()->Style().GetScrollBehavior();
 }
 
 mojom::blink::ColorScheme PaintLayerScrollableArea::UsedColorSchemeScrollbars()
@@ -1329,7 +1353,7 @@ mojom::blink::ColorScheme PaintLayerScrollableArea::UsedColorSchemeScrollbars()
   //   - the browser preferred color scheme is dark (based on the lightness of
   //     the toolbar's color).
   if (IsGlobalRootNonOverlayScroller() &&
-      layout_box->StyleRef().ColorSchemeFlagsIsNormal()) {
+      layout_box->Style().ColorSchemeFlagsIsNormal()) {
     const auto& document = layout_box->GetDocument();
     if (document.GetPreferredColorScheme() ==
             mojom::blink::PreferredColorScheme::kDark &&
@@ -1341,7 +1365,7 @@ mojom::blink::ColorScheme PaintLayerScrollableArea::UsedColorSchemeScrollbars()
     }
   }
 
-  return GetLayoutBox()->StyleRef().UsedColorScheme();
+  return GetLayoutBox()->Style().UsedColorScheme();
 }
 
 bool PaintLayerScrollableArea::UsedColorSchemeScrollbarsChanged(
@@ -1351,7 +1375,7 @@ bool PaintLayerScrollableArea::UsedColorSchemeScrollbarsChanged(
   }
 
   if (old_style->UsedColorScheme() !=
-      GetLayoutBox()->StyleRef().UsedColorScheme()) {
+      GetLayoutBox()->Style().UsedColorScheme()) {
     return true;
   }
 
@@ -1359,7 +1383,7 @@ bool PaintLayerScrollableArea::UsedColorSchemeScrollbarsChanged(
   // so here we only check for the changes in color scheme flags.
   if (IsGlobalRootNonOverlayScroller() &&
       old_style->ColorSchemeFlagsIsNormal() !=
-          GetLayoutBox()->StyleRef().ColorSchemeFlagsIsNormal()) {
+          GetLayoutBox()->Style().ColorSchemeFlagsIsNormal()) {
     return true;
   }
 
@@ -1372,18 +1396,8 @@ bool PaintLayerScrollableArea::IsGlobalRootNonOverlayScroller() const {
 }
 
 bool PaintLayerScrollableArea::HasHorizontalOverflow() const {
-  // TODO(szager): Make the algorithm for adding/subtracting overflow:auto
-  // scrollbars memoryless (crbug.com/625300).  This client_width hack will
-  // prevent the spurious horizontal scrollbar, but it can cause a converse
-  // problem: it can leave a sliver of horizontal overflow hidden behind the
-  // vertical scrollbar without creating a horizontal scrollbar.  This
-  // converse problem seems to happen much less frequently in practice, so we
-  // bias the logic towards preventing unwanted horizontal scrollbars, which
-  // are more common and annoying.
   LayoutUnit client_width = LayoutContentRect(kIncludeScrollbars).Width() -
                             VerticalScrollbarWidth(kIgnoreOverlayScrollbarSize);
-  if (NeedsRelayout() && !HadVerticalScrollbarBeforeRelayout())
-    client_width += VerticalScrollbarWidth();
   return ScrollWidth().Round() > client_width.Round();
 }
 
@@ -1396,15 +1410,15 @@ bool PaintLayerScrollableArea::HasVerticalOverflow() const {
 
 bool PaintLayerScrollableArea::CanPropagateScroll() const {
   auto* box = GetLayoutBox();
-  // TODO(crbug.com/425353152): Remove the visibility check.
   if (!box || !box->IsScrollContainer() ||
-      box->StyleRef().Visibility() != EVisibility::kVisible) {
+      (!RuntimeEnabledFeatures::ScrollVisibilityHiddenScrollersEnabled() &&
+       box->Style().Visibility() != EVisibility::kVisible)) {
     return true;
   }
-  if ((box->StyleRef().OverscrollBehaviorX() != EOverscrollBehavior::kAuto &&
-       box->StyleRef().OverscrollBehaviorX() != EOverscrollBehavior::kChain) ||
-      (box->StyleRef().OverscrollBehaviorY() != EOverscrollBehavior::kAuto &&
-       box->StyleRef().OverscrollBehaviorY() != EOverscrollBehavior::kChain)) {
+  if ((box->Style().OverscrollBehaviorX() != EOverscrollBehavior::kAuto &&
+       box->Style().OverscrollBehaviorX() != EOverscrollBehavior::kChain) ||
+      (box->Style().OverscrollBehaviorY() != EOverscrollBehavior::kAuto &&
+       box->Style().OverscrollBehaviorY() != EOverscrollBehavior::kChain)) {
     return false;
   }
   return true;
@@ -1455,11 +1469,11 @@ void PaintLayerScrollableArea::UpdateAfterStyleChange(
 
   if (!old_style || UsedColorSchemeScrollbarsChanged(old_style) ||
       old_style->ScrollbarThumbColorResolved() !=
-          GetLayoutBox()->StyleRef().ScrollbarThumbColorResolved() ||
+          GetLayoutBox()->Style().ScrollbarThumbColorResolved() ||
       old_style->ScrollbarTrackColorResolved() !=
-          GetLayoutBox()->StyleRef().ScrollbarTrackColorResolved() ||
+          GetLayoutBox()->Style().ScrollbarTrackColorResolved() ||
       old_style->UsedPointerEvents() !=
-          GetLayoutBox()->StyleRef().UsedPointerEvents()) {
+          GetLayoutBox()->Style().UsedPointerEvents()) {
     SetScrollControlsNeedFullPaintInvalidation();
   }
 }
@@ -1556,7 +1570,7 @@ static inline const LayoutObject& ScrollbarStyleSource(
 
     // If the layout box uses standard scrollbar styles use it as the style
     // source.
-    if (layout_box.StyleRef().UsesStandardScrollbarStyle()) {
+    if (layout_box.Style().UsesStandardScrollbarStyle()) {
       return layout_box;
     }
 
@@ -1580,16 +1594,16 @@ static inline const LayoutObject& ScrollbarStyleSource(
     // can scroll.
     Element* body = doc.body();
     if (body && body->GetLayoutObject() && body->GetLayoutObject()->IsBox() &&
-        body->GetLayoutObject()->StyleRef().HasCustomScrollbarStyle(body)) {
+        body->GetLayoutObject()->Style().HasCustomScrollbarStyle(body)) {
       return *body->GetLayoutObject();
     }
 
     // If the <body> didn't have a custom style, then the root element might.
     Element* doc_element = doc.documentElement();
     if (doc_element && doc_element->GetLayoutObject() &&
-        doc_element->GetLayoutObject()->StyleRef().HasCustomScrollbarStyle(
+        doc_element->GetLayoutObject()->Style().HasCustomScrollbarStyle(
             doc_element) &&
-        !layout_box.StyleRef().UsesStandardScrollbarStyle()) {
+        !layout_box.Style().UsesStandardScrollbarStyle()) {
       return *doc_element->GetLayoutObject();
     }
   } else if (!layout_box.GetNode() && layout_box.Parent()) {
@@ -1635,7 +1649,7 @@ int PaintLayerScrollableArea::ComputeHypotheticalScrollbarThickness(
     return scrollbar->ScrollbarThickness();
 
   const LayoutObject& style_source = ScrollbarStyleSource(*GetLayoutBox());
-  if (style_source.StyleRef().HasCustomScrollbarStyle(
+  if (style_source.Style().HasCustomScrollbarStyle(
           GetElementForScrollStart())) {
     return CustomScrollbar::HypotheticalScrollbarThickness(this, orientation,
                                                            &style_source);
@@ -1645,7 +1659,7 @@ int PaintLayerScrollableArea::ComputeHypotheticalScrollbarThickness(
   if (theme.UsesOverlayScrollbars() && !should_include_overlay_thickness)
     return 0;
   return theme.ScrollbarThickness(ScaleFromDIP(),
-                                  style_source.StyleRef().UsedScrollbarWidth());
+                                  style_source.Style().UsedScrollbarWidth());
 }
 
 bool PaintLayerScrollableArea::NeedsScrollbarReconstruction() const {
@@ -1654,8 +1668,8 @@ bool PaintLayerScrollableArea::NeedsScrollbarReconstruction() const {
 
   const LayoutObject& style_source = ScrollbarStyleSource(*GetLayoutBox());
   bool needs_custom =
-      style_source.IsBox() && style_source.StyleRef().HasCustomScrollbarStyle(
-                                  GetElementForScrollStart());
+      style_source.IsBox() &&
+      style_source.Style().HasCustomScrollbarStyle(GetElementForScrollStart());
 
   Scrollbar* scrollbars[] = {HorizontalScrollbar(), VerticalScrollbar()};
 
@@ -1686,7 +1700,7 @@ bool PaintLayerScrollableArea::NeedsScrollbarReconstruction() const {
       return true;
 
     EScrollbarWidth current_width = scrollbar->CSSScrollbarWidth();
-    if (current_width != style_source.StyleRef().UsedScrollbarWidth()) {
+    if (current_width != style_source.Style().UsedScrollbarWidth()) {
       return true;
     }
   }
@@ -1745,8 +1759,7 @@ void PaintLayerScrollableArea::ComputeScrollbarExistence(
       !CanHaveOverflowScrollbars(*GetLayoutBox()) ||
       GetLayoutBox()->GetFrame()->GetSettings()->GetHideScrollbars() ||
       GetLayoutBox()->IsFieldset() || GetLayoutBox()->IsFrameSet() ||
-      GetLayoutBox()->StyleRef().UsedScrollbarWidth() ==
-          EScrollbarWidth::kNone) {
+      GetLayoutBox()->Style().UsedScrollbarWidth() == EScrollbarWidth::kNone) {
     needs_horizontal_scrollbar = false;
     needs_vertical_scrollbar = false;
     return;
@@ -1762,7 +1775,7 @@ void PaintLayerScrollableArea::ComputeScrollbarExistence(
       // style doesn't account for.
       layout_view->CalculateScrollbarModes(h_mode, v_mode);
     } else {
-      auto overflow_x = GetLayoutBox()->StyleRef().OverflowX();
+      auto overflow_x = GetLayoutBox()->Style().OverflowX();
       if (overflow_x == EOverflow::kScroll) {
         h_mode = mojom::blink::ScrollbarMode::kAlwaysOn;
       } else if (overflow_x == EOverflow::kHidden ||
@@ -1771,7 +1784,7 @@ void PaintLayerScrollableArea::ComputeScrollbarExistence(
         h_mode = mojom::blink::ScrollbarMode::kAlwaysOff;
       }
 
-      auto overflow_y = GetLayoutBox()->StyleRef().OverflowY();
+      auto overflow_y = GetLayoutBox()->Style().OverflowY();
       if (overflow_y == EOverflow::kScroll) {
         v_mode = mojom::blink::ScrollbarMode::kAlwaysOn;
       } else if (overflow_y == EOverflow::kHidden ||
@@ -1787,7 +1800,7 @@ void PaintLayerScrollableArea::ComputeScrollbarExistence(
     // |overlay:scroll| behaves like |overlay:auto|.
     bool has_custom_scrollbar_style =
         ScrollbarStyleSource(*GetLayoutBox())
-            .StyleRef()
+            .Style()
             .HasCustomScrollbarStyle(GetElementForScrollStart());
     bool will_be_overlay = GetPageScrollbarTheme().UsesOverlayScrollbars() &&
                            !has_custom_scrollbar_style;
@@ -1916,20 +1929,17 @@ void PaintLayerScrollableArea::RemoveScrollbarsForReconstruction() {
 void PaintLayerScrollableArea::DidUpdateCullRect() {
   last_cull_rect_update_scroll_position_ = ScrollPosition();
 
-  if (RuntimeEnabledFeatures::ScrollingContentsCullRectOnScrollNodeEnabled()) {
-    auto& fragment = GetLayoutBox()->GetMutableForPainting().FirstFragment();
-    if (auto* properties = fragment.PaintProperties()) {
-      if (auto* scroll_node = properties->MutableScroll()) {
-        scroll_node->SetScrollingContentsCullRect(
-            fragment.GetContentsCullRect().Rect());
-        if (auto* compositor =
-                GetLayoutBox()->GetFrameView()->GetPaintArtifactCompositor()) {
-          if (compositor->DirectlyUpdateScrollingContentsCullRect(
-                  *scroll_node)) {
-            scroll_node->CompositorSimpleValuesUpdated();
-          } else {
-            compositor->SetNeedsUpdate();
-          }
+  auto& fragment = GetLayoutBox()->GetMutableForPainting().FirstFragment();
+  if (auto* properties = fragment.PaintProperties()) {
+    if (auto* scroll_node = properties->MutableScroll()) {
+      scroll_node->SetScrollingContentsCullRect(
+          fragment.GetContentsCullRect().Rect());
+      if (auto* compositor =
+              GetLayoutBox()->GetFrameView()->GetPaintArtifactCompositor()) {
+        if (compositor->DirectlyUpdateScrollingContentsCullRect(*scroll_node)) {
+          scroll_node->CompositorSimpleValuesUpdated();
+        } else {
+          compositor->SetNeedsUpdate();
         }
       }
     }
@@ -2007,7 +2017,7 @@ int PaintLayerScrollableArea::VerticalScrollbarWidth(
   if (!HasVerticalScrollbar())
     return 0;
   if (overlay_scrollbar_clip_behavior == kIgnoreOverlayScrollbarSize &&
-      GetLayoutBox()->StyleRef().OverflowY() == EOverflow::kOverlay) {
+      GetLayoutBox()->Style().OverflowY() == EOverflow::kOverlay) {
     return 0;
   }
   if ((overlay_scrollbar_clip_behavior == kIgnoreOverlayScrollbarSize ||
@@ -2023,7 +2033,7 @@ int PaintLayerScrollableArea::HorizontalScrollbarHeight(
   if (!HasHorizontalScrollbar())
     return 0;
   if (overlay_scrollbar_clip_behavior == kIgnoreOverlayScrollbarSize &&
-      GetLayoutBox()->StyleRef().OverflowX() == EOverflow::kOverlay) {
+      GetLayoutBox()->Style().OverflowX() == EOverflow::kOverlay) {
     return 0;
   }
   if ((overlay_scrollbar_clip_behavior == kIgnoreOverlayScrollbarSize ||
@@ -2043,7 +2053,7 @@ const cc::SnapContainerData* PaintLayerScrollableArea::GetSnapContainerData()
 
 void PaintLayerScrollableArea::SetSnapContainerData(
     std::optional<cc::SnapContainerData> data) {
-  EnsureRareData().snap_container_data_ = data;
+  EnsureRareData().snap_container_data_ = std::move(data);
 }
 
 bool PaintLayerScrollableArea::SetTargetSnapAreaElementIds(
@@ -2147,9 +2157,10 @@ bool PaintLayerScrollableArea::HasOverlayOverflowControls() const {
     return true;
   if (!HasScrollbar() && GetLayoutBox()->CanResize())
     return true;
-  if (GetLayoutBox()->StyleRef().OverflowX() == EOverflow::kOverlay ||
-      GetLayoutBox()->StyleRef().OverflowY() == EOverflow::kOverlay)
+  if (GetLayoutBox()->Style().OverflowX() == EOverflow::kOverlay ||
+      GetLayoutBox()->Style().OverflowY() == EOverflow::kOverlay) {
     return true;
+  }
   return false;
 }
 
@@ -2219,11 +2230,11 @@ void PaintLayerScrollableArea::UpdateScrollCornerStyle() {
   }
   const LayoutObject& style_source = ScrollbarStyleSource(*GetLayoutBox());
   bool uses_standard_scrollbar_style =
-      style_source.StyleRef().UsesStandardScrollbarStyle();
+      style_source.Style().UsesStandardScrollbarStyle();
   const ComputedStyle* corner =
       (GetLayoutBox()->IsScrollContainer() && !uses_standard_scrollbar_style)
-          ? style_source.GetUncachedPseudoElementStyle(StyleRequest(
-                kPseudoIdScrollbarCorner, &style_source.StyleRef()))
+          ? style_source.GetUncachedPseudoElementStyle(
+                StyleRequest(kPseudoIdScrollbarCorner, &style_source.Style()))
           : nullptr;
   if (corner) {
     if (!scroll_corner_) {
@@ -2308,24 +2319,13 @@ gfx::Rect PaintLayerScrollableArea::ScrollCornerAndResizerRect() const {
 bool PaintLayerScrollableArea::IsAbsolutePointInResizeControl(
     const gfx::Point& absolute_point,
     ResizerHitTestType resizer_hit_test_type) const {
-  if (GetLayoutBox()->StyleRef().Visibility() != EVisibility::kVisible ||
+  if (GetLayoutBox()->Style().Visibility() != EVisibility::kVisible ||
       !GetLayoutBox()->CanResize()) {
     return false;
   }
 
   gfx::Point local_point = ToRoundedPoint(
       GetLayoutBox()->AbsoluteToLocalPoint(PhysicalOffset(absolute_point)));
-  return ResizerCornerRect(resizer_hit_test_type).Contains(local_point);
-}
-
-bool PaintLayerScrollableArea::IsLocalPointInResizeControl(
-    const gfx::Point& local_point,
-    ResizerHitTestType resizer_hit_test_type) const {
-  if (GetLayoutBox()->StyleRef().Visibility() != EVisibility::kVisible ||
-      !GetLayoutBox()->CanResize()) {
-    return false;
-  }
-
   return ResizerCornerRect(resizer_hit_test_type).Contains(local_point);
 }
 
@@ -2348,7 +2348,7 @@ void PaintLayerScrollableArea::UpdateResizerStyle(
   const ComputedStyle* resizer =
       GetLayoutBox()->IsScrollContainer()
           ? style_source.GetUncachedPseudoElementStyle(
-                StyleRequest(kPseudoIdResizer, &style_source.StyleRef()))
+                StyleRequest(kPseudoIdResizer, &style_source.Style()))
           : nullptr;
   if (resizer) {
     if (!resizer_) {
@@ -2449,7 +2449,7 @@ void PaintLayerScrollableArea::Resize(
 
   Document& document = element->GetDocument();
 
-  float zoom_factor = GetLayoutBox()->StyleRef().EffectiveZoom();
+  float zoom_factor = GetLayoutBox()->Style().EffectiveZoom();
 
   PhysicalSize current_size = GetLayoutBox()->StitchedSize();
   current_size.Scale(1 / zoom_factor);
@@ -2478,11 +2478,11 @@ void PaintLayerScrollableArea::Resize(
   PhysicalSize difference(new_size - current_size);
 
   const bool is_box_sizing_border =
-      GetLayoutBox()->StyleRef().BoxSizing() == EBoxSizing::kBorderBox;
+      GetLayoutBox()->Style().BoxSizing() == EBoxSizing::kBorderBox;
   const PhysicalBoxStrut border_padding =
       GetLayoutBox()->BorderOutsets() + GetLayoutBox()->PaddingOutsets();
 
-  EResize resize = GetLayoutBox()->StyleRef().UsedResize();
+  EResize resize = GetLayoutBox()->Style().UsedResize();
   if (resize != EResize::kVertical && difference.width) {
     LayoutUnit base_width =
         GetLayoutBox()->StitchedSize().width -
@@ -2523,7 +2523,7 @@ PhysicalAxes PaintLayerScrollableArea::ScrollableAxes() const {
   }
 
   PhysicalAxes axes = kPhysicalAxesNone;
-  const auto& style = box->StyleRef();
+  const auto& style = box->Style();
 
   if (style.IsOverflowValueScrollableX()) {
     axes |= kPhysicalAxesHorizontal;
@@ -2586,9 +2586,8 @@ PhysicalRect PaintLayerScrollableArea::ScrollIntoView(
 
   mojom::blink::ScrollBehavior behavior =
       params->is_for_scroll_sequence
-          ? DetermineScrollBehavior(
-                params->behavior,
-                GetLayoutBox()->StyleRef().GetScrollBehavior())
+          ? DetermineScrollBehavior(params->behavior,
+                                    GetLayoutBox()->Style().GetScrollBehavior())
           : mojom::blink::ScrollBehavior::kInstant;
   SetScrollOffsetInternal(new_scroll_offset, params->type,
                           cc::ScrollSourceType::kAbsoluteScroll, behavior, true,
@@ -2645,10 +2644,9 @@ void PaintLayerScrollableArea::UpdateScrollableAreaSet() {
     frame_view->RemoveScrollAnchoringScrollableArea(this);
   }
 
-  // TODO(crbug.com/425353152): Should be able to scroll invisible scroll
-  // containers.
   bool is_visible =
-      GetLayoutBox()->StyleRef().Visibility() == EVisibility::kVisible;
+      RuntimeEnabledFeatures::ScrollVisibilityHiddenScrollersEnabled() ||
+      GetLayoutBox()->Style().Visibility() == EVisibility::kVisible;
   bool did_scroll_overflow = scrolls_overflow_;
   if (auto* layout_view = DynamicTo<LayoutView>(GetLayoutBox())) {
     mojom::blink::ScrollbarMode h_mode;
@@ -2666,15 +2664,15 @@ void PaintLayerScrollableArea::UpdateScrollableAreaSet() {
       is_visible;
 
   if (GetLayoutBox()->IsScrollContainer() && !scrolls_overflow_ &&
-      (GetLayoutBox()->StyleRef().OverscrollBehaviorX() !=
+      (GetLayoutBox()->Style().OverscrollBehaviorX() !=
            EOverscrollBehavior::kAuto ||
-       GetLayoutBox()->StyleRef().OverscrollBehaviorY() !=
+       GetLayoutBox()->Style().OverscrollBehaviorY() !=
            EOverscrollBehavior::kAuto)) {
     UseCounter::Count(
         GetLayoutBox()->GetDocument(),
         WebFeature::kOverscrollBehaviorOnNonScrollableScrollContainer);
-    if (GetLayoutBox()->StyleRef().OverflowX() == EOverflow::kHidden &&
-        GetLayoutBox()->StyleRef().OverflowY() == EOverflow::kHidden) {
+    if (GetLayoutBox()->Style().OverflowX() == EOverflow::kHidden &&
+        GetLayoutBox()->Style().OverflowY() == EOverflow::kHidden) {
       UseCounter::Count(GetLayoutBox()->GetDocument(),
                         WebFeature::kOverscrollBehaviorWithOverflowHidden);
     }
@@ -2854,7 +2852,7 @@ bool PaintLayerScrollableArea::ShouldSupplyScrollbarsForVisualViewport(
     return false;
   }
   if (ScrollbarStyleSource(*GetLayoutBox())
-          .StyleRef()
+          .Style()
           .HasCustomScrollbarStyle(GetElementForScrollStart())) {
     return false;
   }
@@ -2937,8 +2935,10 @@ void PaintLayerScrollableArea::ScrollbarManager::SetHasHorizontalScrollbar(
     }
   } else {
     h_bar_is_attached_ = 0;
-    if (!DelayScrollOffsetClampScope::ClampingIsDelayed())
+    if (!DelayScrollOffsetClampScope::ClampingIsDelayed(
+            CHECK_DEREF(ScrollableArea()))) {
       DestroyScrollbar(kHorizontalScrollbar);
+    }
   }
 }
 
@@ -2955,8 +2955,10 @@ void PaintLayerScrollableArea::ScrollbarManager::SetHasVerticalScrollbar(
     }
   } else {
     v_bar_is_attached_ = 0;
-    if (!DelayScrollOffsetClampScope::ClampingIsDelayed())
+    if (!DelayScrollOffsetClampScope::ClampingIsDelayed(
+            CHECK_DEREF(ScrollableArea()))) {
       DestroyScrollbar(kVerticalScrollbar);
+    }
   }
 }
 
@@ -2971,7 +2973,7 @@ Scrollbar* PaintLayerScrollableArea::ScrollbarManager::CreateScrollbar(
   if (style_source.GetNode() && style_source.GetNode()->IsElementNode()) {
     element = To<Element>(style_source.GetNode());
   }
-  if (style_source.StyleRef().HasCustomScrollbarStyle(element)) {
+  if (style_source.Style().HasCustomScrollbarStyle(element)) {
     DCHECK(element);
     scrollbar = MakeGarbageCollected<CustomScrollbar>(
         ScrollableArea(), orientation, &style_source);
@@ -3052,42 +3054,46 @@ PaintLayerScrollableArea::FreezeScrollbarsRootScope::
     scrollable_area_->ClearScrollbarRoot();
 }
 
-int PaintLayerScrollableArea::DelayScrollOffsetClampScope::count_ = 0;
-
 PaintLayerScrollableArea::DelayScrollOffsetClampScope::
-    DelayScrollOffsetClampScope() {
-  DCHECK(count_ > 0 || NeedsClampList().empty());
-  count_++;
+    DelayScrollOffsetClampScope(LocalFrameView& frame_view)
+    : frame_view_(&frame_view) {
+  frame_view.BeginDelayScrollOffsetClamp();
 }
 
 PaintLayerScrollableArea::DelayScrollOffsetClampScope::
     ~DelayScrollOffsetClampScope() {
-  if (--count_ == 0)
-    DelayScrollOffsetClampScope::ClampScrollableAreas();
+  // Clamping can resolve custom scrollbar style, which can synchronously lay
+  // out a document and run another DelayScrollOffsetClampScope. The list is
+  // taken out of the frame view before iterating, so such a scope starts with
+  // an empty one and cannot modify the list being iterated here.
+  for (PaintLayerScrollableArea* scrollable_area :
+       frame_view_->EndDelayScrollOffsetClamp()) {
+    scrollable_area->ClampScrollOffsetAfterOverflowChange();
+  }
+}
+
+LocalFrameView*
+PaintLayerScrollableArea::DelayScrollOffsetClampScope::FrameViewOf(
+    const PaintLayerScrollableArea& scrollable_area) {
+  // GetLayoutBox() is null after disposal.
+  CHECK(!scrollable_area.HasBeenDisposed());
+  return scrollable_area.GetLayoutBox()->GetFrameView();
+}
+
+bool PaintLayerScrollableArea::DelayScrollOffsetClampScope::ClampingIsDelayed(
+    const PaintLayerScrollableArea& scrollable_area) {
+  const LocalFrameView* frame_view = FrameViewOf(scrollable_area);
+  return frame_view && frame_view->IsScrollOffsetClampingDelayed();
 }
 
 void PaintLayerScrollableArea::DelayScrollOffsetClampScope::SetNeedsClamp(
     PaintLayerScrollableArea* scrollable_area) {
+  LocalFrameView* frame_view = FrameViewOf(CHECK_DEREF(scrollable_area));
+  CHECK(frame_view && frame_view->IsScrollOffsetClampingDelayed());
   if (!scrollable_area->NeedsScrollOffsetClamp()) {
     scrollable_area->SetNeedsScrollOffsetClamp(true);
-    NeedsClampList().push_back(scrollable_area);
+    frame_view->AddNeedsScrollOffsetClamp(*scrollable_area);
   }
-}
-
-void PaintLayerScrollableArea::DelayScrollOffsetClampScope::
-    ClampScrollableAreas() {
-  for (auto& scrollable_area : NeedsClampList())
-    scrollable_area->ClampScrollOffsetAfterOverflowChange();
-  NeedsClampList().clear();
-}
-
-HeapVector<Member<PaintLayerScrollableArea>>&
-PaintLayerScrollableArea::DelayScrollOffsetClampScope::NeedsClampList() {
-  using Holder =
-      DisallowNewWrapper<HeapVector<Member<PaintLayerScrollableArea>>>;
-  DEFINE_STATIC_LOCAL(Persistent<Holder>, needs_clamp_list,
-                      (MakeGarbageCollected<Holder>()));
-  return needs_clamp_list->Value();
 }
 
 ScrollbarTheme& PaintLayerScrollableArea::GetPageScrollbarTheme() const {
@@ -3266,7 +3272,7 @@ void PaintLayerScrollableArea::InvalidatePaintOfScrollControlsIfNeeded(
   if (context.subtree_flags & PaintInvalidatorContext::kSubtreeFullInvalidation)
     SetScrollControlsNeedFullPaintInvalidation();
 
-  auto new_used_pointer_events = GetLayoutBox()->StyleRef().UsedPointerEvents();
+  auto new_used_pointer_events = GetLayoutBox()->Style().UsedPointerEvents();
   bool force_invalidation_for_opaqueness =
       last_used_pointer_events_ != new_used_pointer_events;
   last_used_pointer_events_ = new_used_pointer_events;
@@ -3376,12 +3382,11 @@ CompositorElementId PaintLayerScrollableArea::GetScrollElementId() const {
 }
 
 gfx::Size PaintLayerScrollableArea::PixelSnappedBorderBoxSize() const {
-  // TODO(crbug.com/1020913): We use this method during
+  // TODO(crbug.com/40105990): We use this method during
   // PositionOverflowControls() even before the paint offset is updated.
   // This can be fixed only after we support subpixels in overflow control
   // geometry. For now we ensure correct pixel snapping of overflow controls by
   // calling PositionOverflowControls() again when paint offset is updated.
-  // TODO(crbug.com/962299): Only correct if the paint offset is correct.
   return PhysicalRect(GetLayoutBox()->FirstFragment().PaintOffset(),
                       GetLayoutBox()->StitchedSize())
       .PixelSnappedSize();
@@ -3447,6 +3452,11 @@ void PaintLayerScrollableArea::
 
   CreateAndSetSnappedQueryScrollSnapshotIfNeeded(new_target_ids);
 
+  // A short scroll that starts and ends between compositor commits can skip
+  // intermediate scrollsnapchanging updates. Ensure scrollsnapchanging targets
+  // and events catch up before dispatching scrollsnapchange.
+  UpdateScrollSnapChangingTargetsAndEnqueueScrollSnapChanging(new_target_ids);
+
   auto& rare_data = EnsureRareData();
   bool scrollsnapchange =
       !rare_data.scrollsnapchange_target_ids_ ||
@@ -3469,7 +3479,8 @@ void PaintLayerScrollableArea::
     UpdateScrollSnapChangingTargetsAndEnqueueScrollSnapChanging(
         const cc::TargetSnapAreaElementIds& new_target_ids) {
   if (!RuntimeEnabledFeatures::CSSScrollSnapChangingEventEnabled() &&
-      !RuntimeEnabledFeatures::OverscrollGesturesEnabled()) {
+      !RuntimeEnabledFeatures::OverscrollAreasEnabled(
+          GetLayoutBox()->GetDocument().GetExecutionContext())) {
     return;
   }
   const cc::SnapContainerData* container_data = GetSnapContainerData();
@@ -3517,7 +3528,7 @@ void PaintLayerScrollableArea::
       snap.target_element_ids);
 }
 
-Node* PaintLayerScrollableArea::GetSnapTargetAlongAxis(
+Element* PaintLayerScrollableArea::GetSnapTargetAlongAxis(
     cc::TargetSnapAreaElementIds ids,
     cc::SnapAxis axis) const {
   using cc::SnapAxis::kBlock;
@@ -3527,16 +3538,24 @@ Node* PaintLayerScrollableArea::GetSnapTargetAlongAxis(
   if (!GetLayoutBox()) {
     return nullptr;
   }
-  bool horiz = GetLayoutBox()->StyleRef().GetWritingDirection().IsHorizontal();
-  if (ids.y && (axis == kY || (axis == kBlock && horiz) ||
-                (axis == kInline && !horiz))) {
-    return DOMNodeIds::NodeForId(DOMNodeIdFromCompositorElementId(ids.y));
+  bool horiz = GetLayoutBox()->Style().GetWritingDirection().IsHorizontal();
+  cc::ElementId element_id;
+  if (axis == kY || (axis == kBlock && horiz) || (axis == kInline && !horiz)) {
+    element_id = ids.y;
+  } else if (axis == kX || (axis == kInline && horiz) ||
+             (axis == kBlock && !horiz)) {
+    element_id = ids.x;
   }
-  if (ids.x && (axis == kX || (axis == kInline && horiz) ||
-                (axis == kBlock && !horiz))) {
-    return DOMNodeIds::NodeForId(DOMNodeIdFromCompositorElementId(ids.x));
+  if (!element_id) {
+    return nullptr;
   }
-  return nullptr;
+  auto* element = DynamicTo<Element>(
+      DOMNodeIds::NodeForId(DOMNodeIdFromCompositorElementId(element_id)));
+  if (!element || !element->isConnected() ||
+      &element->GetDocument() != GetDocument()) {
+    return nullptr;
+  }
+  return element;
 }
 
 Node* PaintLayerScrollableArea::GetSnapEventTargetAlongAxis(
@@ -3551,11 +3570,14 @@ Node* PaintLayerScrollableArea::GetSnapEventTargetAlongAxis(
   if (!ids) {
     return nullptr;
   }
-  Node* node = GetSnapTargetAlongAxis(ids.value(), axis);
-  if (node && node->IsPseudoElement()) {
-    node = node->parentElement();
+  Element* element = GetSnapTargetAlongAxis(ids.value(), axis);
+  if (!element) {
+    return nullptr;
   }
-  return node;
+  if (PseudoElement* pseudo_element = DynamicTo<PseudoElement>(element)) {
+    element = &pseudo_element->UltimateOriginatingElement();
+  }
+  return &EventTargetNode()->GetTreeScope().Retarget(*element);
 }
 
 Element* PaintLayerScrollableArea::GetSnappedQueryTargetAlongAxis(
@@ -3564,7 +3586,7 @@ Element* PaintLayerScrollableArea::GetSnappedQueryTargetAlongAxis(
     std::optional<cc::TargetSnapAreaElementIds> ids =
         RareData()->snapped_query_target_ids_;
     if (ids) {
-      return DynamicTo<Element>(GetSnapTargetAlongAxis(ids.value(), axis));
+      return GetSnapTargetAlongAxis(ids.value(), axis);
     }
   }
   return nullptr;
@@ -3711,10 +3733,10 @@ void PaintLayerScrollableArea::EnqueueOverscrollChangingEventIfNeeded() {
            target_snap_areas.y != first_target.element_id;
   }();
 
-  if (was_overscrolling != RareData()->is_currently_overscrolling_) {
-    overscroll_element.SetNeedsStyleRecalc(
-        kLocalStyleChange,
-        StyleChangeReasonForTracing::Create(style_change_reason::kPseudoClass));
+  if (was_overscrolling != RareData()->is_currently_overscrolling_ &&
+      overscroll_container) {
+    overscroll_container->GetOverscrollAreaTracker()->UpdateOpenState(
+        overscroll_element);
   }
 
   GetLayoutBox()->GetDocument().EnqueueOverscrollEvent(

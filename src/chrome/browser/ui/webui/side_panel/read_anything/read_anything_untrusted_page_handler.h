@@ -5,11 +5,12 @@
 #ifndef CHROME_BROWSER_UI_WEBUI_SIDE_PANEL_READ_ANYTHING_READ_ANYTHING_UNTRUSTED_PAGE_HANDLER_H_
 #define CHROME_BROWSER_UI_WEBUI_SIDE_PANEL_READ_ANYTHING_READ_ANYTHING_UNTRUSTED_PAGE_HANDLER_H_
 
-#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
+#include "base/containers/flat_map.h"
 #include "base/containers/flat_set.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
@@ -17,17 +18,17 @@
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
 #include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "base/types/expected.h"
 #include "chrome/browser/ui/read_anything/read_anything_controller.h"
 #include "chrome/browser/ui/read_anything/read_anything_enums.h"
 #include "chrome/browser/ui/read_anything/read_anything_lifecycle_observer.h"
-#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/toolbar/pinned_toolbar/pinned_toolbar_actions_model.h"
+#include "chrome/browser/ui/webui/side_panel/read_anything/read_anything_translate_observer.h"
 #include "chrome/common/read_anything/distillation_evaluator.mojom.h"
 #include "chrome/common/read_anything/read_anything.mojom.h"
-#include "components/dom_distiller/core/task_tracker.h"
 #include "components/translate/core/browser/translate_client.h"
-#include "components/translate/core/browser/translate_driver.h"
+#include "components/web_distiller/core/task_tracker.h"
 #include "content/public/browser/tts_controller.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
@@ -35,6 +36,7 @@
 #include "mojo/public/cpp/bindings/remote.h"
 #include "ui/accessibility/ax_action_data.h"
 #include "ui/accessibility/ax_action_handler_registry.h"
+#include "ui/accessibility/ax_tree.h"
 #include "ui/accessibility/ax_updates_and_events.h"
 
 #if BUILDFLAG(IS_CHROMEOS)
@@ -53,6 +55,7 @@ class NavigationHandle;
 class ScopedAccessibilityMode;
 }
 
+class ReadAnythingIphController;
 class ReadAnythingUntrustedPageHandler;
 
 // LINT.IfChange(EngineInstallationState)
@@ -95,7 +98,8 @@ enum class ReadAnythingRendererRequestResult {
   kAllowed = 0,
   kNotObservedTree = 1,
   kDisallowedActionOnPageType = 2,
-  kMaxValue = kDisallowedActionOnPageType,
+  kDisallowedActionOnNode = 3,
+  kMaxValue = kDisallowedActionOnNode,
 };
 
 // LINT.ThenChange(/tools/metrics/histograms/metadata/accessibility/enums.xml:ReadAnythingRendererRequestResult)
@@ -127,15 +131,13 @@ class ReadAnythingWebContentsObserver : public content::WebContentsObserver {
   // content::WebContentsObserver:
   void AccessibilityEventReceived(
       const ui::AXUpdatesAndEvents& details) override;
-  void AccessibilityLocationChangesReceived(
-      const ui::AXTreeID& tree_id,
-      ui::AXLocationAndScrollUpdates& details) override;
   void PrimaryPageChanged(content::Page& page) override;
   void WebContentsDestroyed() override;
   void DidStopLoading() override;
   void DidUpdateAudioMutingState(bool muted) override;
   void DidFinishNavigation(
       content::NavigationHandle* navigation_handle) override;
+  void RenderFrameDeleted(content::RenderFrameHost* render_frame_host) override;
 
   // base::SafeRef used since the lifetime of ReadAnythingWebContentsObserver is
   // completely contained by page_handler_. See
@@ -166,8 +168,7 @@ class ReadAnythingUntrustedPageHandler :
     public ui::AXActionHandlerObserver,
     public read_anything::mojom::UntrustedPageHandler,
     public ReadAnythingLifecycleObserver,
-    public PinnedToolbarActionsModel::Observer,
-    public translate::TranslateDriver::LanguageDetectionObserver {
+    public PinnedToolbarActionsModel::Observer {
 
  public:
   ReadAnythingUntrustedPageHandler(
@@ -188,16 +189,19 @@ class ReadAnythingUntrustedPageHandler :
       const ReadAnythingUntrustedPageHandler&) = delete;
   ~ReadAnythingUntrustedPageHandler() override;
 
-  const std::optional<std::string>& dom_distiller_title() const {
-    return dom_distiller_title_;
+  const std::optional<std::string>& readability_title() const {
+    return readability_title_;
   }
-  const std::optional<std::string>& dom_distiller_content() const {
-    return dom_distiller_content_;
+  const std::optional<std::string>& readability_content() const {
+    return readability_content_;
   }
+
+  base::TimeTicks readability_distillation_tree_change_start_time() const {
+    return readability_distillation_tree_change_start_time_;
+  }
+
   bool ack_timed_out_for_testing() const { return ack_timed_out_for_testing_; }
 
-  static const int kMaxWordsDistilled = 25000;
-  static const int kWordsDistilledBuckets = 100;
   static const int kMaxNodesForDistillationQualityEvaluation = 5000;
   static constexpr base::TimeDelta kReadingModeHiddenAckTimeout =
       base::Seconds(2);
@@ -212,23 +216,23 @@ class ReadAnythingUntrustedPageHandler :
       base::Seconds(2);
 
   void AccessibilityEventReceived(const ui::AXUpdatesAndEvents& details);
-  void AccessibilityLocationChangesReceived(
-      const ui::AXTreeID& tree_id,
-      ui::AXLocationAndScrollUpdates& details);
   void PrimaryPageChanged();
   void DidStopLoading();
   void DidUpdateAudioMutingState(bool muted);
   void WebContentsDestroyed();
   void DidFinishNavigation(content::NavigationHandle* navigation_handle);
+  void RenderFrameDeleted(content::RenderFrameHost* render_frame_host);
   void OnActiveAXTreeIDChanged();
-  bool CheckForPdfContentAfterLoad();
+  // Sends the PDF content frame's tree if it now exists. Returns whether the
+  // frame has been found.
+  bool CheckForPdfContentFrame();
 
   // read_anything::mojom::UntrustedPageHandler:
-  void GetPresentationState() override;
   void OnVoiceChange(const std::string& voice,
                      const std::string& lang) override;
   void OnLanguagePrefChange(const std::string& lang, bool enabled) override;
   void OnReadAloudAudioStateChange(bool playing) override;
+  void OnAiPlaybackStateChanged(bool enabled) override;
   void OnSpeechRateChange(double rate) override;
   void OnImageDataRequested(const ui::AXTreeID& target_tree_id,
                             ui::AXNodeID target_node_id) override;
@@ -240,6 +244,7 @@ class ReadAnythingUntrustedPageHandler :
   void OnFontSizeChange(double font_size) override;
   void OnLinksEnabledChanged(bool enabled) override;
   void OnTranslationRequested() override;
+  void OnSendFeedback() override;
   void OnImagesEnabledChanged(bool enabled) override;
   void OnColorChange(read_anything::mojom::Colors color) override;
   void OnHighlightGranularityChanged(
@@ -261,7 +266,9 @@ class ReadAnythingUntrustedPageHandler :
   void OnDistillationStateChanged(
       read_anything::mojom::ReadAnythingDistillationState new_state) override;
   void OnSpeechEngineStalled() override;
-  void RequestReadabilityDistillation() override;
+  void RequestReadabilityDistillation(
+      read_anything::mojom::ReadabilityDistillationReason reason,
+      RequestReadabilityDistillationCallback callback) override;
 
   // PinnedToolbarModel::Observer
   void OnActionsChanged() override;
@@ -270,18 +277,12 @@ class ReadAnythingUntrustedPageHandler :
   // of read anything immersive
   void MaybeUpdateImmersivePinStatus();
 
-  // TranslateDriver::LanguageDetectionObserver:
-  void OnLanguageDetermined(
-      const translate::LanguageDetectionDetails& details) override;
-  void OnTranslateDriverDestroyed(translate::TranslateDriver* driver) override;
-
   // ReadAnythingLifecycleObserver:
   void OnDestroyed() override;
   void Activate(
       bool active,
       ReadAnythingOpenTrigger open_trigger,
       std::optional<base::TimeDelta> completed_session_duration) override;
-  void OnReadingModePresenterChanged() override;
 
   void OnTabWillDetach(tabs::TabInterface* tab,
                        tabs::TabInterface::DetachReason reason);
@@ -296,6 +297,11 @@ class ReadAnythingUntrustedPageHandler :
 #endif
 
   void RecordListenToThisPagePlaybackMetricForTesting(bool successful_playback);
+
+  bool IsAllowedLinkNodeForTesting(const ui::AXTreeID& tree_id,
+                                   ui::AXNodeID node_id) const {
+    return IsAllowedLinkNode(tree_id, node_id);
+  }
 
  protected:
   void OnImageDataDownloaded(const ui::AXTreeID& target_tree_id,
@@ -354,6 +360,23 @@ class ReadAnythingUntrustedPageHandler :
   // if the page is HTTP/HTTPS or a PDF.
   bool AreActionsAllowedInTree(const ui::AXTreeID& tree_id) const;
 
+  // Returns whether a renderer request (e.g. a link click or image download)
+  // targeting `tree_id` may be acted on, i.e. the tree is observed, actions
+  // are allowed in it, and if `link_node_id` is set, it is a known clickable
+  // link node. Records the result to `histogram_name`. `request_name` describes
+  // the request in logs.
+  bool CheckAndRecordRendererRequestAllowed(
+      const ui::AXTreeID& tree_id,
+      std::string_view histogram_name,
+      std::string_view request_name,
+      std::optional<ui::AXNodeID> link_node_id = std::nullopt) const;
+
+  // Applies `details` to the copy of its tree in `observed_trees_`, so
+  // OnLinkClicked() only clicks nodes that are currently links.
+  void UpdateObservedTree(const ui::AXUpdatesAndEvents& details);
+  bool IsAllowedLinkNode(const ui::AXTreeID& tree_id,
+                         ui::AXNodeID node_id) const;
+
   // ui::AXActionHandlerObserver:
   void TreeRemoved(ui::AXTreeID ax_tree_id) override;
 
@@ -371,8 +394,9 @@ class ReadAnythingUntrustedPageHandler :
                          ui::AXNodeID anchor_node_id,
                          int anchor_offset,
                          ui::AXNodeID focus_node_id,
-                         int focus_offset) override;
-  void OnCollapseSelection() override;
+                         int focus_offset,
+                         OnSelectionChangeCallback callback) override;
+  void OnCollapseSelection(OnCollapseSelectionCallback callback) override;
 
   void SetDefaultLanguageCode(const std::string& code);
 
@@ -380,10 +404,23 @@ class ReadAnythingUntrustedPageHandler :
   // be determined.
   void SetLanguageCode(const std::string& code);
 
+  // Sends whether the tab is currently translated to the page.
+  void SendTranslationState(bool is_translated);
+
+  // Triggers the tab's pending PDF translation, if any. A PDF translation
+  // requested while Reading Mode was closed stays pending on the tab's
+  // ContentTranslateDriver until Reading Mode has distilled the PDF's content,
+  // so that the translation applies to the content it displays. It stays
+  // pending until it's triggered, Reading Mode is closed, or the page changes.
+  void MaybeTriggerPendingPdfTranslation();
+
+  // Tells the page that a translation of the tab failed. Only sent when
+  // translate::kEnableTranslatePdf is enabled.
+  void SendTranslationFailed();
+
   void SetUpPdfObserver();
   void CheckIfActiveAXTreeChangedToPdf();
 
-  void OnGetPresentationState();
   ReadAnythingController* GetReadAnythingController();
 
   // Called when reading_mode_hidden_ack_timer_ times out without hearing back
@@ -401,7 +438,8 @@ class ReadAnythingUntrustedPageHandler :
   // Restores settings from preferences.
   void RestoreSettingsFromPrefs();
 
-  void PerformActionInTargetTree(const ui::AXActionData& data);
+  // Returns false if the target tree has no action handler.
+  bool PerformActionInTargetTree(const ui::AXActionData& data);
 
   bool AreInnerContentsPdfContent(
       std::vector<content::WebContents*> inner_contents);
@@ -424,17 +462,29 @@ class ReadAnythingUntrustedPageHandler :
       bool is_available);
 
   // Called if IsReadAnythingWithReadabilityEnabled is enabled. Triggers
-  // DomDistiller Distillation for the current page.
-  void RequestDomDistillerDistillation(content::WebContents* contents);
+  // Readability distillation for the current page if eligible. Returns true if
+  // distillation was successfully started.
+  bool MaybeStartReadabilityDistillation(content::WebContents* contents);
+
+  // Resets the state of the current readability distillation: resolves an
+  // outstanding RequestReadabilityDistillation callback with kCancelled and
+  // empty strings, cancels the in-flight Readability distillation, if any, and
+  // clears the cached article and its timing state.
+  void ResetReadabilityState();
 
   // Called if IsReadAnythingWithReadabilityEnabled is enabled. Records
   // the current url scheme in ReadAnything.DistillationScheme.
   void RecordDistillationSchemeHistogram(const GURL& url) const;
 
-  // Called by the DomDistillerDelegate with the result of a DomDistiller
-  // distillation.
+  // Called by the ReadabilityDistillerDelegate with the result of a
+  // Readability distillation.
   void ProcessDistilledArticle(
-      const dom_distiller::DistilledArticleProto* article_proto);
+      const web_distiller::DistilledArticleProto* article_proto);
+
+  // Tells the page that Readability distillation produced no content, so it
+  // can update from showing loading to showing no content. No-op when
+  // IsReadAnythingDistillerRefactorEnabled is enabled.
+  void MaybeSendEmptyReadabilityContent();
 
   void EvaluateDistillationQuality(const std::string& distilled_html);
   void OnQualityMetricsEvaluated(
@@ -455,6 +505,9 @@ class ReadAnythingUntrustedPageHandler :
   const raw_ptr<content::WebUI> web_ui_;
   raw_ptr<tabs::TabInterface> tab_;
 
+  // Shows and closes Reading Mode's IPH.
+  std::unique_ptr<ReadAnythingIphController> iph_controller_;
+
   std::unique_ptr<ReadAnythingWebContentsObserver> main_observer_;
 
   // This observer is used when the current page is a pdf. It observes a child
@@ -462,25 +515,30 @@ class ReadAnythingUntrustedPageHandler :
   // contained.
   std::unique_ptr<ReadAnythingWebContentsObserver> pdf_observer_;
 
-  // Private implementation for dom_distiller::ViewRequestDelegate, not part of
+  // Private implementation for web_distiller::ViewRequestDelegate, not part of
   // the public API.
-  class DomDistillerDelegate;
-  std::unique_ptr<DomDistillerDelegate> distiller_delegate_;
+  class ReadabilityDistillerDelegate;
+  std::unique_ptr<ReadabilityDistillerDelegate> distiller_delegate_;
 
-  const mojo::Receiver<read_anything::mojom::UntrustedPageHandler> receiver_;
+  mojo::Receiver<read_anything::mojom::UntrustedPageHandler> receiver_;
   const mojo::Remote<read_anything::mojom::UntrustedPage> page_;
 
+  // The trigger used the last time Reading Mode was shown. Intentionally not
+  // reset when Reading Mode is hidden, so that a distillation result arriving
+  // after the UI is closed is still attributed to the right entry point.
+  // OnDistillationStatus() resets it to kUnknown after logging the omnibox
+  // distillation metrics, so they are only recorded once per omnibox open.
   ReadAnythingOpenTrigger last_open_trigger_ =
       ReadAnythingOpenTrigger::kUnknown;
 
-  // Whether the Read Anything feature is currently active. The feature is
-  // active when it is currently shown in the Side Panel.
-  bool active_ = true;
   // Whether the tab is going to detach soon.
   bool tab_will_detach_ = false;
 
   // The current language being used in the app.
   std::string current_language_code_ = "en-US";
+  // The translation state last sent to the page, or nullopt if none has been
+  // sent yet.
+  std::optional<bool> last_sent_is_translated_;
   const bool use_screen_ai_service_;
 
 #if BUILDFLAG(IS_CHROMEOS)
@@ -502,16 +560,17 @@ class ReadAnythingUntrustedPageHandler :
   // frame has loaded. This allows the page handler to trigger distillation if
   // the page would now be recognized as a pdf after it finishes loading.
   bool is_pdf_with_frame_ = false;
-  // When the current distilled page is recognized as a pdf, the pdf frame
-  // itself has not necessarily loaded in yet, so wait for that frame before
-  // notifying of the new tree using the info from the pdf frame itself.
-  bool is_waiting_for_pdf_frame_ = false;
 
   // IDs of trees whose data has been sent to `page_`, either through
   // AccessibilityEventReceived or OnActiveAXTreeIDChanged. Used to forward
   // only removals of those trees, because AXActionHandlerRegistry reports tree
   // removals for every tree in the browser.
   base::flat_set<ui::AXTreeID> forwarded_tree_ids_;
+
+  // Copies of forwarded accessibility trees, used to check that link clicks
+  // target a current link node. A tree is dropped when it is removed or an
+  // update fails to apply.
+  base::flat_map<ui::AXTreeID, std::unique_ptr<ui::AXTree>> observed_trees_;
 
   // Subscription for tab discard events.
   base::CallbackListSubscription tab_discard_subscription_;
@@ -530,11 +589,8 @@ class ReadAnythingUntrustedPageHandler :
 
   base::ScopedClosureRunner audible_closure_;
 
-  // Observes LanguageDetectionObserver, which notifies us when the language of
-  // the contents of the current page has been determined.
-  base::ScopedObservation<translate::TranslateDriver,
-                          translate::TranslateDriver::LanguageDetectionObserver>
-      translate_observation_{this};
+  // Observes the page's language and translation state.
+  ReadAnythingTranslateObserver translate_observer_;
 
   // Timer used for checking for pdf contents after the page has loaded.
   // Otherwise, it may incorrectly return that the page is not a pdf if
@@ -550,14 +606,15 @@ class ReadAnythingUntrustedPageHandler :
   ListenToThisPagePlaybackMetricState listen_to_this_page_playback_state_ =
       ListenToThisPagePlaybackMetricState::kInactive;
 
-  // Hold DOM distiller distillation results.
-  std::optional<std::string> dom_distiller_title_;
-  std::optional<std::string> dom_distiller_content_;
+  // Holds Readability distillation results.
+  std::optional<std::string> readability_title_;
+  std::optional<std::string> readability_content_;
 
   // Tracks the start time of a readability distillation triggered by an active
   // accessibility tree ID change. This is used to measure readability
-  // distilation latency from a tree change event and is null for SPA or manual
-  // redistillations.
+  // distillation latency from a tree change event. It is preserved across a
+  // renderer request with reason kTreeChanged and cleared for kRedistill
+  // (e.g. SPA) requests.
   base::TimeTicks readability_distillation_tree_change_start_time_;
 
   mojo::Remote<reading_mode::mojom::DistillationEvaluator>
@@ -565,6 +622,11 @@ class ReadAnythingUntrustedPageHandler :
 
   read_anything::mojom::ReadAnythingDistillationState distillation_state_ =
       read_anything::mojom::ReadAnythingDistillationState::kUndefined;
+
+  // Stores the active callback for a RequestReadabilityDistillation request.
+  // Always wrapped with mojo::WrapCallbackWithDefaultInvokeIfNotRun to ensure
+  // automatic default invocation on overwrite, early return, or destruction.
+  RequestReadabilityDistillationCallback readability_callback_;
 
   base::WeakPtrFactory<ReadAnythingUntrustedPageHandler> weak_factory_{this};
 };

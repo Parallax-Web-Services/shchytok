@@ -6,7 +6,7 @@
 
 #include "ash/constants/generative_ai_country_restrictions.h"
 #include "base/check_deref.h"
-#include "base/i18n/legacy_language_tag_helpers.h"
+#include "base/i18n/language_tag.h"
 #include "base/memory/raw_ref.h"
 #include "base/task/single_thread_task_runner.h"
 #include "chrome/browser/ash/app_restore/full_restore_app_launch_handler.h"
@@ -16,7 +16,6 @@
 #include "chrome/browser/ui/ash/desks/desks_templates_app_launch_handler.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
-#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/webui/ash/scanner_feedback_dialog/scanner_feedback_dialog.h"
 #include "chromeos/ash/components/browser_context_helper/browser_context_helper.h"
 #include "chromeos/ash/components/browser_delegate/browser_controller.h"
@@ -26,9 +25,9 @@
 #include "components/app_constants/constants.h"
 #include "components/app_restore/restore_data.h"
 #include "components/application_locale_storage/application_locale_storage.h"
+#include "components/session_manager/core/session.h"
+#include "components/session_manager/core/session_manager.h"
 #include "components/tabs/public/tab_interface.h"
-#include "components/user_manager/user.h"
-#include "components/user_manager/user_manager.h"
 #include "components/variations/service/variations_service.h"
 #include "content/public/browser/web_contents.h"
 #include "ui/base/l10n/l10n_util.h"
@@ -124,12 +123,15 @@ std::unique_ptr<app_restore::RestoreData> CoralGroupToRestoreData(
 }
 
 content::BrowserContext* GetActiveUserBrowserContext() {
-  const auto* active_user = user_manager::UserManager::Get()->GetActiveUser();
-  if (!active_user) {
+  // TODO(crbug.com/278643115): Take the account_id from the callers.
+  const auto* active_session =
+      session_manager::SessionManager::Get()->GetActiveSession();
+  if (!active_session) {
     return nullptr;
   }
 
-  return ash::BrowserContextHelper::Get()->GetBrowserContextByUser(active_user);
+  return ash::BrowserContextHelper::Get()->GetBrowserContextByAccountId(
+      active_session->account_id());
 }
 
 // Gets profile from the active user.
@@ -178,7 +180,8 @@ ash::BrowserDelegate* FindTabOnDeskAtIndex(const GURL& url,
 
         int idx = 0;
         for (tabs::TabInterface* tab : browser.GetTabIterator()) {
-          if (tab->GetContents()->GetVisibleURL() == url) {
+          // Must be consistent with the URL reported by TabClusterUIClient.
+          if (tab->GetContents()->GetLastCommittedURL() == url) {
             out_tab_index = idx;
             found_browser = &browser;
             break;
@@ -279,6 +282,5 @@ bool CoralDelegateImpl::GetGenAILocationAvailability() {
 }
 
 std::string CoralDelegateImpl::GetSystemLanguage() {
-  return base::i18n::GetLanguageSubtagUsingLanguageTag(
-      application_locale_storage_->Get());
+  return std::string(application_locale_storage_->GetTag().language_subtag());
 }

@@ -42,8 +42,8 @@
 #include "media/base/win/mf_feature_checks.h"
 #endif  // BUILDFLAG(IS_WIN)
 
-static const double kDefaultPlaybackRate = 0.0;
-static const float kDefaultVolume = 1.0f;
+static constexpr double kDefaultPlaybackRate = 0.0;
+static constexpr float kDefaultVolume = 1.0f;
 
 namespace media {
 
@@ -912,6 +912,10 @@ void PipelineImpl::RendererWrapper::OnDemuxerCompletedTrackChange(
     // This can happen if the pipeline has been suspended.
     std::move(change_completed_cb).Run();
     return;
+  }
+
+  if (stream) {
+    renderer_ended_ = false;
   }
 
   shared_state_.media().renderer->OnTracksChanged(

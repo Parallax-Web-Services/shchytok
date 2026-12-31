@@ -10,13 +10,12 @@ import type {CrRadioButtonElement} from '//resources/cr_elements/cr_radio_button
 import type {CrRadioGroupElement} from '//resources/cr_elements/cr_radio_group/cr_radio_group.js';
 import {loadTimeData} from '//resources/js/load_time_data.js';
 import type {VoiceSelectionDialogElement} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
-import {AudioBrowserProxyImpl, getVoiceNatureNaming, ReadAloudSettingsChange, spinnerDebounceTimeout, stringToHtmlTestId, ToolbarEvent, VoiceClientSideStatusCode, VoiceNotificationManager} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
+import {getVoiceNatureNaming, spinnerDebounceTimeout, stringToHtmlTestId, ToolbarEvent, VoiceClientSideStatusCode, VoiceNotificationManager} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
 import {assertEquals, assertFalse, assertTrue} from 'chrome-untrusted://webui-test/chai_assert.js';
 import {MockTimer} from 'chrome-untrusted://webui-test/mock_timer.js';
 import {eventToPromise, microtasksFinished} from 'chrome-untrusted://webui-test/test_util.js';
 
 import {createSpeechSynthesisVoice, setupTestEnvironment} from './common.js';
-import type {TestAudioBrowserProxy} from './test_audio_browser_proxy.js';
 import type {TestMetricsBrowserProxy} from './test_metrics_browser_proxy.js';
 
 suite('VoiceSelectionDialog', () => {
@@ -55,6 +54,13 @@ suite('VoiceSelectionDialog', () => {
         `cr-radio-button[data-test-id="${stringToHtmlTestId(voice.name)}"]`)!;
   }
 
+  function getPreviewButtonForVoice(voice: SpeechSynthesisVoice):
+      CrIconButtonElement {
+    const radioButton = getDropdownItemForVoice(voice);
+    return radioButton.closest('.voice-row')!
+        .querySelector<CrIconButtonElement>('#preview-icon')!;
+  }
+
   function getRadioGroup(): CrRadioGroupElement {
     return dialog.$.voiceSelectionDialog.querySelector<CrRadioGroupElement>(
         '#voiceRadioGroup')!;
@@ -74,9 +80,7 @@ suite('VoiceSelectionDialog', () => {
     const result = setupTestEnvironment();
     metrics = result.metrics;
 
-    const audioBrowserProxy =
-        AudioBrowserProxyImpl.getInstance() as TestAudioBrowserProxy;
-    audioBrowserProxy.localeToDisplayName = {
+    result.audioBrowserProxy.localeToDisplayName = {
       'it': 'Italian',
       'it-it': 'Italian',
       'en-us': 'English (United States)',
@@ -172,13 +176,8 @@ suite('VoiceSelectionDialog', () => {
       async () => {
         await drawDialog();
 
-        const selectedItem = getDropdownItemForVoice(googleNaturalVoice);
-        const unselectedItem = getDropdownItemForVoice(googleStandardVoice);
-
-        const selectedPreview =
-            selectedItem.querySelector<CrIconButtonElement>('#preview-icon')!;
-        const unselectedPreview =
-            unselectedItem.querySelector<CrIconButtonElement>('#preview-icon')!;
+        const selectedPreview = getPreviewButtonForVoice(googleNaturalVoice);
+        const unselectedPreview = getPreviewButtonForVoice(googleStandardVoice);
 
         assertEquals('0', selectedPreview.getAttribute('tabindex'));
         assertEquals('-1', unselectedPreview.getAttribute('tabindex'));
@@ -310,8 +309,7 @@ suite('VoiceSelectionDialog', () => {
     await drawDialog();
 
     const standardVoiceItem = getDropdownItemForVoice(googleStandardVoice);
-    const previewBtn =
-        standardVoiceItem.querySelector<CrIconButtonElement>('#preview-icon')!;
+    const previewBtn = getPreviewButtonForVoice(googleStandardVoice);
 
     previewBtn.click();
     await microtasksFinished();
@@ -337,15 +335,11 @@ suite('VoiceSelectionDialog', () => {
             createSpeechSynthesisVoice({name: 'Missing Voice', lang: 'fr-FR'});
         await drawDialog();
 
-        const naturalItem = getDropdownItemForVoice(googleNaturalVoice);
-        const standardItem = getDropdownItemForVoice(googleStandardVoice);
-        const naturalPreview =
-            naturalItem.querySelector<CrIconButtonElement>('#preview-icon')!;
+        const naturalPreview = getPreviewButtonForVoice(googleNaturalVoice);
 
         assertEquals('0', naturalPreview.getAttribute('tabindex'));
 
-        const standardPreview =
-            standardItem.querySelector<CrIconButtonElement>('#preview-icon')!;
+        const standardPreview = getPreviewButtonForVoice(googleStandardVoice);
 
         assertEquals('-1', standardPreview.getAttribute('tabindex'));
       });
@@ -386,9 +380,7 @@ suite('VoiceSelectionDialog', () => {
         const playPreviewPromise = eventToPromise<
             CustomEvent<{previewVoice: SpeechSynthesisVoice | null}>>(
             ToolbarEvent.PLAY_PREVIEW, dialog);
-        const standardItem = getDropdownItemForVoice(googleStandardVoice);
-        const previewBtn =
-            standardItem.querySelector<CrIconButtonElement>('#preview-icon')!;
+        const previewBtn = getPreviewButtonForVoice(googleStandardVoice);
         const mockTimer = new MockTimer();
         mockTimer.install();
         previewBtn.click();
@@ -400,8 +392,7 @@ suite('VoiceSelectionDialog', () => {
         mockTimer.uninstall();
         await microtasksFinished();
 
-        const updatedPreviewBtn =
-            standardItem.querySelector<CrIconButtonElement>('#preview-icon')!;
+        const updatedPreviewBtn = getPreviewButtonForVoice(googleStandardVoice);
 
         assertEquals(
             'read-anything-20:stop-circle', updatedPreviewBtn.ironIcon);
@@ -419,9 +410,7 @@ suite('VoiceSelectionDialog', () => {
           playPreviewPayloads.push(e.detail.previewVoice);
         });
 
-        const standardItem = getDropdownItemForVoice(googleStandardVoice);
-        const previewBtn =
-            standardItem.querySelector<CrIconButtonElement>('#preview-icon')!;
+        const previewBtn = getPreviewButtonForVoice(googleStandardVoice);
 
         const mockTimer = new MockTimer();
         mockTimer.install();
@@ -449,9 +438,7 @@ suite('VoiceSelectionDialog', () => {
   test('closing dialog stops active preview', async () => {
     await drawDialog();
 
-    const standardItem = getDropdownItemForVoice(googleStandardVoice);
-    const previewBtn =
-        standardItem.querySelector<CrIconButtonElement>('#preview-icon')!;
+    const previewBtn = getPreviewButtonForVoice(googleStandardVoice);
 
     const mockTimer = new MockTimer();
     mockTimer.install();
@@ -468,24 +455,6 @@ suite('VoiceSelectionDialog', () => {
     const event = await stopPreviewPromise;
 
     assertEquals(null, event.detail.previewVoice);
-  });
-
-  test('clicking Save logs UMA speech settings change metric', async () => {
-    await drawDialog();
-
-    const standardVoiceItem = getDropdownItemForVoice(googleStandardVoice);
-    standardVoiceItem.click();
-    await microtasksFinished();
-
-    const saveBtn =
-        dialog.$.voiceSelectionDialog.querySelector<CrButtonElement>(
-            '#saveButton')!;
-    saveBtn.click();
-    await microtasksFinished();
-
-    assertEquals(
-        ReadAloudSettingsChange.VOICE_NAME_CHANGE,
-        await metrics.whenCalled('recordSpeechSettingsChange'));
   });
 
   test(
@@ -653,8 +622,66 @@ suite('VoiceSelectionDialog', () => {
 
     // The display name is the nature name; the identity is not.
     assertEquals(mappedVoice.name, event.detail.selectedVoice.name);
-    assertEquals(
-        ReadAloudSettingsChange.VOICE_NAME_CHANGE,
-        await metrics.whenCalled('recordSpeechSettingsChange'));
   });
+
+  test('Tab on Save button wraps focus to active preview button', async () => {
+    await drawDialog();
+    const saveButton =
+        dialog.$.voiceSelectionDialog.querySelector<CrButtonElement>(
+            '#saveButton')!;
+    const activePreview = getPreviewButtonForVoice(googleNaturalVoice);
+
+    saveButton.focus();
+    assertEquals(saveButton, dialog.shadowRoot.activeElement);
+
+    const tabEvent = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    });
+    saveButton.dispatchEvent(tabEvent);
+
+    assertTrue(tabEvent.defaultPrevented);
+    assertEquals(activePreview, dialog.shadowRoot.activeElement);
+  });
+
+  test(
+      'Shift+Tab on active preview button wraps focus to Save button',
+      async () => {
+        await drawDialog();
+        const saveButton =
+            dialog.$.voiceSelectionDialog.querySelector<CrButtonElement>(
+                '#saveButton')!;
+        const activePreview = getPreviewButtonForVoice(googleNaturalVoice);
+
+        assertEquals(
+            dialog.$.voiceSelectionDialog, dialog.shadowRoot.activeElement);
+        const initialShiftTab = new KeyboardEvent('keydown', {
+          key: 'Tab',
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+        });
+        dialog.$.voiceSelectionDialog.dispatchEvent(initialShiftTab);
+
+        assertTrue(initialShiftTab.defaultPrevented);
+        assertEquals(saveButton, dialog.shadowRoot.activeElement);
+
+        activePreview.focus();
+        assertEquals(activePreview, dialog.shadowRoot.activeElement);
+
+        const previewShiftTab = new KeyboardEvent('keydown', {
+          key: 'Tab',
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+        });
+        activePreview.dispatchEvent(previewShiftTab);
+
+        assertTrue(previewShiftTab.defaultPrevented);
+        assertEquals(saveButton, dialog.shadowRoot.activeElement);
+      });
 });

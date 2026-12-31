@@ -5,6 +5,7 @@
 #ifndef COMPONENTS_BROWSER_ACTUATOR_INTERNAL_TRANSPORT_UPSTREAM_MESSAGE_CLIENT_UPSTREAM_MESSAGE_CLIENT_H_
 #define COMPONENTS_BROWSER_ACTUATOR_INTERNAL_TRANSPORT_UPSTREAM_MESSAGE_CLIENT_UPSTREAM_MESSAGE_CLIENT_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -16,8 +17,8 @@
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/sequence_checker.h"
-#include "components/browser_actuator/internal/metrics_utils.h"
-#include "components/browser_actuator/public/common.h"
+#include "components/browser_actuator/internal/transport/metrics_utils.h"
+#include "components/browser_actuator/public/transport/common.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "third_party/protobuf/src/google/protobuf/message_lite.h"
 #include "url/gurl.h"
@@ -36,6 +37,10 @@ struct EndpointResponse;
 }  // namespace endpoint_fetcher
 
 namespace browser_actuator {
+class ActuatorUpstreamMessage;
+}  // namespace browser_actuator
+
+namespace browser_actuator::transport {
 
 // Encapsulates the network logic to send upstream actuator messages to
 // OnePlatform via standard HTTPS POST requests (EndpointFetcher).
@@ -54,14 +59,24 @@ class UpstreamMessageClient {
   UpstreamMessageClient(const UpstreamMessageClient&) = delete;
   UpstreamMessageClient& operator=(const UpstreamMessageClient&) = delete;
 
-  // Sends an upstream message payload to the server.
-  virtual void SendUpstreamMessage(
+  // Assembles an `ActuatorUpstreamMessage` envelope for `message`, initiates
+  // the HTTPS POST to the server, and returns the assembled envelope. If the
+  // request is rejected before network dispatch (e.g. untrustworthy endpoint or
+  // pending-request cap reached), `callback` is invoked asynchronously with
+  // `(false, -1)` and the assembled envelope is still returned.
+  virtual ActuatorUpstreamMessage SendUpstreamMessage(
       std::string_view session_id,
       int64_t client_sequence_number,
       std::optional<int64_t> responding_to_sequence_number,
       PayloadType payload_type,
       const google::protobuf::MessageLite& message,
       SendCompleteCallback callback);
+
+  // Cancels all in-flight upstream requests without invoking their completion
+  // callbacks. Used when the primary account signs out or changes.
+  void CancelPendingRequests();
+
+  size_t GetPendingRequestsCountForTesting() const;
 
  private:
   void OnMessageSent(
@@ -84,6 +99,6 @@ class UpstreamMessageClient {
   base::WeakPtrFactory<UpstreamMessageClient> weak_ptr_factory_{this};
 };
 
-}  // namespace browser_actuator
+}  // namespace browser_actuator::transport
 
 #endif  // COMPONENTS_BROWSER_ACTUATOR_INTERNAL_TRANSPORT_UPSTREAM_MESSAGE_CLIENT_UPSTREAM_MESSAGE_CLIENT_H_

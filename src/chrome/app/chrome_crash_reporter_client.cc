@@ -4,13 +4,18 @@
 
 #include "chrome/app/chrome_crash_reporter_client.h"
 
+#include <stdint.h>
+
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "base/command_line.h"
+#include "base/containers/span.h"
 #include "base/environment.h"
 #include "base/files/file_path.h"
 #include "base/logging.h"
+#include "base/memory/read_only_shared_memory_region.h"
 #include "base/no_destructor.h"
 #include "base/path_service.h"
 #include "base/strings/string_split.h"
@@ -24,7 +29,6 @@
 #include "chrome/common/env_vars.h"
 #include "chrome/installer/util/google_update_settings.h"
 #include "components/crash/core/common/crash_keys.h"
-#include "components/metrics/system_profile_user_stream.h"
 #include "components/version_info/version_info_values.h"
 #include "content/public/common/content_switches.h"
 
@@ -38,6 +42,7 @@
 #endif
 
 #if BUILDFLAG(IS_ANDROID)
+#include "base/android/device_info.h"
 #include "chrome/common/chrome_descriptors_android.h"
 #endif
 
@@ -48,6 +53,7 @@
 
 namespace {
 
+#if !BUILDFLAG(IS_ANDROID)
 constexpr const char* UpdaterVersion() {
 #if BUILDFLAG(IS_CHROMEOS) && CHROMIUM_COMMIT_POSITION_IS_MAIN
   // Adds the revision number as a suffix to the version number if the chrome
@@ -57,6 +63,7 @@ constexpr const char* UpdaterVersion() {
   return PRODUCT_VERSION;
 #endif
 }
+#endif
 
 }  // namespace
 
@@ -134,7 +141,14 @@ void ChromeCrashReporterClient::GetProductInfo(ProductInfo* product_info) {
 
   const char* product_name = "";
 #if BUILDFLAG(IS_ANDROID)
-  product_name = "Chrome_Android";
+  // LINT.IfChange(AndroidCrashProductName)
+  product_name = base::android::device_info::is_desktop()
+                     ? "Chrome_Android_Desktop"
+                     : "Chrome_Android";
+  // LINT.ThenChange(
+  //   //chrome/android/java/src/org/chromium/chrome/browser/crash/ChromePureJavaExceptionReporter.java:AndroidCrashProductName,
+  //   //components/minidump_uploader/rewrite_minidumps_as_mimes.cc:AndroidCrashProductName
+  // )
 #elif BUILDFLAG(IS_CHROMEOS)
   product_name = "Chrome_ChromeOS";
 #elif BUILDFLAG(IS_LINUX)
@@ -151,8 +165,14 @@ void ChromeCrashReporterClient::GetProductInfo(ProductInfo* product_info) {
   NOTREACHED();
 #endif
 
+#if BUILDFLAG(IS_ANDROID)
+  std::string_view version = version_info::GetVersionNumber();
+#else
+  std::string_view version = UpdaterVersion();
+#endif
+
   *product_info =
-      ProductInfo(product_name, UpdaterVersion(),
+      ProductInfo(product_name, version,
                   chrome::GetChannelName(chrome::WithExtendedStable(true)));
 }
 
@@ -229,24 +249,17 @@ bool ChromeCrashReporterClient::EnableBreakpadForProcess(
 
 std::vector<base::ReadOnlySharedMemoryRegion>
 ChromeCrashReporterClient::GetUserStreamSharedMemoryRegions() {
-  std::vector<base::ReadOnlySharedMemoryRegion> streams;
-
-  // Early-initialize the singleton before Crashpad spawns.
-  // This guarantees the memory region exists for Crashpad to inherit.
-  metrics::SystemProfileUserStream& stream =
-      metrics::SystemProfileUserStream::Get();
-  stream.Initialize();
-
-  base::ReadOnlySharedMemoryRegion region =
-      stream.DuplicateSharedMemoryRegion();
-  // An OOM or initial allocation failure inside Initialize() would have
-  // already triggered a CHECK and crashed the browser. However,
-  // DuplicateSharedMemoryRegion() can still fail if the OS exhausts its
-  // file descriptors (or Mach ports on Mac). In that case, gracefully degrade
-  // by dropping the telemetry stream rather than causing an unnecessary crash.
-  if (region.IsValid()) {
-    streams.push_back(std::move(region));
+  if (!user_streams_) {
+    user_streams_.emplace();
   }
+  return user_streams_->GetSharedMemoryRegions();
+}
 
-  return streams;
+bool ChromeCrashReporterClient::WriteUserStreamData(
+    uint32_t user_stream_type,
+    base::span<const uint8_t> data) {
+  if (!user_streams_) {
+    return false;
+  }
+  return user_streams_->Write(user_stream_type, data);
 }

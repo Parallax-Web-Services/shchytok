@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "base/files/file_path.h"
@@ -19,6 +20,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/posix/eintr_wrapper.h"
 #include "base/run_loop.h"
+#include "base/test/bind.h"
 #include "base/test/mock_callback.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -44,6 +46,7 @@
 #include "ui/ozone/platform/wayland/test/mock_drm_syncobj_ioctl_wrapper.h"
 #include "ui/ozone/platform/wayland/test/mock_surface.h"
 #include "ui/ozone/platform/wayland/test/mock_zwp_linux_dmabuf.h"
+#include "ui/ozone/platform/wayland/test/test_buffer.h"
 #include "ui/ozone/platform/wayland/test/test_overlay_prioritized_surface.h"
 #include "ui/ozone/platform/wayland/test/test_zwp_linux_buffer_params.h"
 #include "ui/ozone/platform/wayland/test/wayland_test.h"
@@ -128,12 +131,14 @@ class WaylandBufferManagerTest : public WaylandTest {
     // callback and bind the interface again if the manager failed.
     manager_host_->SetTerminateGpuCallback(callback_.Get());
     auto interface_ptr = manager_host_->BindInterface();
-    buffer_manager_gpu_->Initialize(std::move(interface_ptr), {},
-                                    /*supports_dma_buf=*/false,
-                                    /*supports_viewporter=*/true,
-                                    /*supports_acquire_fence=*/false,
-                                    /*supports_overlays=*/true,
-                                    /*supports_single_pixel_buffer=*/true);
+    buffer_manager_gpu_->Initialize(
+        std::move(interface_ptr), {},
+        ozone::mojom::WaylandBufferManagerCapabilities::New(
+            /*supports_dma_buf=*/false, /*supports_viewporter=*/true,
+            /*supports_acquire_fence=*/false, /*supports_overlays=*/true,
+            /*supports_single_pixel_buffer=*/true,
+            /*compositor_tone_maps_using_clli=*/false,
+            /*compositor_tone_maps_using_mdcv=*/false));
     surface_id_ = window_->root_surface()->get_surface_id();
   }
 
@@ -211,11 +216,14 @@ class WaylandBufferManagerTest : public WaylandTest {
                     std::make_unique<WaylandBufferManagerGpu>();
                 buffer_manager_gpu_->Initialize(
                     std::move(interface_ptr), {},
-                    /*supports_dma_buf=*/false,
-                    /*supports_viewporter=*/true,
-                    /*supports_acquire_fence=*/false,
-                    /*supports_overlays=*/true,
-                    /*supports_single_pixel_buffer=*/true);
+                    ozone::mojom::WaylandBufferManagerCapabilities::New(
+                        /*supports_dma_buf=*/false,
+                        /*supports_viewporter=*/true,
+                        /*supports_acquire_fence=*/false,
+                        /*supports_overlays=*/true,
+                        /*supports_single_pixel_buffer=*/true,
+                        /*compositor_tone_maps_using_clli=*/false,
+                        /*compositor_tone_maps_using_mdcv=*/false));
                 surface_factory_->SetBufferManagerForTesting(
                     buffer_manager_gpu_.get());
               });
@@ -225,19 +233,23 @@ class WaylandBufferManagerTest : public WaylandTest {
   void CreateDmabufBasedBufferAndSetTerminateExpectation(
       bool fail,
       uint32_t buffer_id,
-      base::ScopedFD fd = base::ScopedFD(),
+      std::optional<std::vector<base::ScopedFD>> fds = std::nullopt,
       const gfx::Size& size = kDefaultSize,
       const std::vector<uint32_t>& strides = {1},
       const std::vector<uint32_t>& offsets = {2},
       const std::vector<uint64_t>& modifiers = {3},
       uint32_t format = DRM_FORMAT_ABGR8888,
       uint32_t planes_count = 1) {
-    if (!fd.is_valid())
-      fd = MakeFD();
+    if (!fds) {
+      fds.emplace();
+      for (uint32_t i = 0; i < std::max(planes_count, 1u); ++i) {
+        fds->push_back(MakeFD());
+      }
+    }
 
     SetTerminateCallbackExpectationAndDestroyChannel(&callback_, fail);
     buffer_manager_gpu_->CreateDmabufBasedBuffer(
-        std::move(fd), kDefaultSize, strides, offsets, modifiers, format,
+        std::move(*fds), kDefaultSize, strides, offsets, modifiers, format,
         planes_count, gfx::ColorSpace(), gfx::HDRMetadata(), buffer_id);
 
     base::RunLoop().RunUntilIdle();
@@ -332,8 +344,8 @@ class WaylandBufferManagerTest : public WaylandTest {
                     float surface_scale_factor,
                     const gfx::Rect& damage_region) {
     buffer_manager_gpu_->CommitBuffer(
-        widget, frame_id, buffer_id, data, bounds_rect, /*enable_blend=*/false,
-        corners, surface_scale_factor, damage_region);
+        widget, frame_id, buffer_id, std::move(data), bounds_rect,
+        /*enable_blend=*/false, corners, surface_scale_factor, damage_region);
     // Let the mojo message to be processed.
     base::RunLoop().RunUntilIdle();
   }
@@ -549,7 +561,7 @@ TEST_P(WaylandBufferManagerTest, VerifyModifiers) {
   });
 
   CreateDmabufBasedBufferAndSetTerminateExpectation(
-      false /*fail*/, kDmabufBufferId, base::ScopedFD(), kDefaultSize, {1}, {2},
+      false /*fail*/, kDmabufBufferId, std::nullopt, kDefaultSize, {1}, {2},
       {kFormatModiferLinear}, kFourccFormatRGBA8888, 1);
 
   PostToServerAndWait([](wl::TestWaylandServerThread* server) {
@@ -561,6 +573,49 @@ TEST_P(WaylandBufferManagerTest, VerifyModifiers) {
   });
 
   // Clean up.
+  DestroyBufferAndSetTerminateExpectation(kDmabufBufferId, false /*fail*/);
+}
+
+// Verifies that every plane of a multi-planar buffer is sent with its own fd,
+// as the planes may live in separate dmabuf objects.
+TEST_P(WaylandBufferManagerTest, MultiPlanarBufferUsesPerPlaneFds) {
+  constexpr uint32_t kDmabufBufferId = 1;
+  static constexpr uint32_t kPlaneCount = 2;
+
+  PostToServerAndWait([](wl::TestWaylandServerThread* server) {
+    EXPECT_CALL(*server->zwp_linux_dmabuf_v1(), CreateParams(_, _, _)).Times(1);
+  });
+
+  std::vector<base::ScopedFD> fds;
+  std::vector<std::pair<dev_t, ino_t>> fd_stats;
+  for (uint32_t i = 0; i < kPlaneCount; ++i) {
+    fds.push_back(MakeFD());
+    struct stat st;
+    ASSERT_EQ(fstat(fds.back().get(), &st), 0);
+    fd_stats.emplace_back(st.st_dev, st.st_ino);
+  }
+  ASSERT_NE(fd_stats[0], fd_stats[1]);
+
+  CreateDmabufBasedBufferAndSetTerminateExpectation(
+      false /*fail*/, kDmabufBufferId, std::move(fds), kDefaultSize, {64, 64},
+      {0, 0}, {DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_LINEAR}, DRM_FORMAT_NV12,
+      kPlaneCount);
+
+  PostToServerAndWait([&fd_stats](wl::TestWaylandServerThread* server) {
+    auto params_vector = server->zwp_linux_dmabuf_v1()->buffer_params();
+    ASSERT_EQ(params_vector.size(), 1u);
+    ASSERT_TRUE(params_vector[0]->buffer_resource());
+    auto* buffer =
+        wl::GetUserDataAs<wl::TestBuffer>(params_vector[0]->buffer_resource());
+    ASSERT_EQ(buffer->fds().size(), kPlaneCount);
+    for (uint32_t i = 0; i < kPlaneCount; ++i) {
+      struct stat st;
+      ASSERT_EQ(fstat(buffer->fds()[i].get(), &st), 0);
+      EXPECT_EQ(std::make_pair(st.st_dev, st.st_ino), fd_stats[i])
+          << "Plane " << i << " was sent with the wrong fd";
+    }
+  });
+
   DestroyBufferAndSetTerminateExpectation(kDmabufBufferId, false /*fail*/);
 }
 
@@ -591,14 +646,20 @@ TEST_P(WaylandBufferManagerTest, ValidateDataFromGpu) {
       {true, kDefaultSize, 1, {1}, {2}, {6}},
       // Everything is correct but the buffer ID is zero.
       {true, kDefaultSize, 1, {1}, {2}, {6}, DRM_FORMAT_ABGR8888},
+      // Two planes but only one fd.
+      {true, kDefaultSize, 2, {1, 1}, {0, 0}, {0, 0}, DRM_FORMAT_NV12, 1},
   };
 
   for (const auto& bad : kBadInputs) {
     EXPECT_CALL(*server_.zwp_linux_dmabuf_v1(), CreateParams(_, _, _)).Times(0);
-    base::ScopedFD dummy;
+    // Without a file, no fds are sent: mojo does not allow sending invalid
+    // handles.
+    std::vector<base::ScopedFD> fds;
+    if (bad.has_file) {
+      fds.push_back(MakeFD());
+    }
     CreateDmabufBasedBufferAndSetTerminateExpectation(
-        true /*fail*/, bad.buffer_id,
-        bad.has_file ? MakeFD() : std::move(dummy), bad.size, bad.strides,
+        true /*fail*/, bad.buffer_id, std::move(fds), bad.size, bad.strides,
         bad.offsets, bad.modifiers, bad.format, bad.planes_count);
   }
 }
@@ -716,6 +777,61 @@ TEST_P(WaylandBufferManagerTest, CreateAndDestroyBuffer) {
     DestroyBufferAndSetTerminateExpectation(kBufferId2, false /*fail*/);
     DestroyBufferAndSetTerminateExpectation(kBufferId2, true /*fail*/);
   }
+}
+
+// Verifies that requesting a new dmabuf-based wl_buffer from within the
+// callback of a previous request (i.e. re-entrantly) is handled safely. This
+// only applies to the non-immediate creation path.
+TEST_P(WaylandBufferManagerTest, ReentrantDmabufBufferCreation) {
+  auto* buffer_factory = connection_->buffer_factory();
+  ASSERT_FALSE(buffer_factory->CanCreateDmabufImmed());
+
+  PostToServerAndWait([](wl::TestWaylandServerThread* server) {
+    EXPECT_CALL(*server->zwp_linux_dmabuf_v1(), CreateParams(_, _, _)).Times(3);
+  });
+
+  std::vector<wl::Object<wl_buffer>> created_buffers;
+  bool reentered = false;
+  auto create_buffer = [&](wl::OnRequestBufferCallback callback) {
+    std::vector<base::ScopedFD> fds;
+    fds.push_back(MakeFD());
+    buffer_factory->CreateDmabufBuffer(fds, kDefaultSize, {1}, {2}, {3},
+                                       DRM_FORMAT_ABGR8888, 1,
+                                       std::move(callback));
+  };
+  auto on_created = [&](wl::Object<wl_buffer> buffer) {
+    EXPECT_TRUE(buffer);
+    created_buffers.push_back(std::move(buffer));
+  };
+  auto on_created_reentrant = [&](wl::Object<wl_buffer> buffer) {
+    on_created(std::move(buffer));
+    if (!reentered) {
+      reentered = true;
+      // Issue another request while the pending requests container is at
+      // capacity, so that it would need to reallocate.
+      create_buffer(base::BindLambdaForTesting(on_created));
+    }
+  };
+
+  create_buffer(base::BindLambdaForTesting(on_created_reentrant));
+  create_buffer(base::BindLambdaForTesting(on_created_reentrant));
+  base::RunLoop().RunUntilIdle();
+
+  // Complete the first two requests. One of them re-enters and issues a third.
+  ProcessCreatedBufferResourcesWithExpectation(/*expected_size=*/2u,
+                                               /*fail=*/false);
+  base::RunLoop().RunUntilIdle();
+  EXPECT_TRUE(reentered);
+  EXPECT_EQ(created_buffers.size(), 2u);
+
+  // Complete the re-entrant request.
+  ProcessCreatedBufferResourcesWithExpectation(/*expected_size=*/1u,
+                                               /*fail=*/false);
+  base::RunLoop().RunUntilIdle();
+  EXPECT_EQ(created_buffers.size(), 3u);
+
+  created_buffers.clear();
+  base::RunLoop().RunUntilIdle();
 }
 
 TEST_P(WaylandBufferManagerTest, CommitBufferNonExistingBufferId) {
@@ -2469,12 +2585,14 @@ TEST_P(WaylandBufferManagerTest,
   base::RunLoop().RunUntilIdle();
 
   auto interface_ptr = manager_host_->BindInterface();
-  buffer_manager_gpu_->Initialize(std::move(interface_ptr), {},
-                                  /*supports_dma_buf=*/false,
-                                  /*supports_viewporter=*/true,
-                                  /*supports_acquire_fence=*/false,
-                                  /*supports_overlays=*/true,
-                                  /*supports_single_pixel_buffer=*/true);
+  buffer_manager_gpu_->Initialize(
+      std::move(interface_ptr), {},
+      ozone::mojom::WaylandBufferManagerCapabilities::New(
+          /*supports_dma_buf=*/false, /*supports_viewporter=*/true,
+          /*supports_acquire_fence=*/false, /*supports_overlays=*/true,
+          /*supports_single_pixel_buffer=*/true,
+          /*compositor_tone_maps_using_clli=*/false,
+          /*compositor_tone_maps_using_mdcv=*/false));
 
   PostToServerAndWait([](wl::TestWaylandServerThread* server) {
     EXPECT_CALL(*server->zwp_linux_dmabuf_v1(), CreateParams(_, _, _)).Times(1);
@@ -2593,12 +2711,14 @@ TEST_P(WaylandBufferManagerTest, HidesSubsurfacesOnChannelDestroyed) {
   });
 
   auto interface_ptr = manager_host_->BindInterface();
-  buffer_manager_gpu_->Initialize(std::move(interface_ptr), {},
-                                  /*supports_dma_buf=*/false,
-                                  /*supports_viewporter=*/true,
-                                  /*supports_acquire_fence=*/false,
-                                  /*supports_overlays=*/true,
-                                  /*supports_single_pixel_buffer=*/true);
+  buffer_manager_gpu_->Initialize(
+      std::move(interface_ptr), {},
+      ozone::mojom::WaylandBufferManagerCapabilities::New(
+          /*supports_dma_buf=*/false, /*supports_viewporter=*/true,
+          /*supports_acquire_fence=*/false, /*supports_overlays=*/true,
+          /*supports_single_pixel_buffer=*/true,
+          /*compositor_tone_maps_using_clli=*/false,
+          /*compositor_tone_maps_using_mdcv=*/false));
 
   PostToServerAndWait([](wl::TestWaylandServerThread* server) {
     // Now, create only one buffer and attach that to the root surface. The
@@ -2840,12 +2960,14 @@ TEST_P(WaylandBufferManagerTest, ExecutesTasksAfterInitialization) {
   EXPECT_EQ(3u, buffer_manager_gpu_->pending_tasks_.size());
 
   auto interface_ptr = manager_host_->BindInterface();
-  buffer_manager_gpu_->Initialize(std::move(interface_ptr), {},
-                                  /*supports_dma_buf=*/false,
-                                  /*supports_viewporter=*/true,
-                                  /*supports_acquire_fence=*/false,
-                                  /*supports_overlays=*/true,
-                                  /*supports_single_pixel_buffer=*/true);
+  buffer_manager_gpu_->Initialize(
+      std::move(interface_ptr), {},
+      ozone::mojom::WaylandBufferManagerCapabilities::New(
+          /*supports_dma_buf=*/false, /*supports_viewporter=*/true,
+          /*supports_acquire_fence=*/false, /*supports_overlays=*/true,
+          /*supports_single_pixel_buffer=*/true,
+          /*compositor_tone_maps_using_clli=*/false,
+          /*compositor_tone_maps_using_mdcv=*/false));
 
   base::RunLoop().RunUntilIdle();
 

@@ -9,9 +9,11 @@
 #include <string>
 
 #include "base/memory/raw_ptr.h"
+#include "base/time/time.h"
 #include "components/browser_actuator/internal/transport/stream_connection_delegate.h"
 #include "components/signin/public/base/oauth_consumer_id.h"
 #include "components/signin/public/identity_manager/access_token_info.h"
+#include "google_apis/gaia/core_account_id.h"
 #include "google_apis/gaia/google_service_auth_error.h"
 
 namespace signin {
@@ -19,7 +21,7 @@ class IdentityManager;
 class PrimaryAccountAccessTokenFetcher;
 }  // namespace signin
 
-namespace browser_actuator {
+namespace browser_actuator::transport {
 
 // StreamConnectionDelegate decorator that authenticates the stream
 // connection as the profile's primary GAIA account
@@ -66,7 +68,9 @@ class OAuthStreamConnectionDelegate : public StreamConnectionDelegate {
   std::optional<StreamUploadBody> GetConnectionRequestBody() override;
 
  private:
-  void OnTokenFetched(std::unique_ptr<network::ResourceRequest> request,
+  void OnTokenFetched(base::TimeTicks start_time,
+                      CoreAccountId account_id,
+                      std::unique_ptr<network::ResourceRequest> request,
                       PrepareRequestCallback callback,
                       GoogleServiceAuthError error,
                       signin::AccessTokenInfo access_token_info);
@@ -78,8 +82,10 @@ class OAuthStreamConnectionDelegate : public StreamConnectionDelegate {
   // Live while a token fetch is in flight; destroying it cancels the fetch.
   std::unique_ptr<signin::PrimaryAccountAccessTokenFetcher> token_fetcher_;
 
-  // The token attached to the current/last attempt, kept for cache
-  // invalidation on 401.
+  // The account and token attached to the current/last attempt, kept for cache
+  // invalidation on 401 even if the primary account changes before the 401
+  // arrives.
+  CoreAccountId last_token_account_id_;
   std::string last_access_token_;
 
   // 401 rejections since the last established connection; drives the
@@ -87,6 +93,6 @@ class OAuthStreamConnectionDelegate : public StreamConnectionDelegate {
   int consecutive_auth_failures_ = 0;
 };
 
-}  // namespace browser_actuator
+}  // namespace browser_actuator::transport
 
 #endif  // COMPONENTS_BROWSER_ACTUATOR_INTERNAL_TRANSPORT_OAUTH_OAUTH_STREAM_CONNECTION_DELEGATE_H_

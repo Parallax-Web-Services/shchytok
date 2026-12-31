@@ -373,7 +373,7 @@ void ThreadSafeInterfaceEndpointClientProxy::SendMessageWithResponder(
 InterfaceEndpointClient::InterfaceEndpointClient(
     ScopedInterfaceEndpointHandle handle,
     MessageReceiverWithResponderStatus* receiver,
-    std::unique_ptr<MessageReceiver> payload_validator,
+    MessageValidatorFunc payload_validator,
     base::span<const uint32_t> sync_method_ordinals,
     scoped_refptr<base::SequencedTaskRunner> task_runner,
     uint32_t interface_version,
@@ -396,7 +396,7 @@ InterfaceEndpointClient::InterfaceEndpointClient(
   // TODO(yzshen): the way to use validator (or message filter in general)
   // directly is a little awkward.
   if (payload_validator) {
-    dispatcher_.SetValidator(std::move(payload_validator));
+    dispatcher_.SetValidator(payload_validator);
   }
 
   if (handle_.pending_association()) {
@@ -474,11 +474,6 @@ void InterfaceEndpointClient::CloseWithReason(uint32_t custom_reason,
 
   auto handle = PassHandle();
   handle.ResetWithReason(custom_reason, description);
-}
-
-bool InterfaceEndpointClient::PrefersSerializedMessages() {
-  auto* controller = handle_.group_controller();
-  return controller && controller->PrefersSerializedMessages();
 }
 
 void InterfaceEndpointClient::SendControlMessage(Message* message) {
@@ -869,12 +864,19 @@ bool InterfaceEndpointClient::HandleValidatedMessage(Message* message) {
         const auto method_info = method_info_callback_(*message);
         if (method_info) {
           info->set_ipc_hash((*method_info)());
-          const auto method_address = reinterpret_cast<uintptr_t>(method_info);
-          const std::optional<size_t> location_iid =
-              base::trace_event::InternedUnsymbolizedSourceLocation::Get(
-                  &ctx, method_address);
-          if (location_iid) {
-            info->set_mojo_interface_method_iid(*location_iid);
+          // Interning unsymbolized source locations incurs ModuleCache lookup
+          // overhead which can skew toplevel traces during process startup
+          // (crbug.com/561471278). Only emit when "mojom" is explicitly
+          // enabled.
+          if (TRACE_EVENT_CATEGORY_ENABLED("mojom")) {
+            const auto method_address =
+                reinterpret_cast<uintptr_t>(method_info);
+            const std::optional<size_t> location_iid =
+                base::trace_event::InternedUnsymbolizedSourceLocation::Get(
+                    &ctx, method_address);
+            if (location_iid) {
+              info->set_mojo_interface_method_iid(*location_iid);
+            }
           }
         }
 

@@ -18,7 +18,6 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.robolectric.Shadows.shadowOf;
 
-import android.app.Activity;
 import android.graphics.drawable.Drawable;
 import android.view.Menu;
 import android.view.MenuItem;
@@ -26,6 +25,7 @@ import android.view.View;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 
+import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.widget.SearchView;
 import androidx.appcompat.widget.Toolbar;
 import androidx.core.view.AccessibilityDelegateCompat;
@@ -41,14 +41,10 @@ import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
-import org.robolectric.annotation.Config;
 
 import org.chromium.base.test.BaseRobolectricTestRunner;
-import org.chromium.base.test.util.Features.DisableFeatures;
-import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.feedback.HelpAndFeedbackLauncher;
-import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.settings.search.SettingsSearchCoordinator;
 import org.chromium.components.browser_ui.settings.SearchViewProvider;
 import org.chromium.ui.base.TestActivity;
@@ -89,7 +85,7 @@ public class SettingsMenuHelperUnitTest {
                         any(Integer.class)))
                 .thenReturn(menuItem);
 
-        SettingsMenuHelper.onCreateOptionsMenu(menu, mActivity);
+        SettingsMenuHelper.onCreateOptionsMenu(menu, mActivity, mDelegate);
 
         verify(menu)
                 .add(
@@ -101,12 +97,11 @@ public class SettingsMenuHelperUnitTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    @Config(qualifiers = "sw600dp")
-    public void testCreateOptionsMenu_SettingsInTab() {
+    public void testCreateOptionsMenu_shownInTab() {
+        when(mDelegate.isShownInTab()).thenReturn(true);
         Menu menu = mock(Menu.class);
 
-        SettingsMenuHelper.onCreateOptionsMenu(menu, mActivity);
+        SettingsMenuHelper.onCreateOptionsMenu(menu, mActivity, mDelegate);
 
         verify(menu, never()).add(anyInt(), anyInt(), anyInt(), anyInt());
     }
@@ -119,7 +114,7 @@ public class SettingsMenuHelperUnitTest {
         when(menu.getItem(0)).thenReturn(menuItem);
         when(menuItem.getIcon()).thenReturn(mock(Drawable.class));
 
-        SettingsMenuHelper.onPrepareOptionsMenu(menu);
+        SettingsMenuHelper.onPrepareOptionsMenu(menu, mDelegate);
 
         verify(menuItem).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
     }
@@ -142,6 +137,19 @@ public class SettingsMenuHelperUnitTest {
         @Override
         public void onPrepareOptionsMenu(Menu menu) {
             mPrepareOptionsMenuCalled = true;
+        }
+    }
+
+    private static class TestOnBackPressedCallback extends OnBackPressedCallback {
+        boolean mBackPressed;
+
+        TestOnBackPressedCallback() {
+            super(/* enabled= */ true);
+        }
+
+        @Override
+        public void handleOnBackPressed() {
+            mBackPressed = true;
         }
     }
 
@@ -204,9 +212,8 @@ public class SettingsMenuHelperUnitTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    @Config(qualifiers = "sw600dp")
-    public void testUpdateOptionsMenu_SettingsInTab_FragmentWithOptionsMenu() {
+    public void testUpdateOptionsMenu_shownInTab_FragmentWithOptionsMenu() {
+        when(mDelegate.isShownInTab()).thenReturn(true);
         TestMenuFragment fragment = new TestMenuFragment(true);
         mActivity
                 .getSupportFragmentManager()
@@ -226,9 +233,8 @@ public class SettingsMenuHelperUnitTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    @Config(qualifiers = "sw600dp")
-    public void testUpdateOptionsMenu_SettingsInTab_FragmentWithoutOptionsMenu() {
+    public void testUpdateOptionsMenu_shownInTab_FragmentWithoutOptionsMenu() {
+        when(mDelegate.isShownInTab()).thenReturn(true);
         TestMenuFragment fragment = new TestMenuFragment(false);
         mActivity
                 .getSupportFragmentManager()
@@ -247,9 +253,8 @@ public class SettingsMenuHelperUnitTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    @Config(qualifiers = "sw600dp")
-    public void testUpdateOptionsMenu_SettingsInTab_NoFragment() {
+    public void testUpdateOptionsMenu_shownInTab_NoFragment() {
+        when(mDelegate.isShownInTab()).thenReturn(true);
         when(mDelegate.getMainFragment()).thenReturn(null);
 
         SettingsMenuHelper.updateOptionsMenu(mToolbar, mActivity, mDelegate);
@@ -283,9 +288,8 @@ public class SettingsMenuHelperUnitTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    @Config(qualifiers = "sw600dp")
-    public void testUpdateOptionsMenu_SettingsInTab_FragmentWithTargetedHelp_removesHelp() {
+    public void testUpdateOptionsMenu_shownInTab_FragmentWithTargetedHelp_removesHelp() {
+        when(mDelegate.isShownInTab()).thenReturn(true);
         TestTargetedHelpFragment fragment = new TestTargetedHelpFragment();
         mActivity
                 .getSupportFragmentManager()
@@ -303,10 +307,9 @@ public class SettingsMenuHelperUnitTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    @Config(qualifiers = "sw600dp")
     public void
-            testUpdateOptionsMenu_SettingsInTab_FragmentWithEditorMenu_removesHelpAndKeepsDelete() {
+            testUpdateOptionsMenu_shownInTab_FragmentWithEditorMenu_removesHelpAndKeepsDelete() {
+        when(mDelegate.isShownInTab()).thenReturn(true);
         TestEditorMenuFragment fragment = new TestEditorMenuFragment();
         mActivity
                 .getSupportFragmentManager()
@@ -357,9 +360,8 @@ public class SettingsMenuHelperUnitTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    @Config(qualifiers = "sw600dp")
-    public void testUpdateOptionsMenu_SettingsInTab_TwoColumn_removesSearchAndHelp() {
+    public void testUpdateOptionsMenu_shownInTab_TwoColumn_removesSearchAndHelp() {
+        when(mDelegate.isShownInTab()).thenReturn(true);
         // Show a page that adds its own search and help menu items.
         addSiteSettingsMenuFragment();
 
@@ -378,9 +380,8 @@ public class SettingsMenuHelperUnitTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    @Config(qualifiers = "sw600dp")
-    public void testUpdateOptionsMenu_SettingsInTab_SingleColumn_keepsSearchRemovesHelp() {
+    public void testUpdateOptionsMenu_shownInTab_SingleColumn_keepsSearchRemovesHelp() {
+        when(mDelegate.isShownInTab()).thenReturn(true);
         // Show a page that adds its own search and help menu items.
         addSiteSettingsMenuFragment();
 
@@ -392,7 +393,7 @@ public class SettingsMenuHelperUnitTest {
         // Build the toolbar menu for the page.
         SettingsMenuHelper.updateOptionsMenu(mToolbar, mActivity, mDelegate);
 
-        // The search item survives, but SettingsInTab never shows a help icon.
+        // The search item survives, but settings in a tab never shows a help icon.
         Menu menu = mToolbar.getMenu();
         assertEquals(1, menu.size());
         assertNotNull(menu.findItem(R.id.search));
@@ -400,12 +401,11 @@ public class SettingsMenuHelperUnitTest {
     }
 
     @Test
-    @DisableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    public void testUpdateOptionsMenu_SettingsInTabDisabled_keepsSearchAndHelp() {
+    public void testUpdateOptionsMenu_notShownInTab_keepsSearchAndHelp() {
         // Show a page that adds its own search and help menu items.
         addSiteSettingsMenuFragment();
 
-        // Two-column layout, but the SettingsInTab feature is off.
+        // Two-column layout, but settings is not shown in a tab.
         when(mMultiColumnSettings.isTwoColumn()).thenReturn(true);
         when(mDelegate.getMultiColumnSettings()).thenReturn(mMultiColumnSettings);
 
@@ -420,9 +420,8 @@ public class SettingsMenuHelperUnitTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    @Config(qualifiers = "sw600dp")
-    public void testOnPrepareOptionsMenu_SettingsInTab_removesHelpMenuItems() {
+    public void testOnPrepareOptionsMenu_shownInTab_removesHelpMenuItems() {
+        when(mDelegate.isShownInTab()).thenReturn(true);
         Menu menu = mToolbar.getMenu();
         menu.clear();
         menu.add(Menu.NONE, R.id.menu_id_general_help, Menu.NONE, "General Help");
@@ -430,7 +429,7 @@ public class SettingsMenuHelperUnitTest {
         menu.add(Menu.NONE, R.id.help_menu_id, Menu.NONE, "Help");
         menu.add(Menu.NONE, R.id.delete_menu_id, Menu.NONE, "Delete");
 
-        SettingsMenuHelper.onPrepareOptionsMenu(menu);
+        SettingsMenuHelper.onPrepareOptionsMenu(menu, mDelegate);
 
         assertEquals(1, menu.size());
         assertNotNull(menu.findItem(R.id.delete_menu_id));
@@ -451,7 +450,7 @@ public class SettingsMenuHelperUnitTest {
         when(itemWithIcon.getIcon()).thenReturn(mock(Drawable.class));
         when(itemWithoutIcon.getIcon()).thenReturn(null);
 
-        SettingsMenuHelper.onPrepareOptionsMenu(menu);
+        SettingsMenuHelper.onPrepareOptionsMenu(menu, mDelegate);
 
         verify(itemWithIcon).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
         verify(itemWithoutIcon, never()).setShowAsAction(anyInt());
@@ -543,6 +542,7 @@ public class SettingsMenuHelperUnitTest {
         SettingsMenuHelper.updateNavigationIcon(
                 mToolbar,
                 mActivity,
+                /* shownInTab= */ false,
                 /* show= */ true,
                 /* isMultiColumn= */ true,
                 /* isMainSettings= */ true);
@@ -558,11 +558,13 @@ public class SettingsMenuHelperUnitTest {
 
     @Test
     public void testUpdateNavigationIcon_ShowSingleColumn() {
-        Activity activity = mock(Activity.class);
+        TestOnBackPressedCallback backPressedCallback = new TestOnBackPressedCallback();
+        mActivity.getOnBackPressedDispatcher().addCallback(backPressedCallback);
 
         SettingsMenuHelper.updateNavigationIcon(
                 mToolbar,
-                activity,
+                mActivity,
+                /* shownInTab= */ false,
                 /* show= */ true,
                 /* isMultiColumn= */ false,
                 /* isMainSettings= */ false);
@@ -576,16 +578,15 @@ public class SettingsMenuHelperUnitTest {
         assertTrue(navigationButton.hasOnClickListeners());
 
         navigationButton.performClick();
-        verify(activity).onBackPressed();
+        assertTrue(backPressedCallback.mBackPressed);
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    @Config(qualifiers = "sw600dp")
-    public void testUpdateNavigationIcon_ShowSingleColumn_SettingsInTabMainSettings() {
+    public void testUpdateNavigationIcon_ShowSingleColumn_shownInTabMainSettings() {
         SettingsMenuHelper.updateNavigationIcon(
                 mToolbar,
                 mActivity,
+                /* shownInTab= */ true,
                 /* show= */ true,
                 /* isMultiColumn= */ false,
                 /* isMainSettings= */ true);
@@ -600,14 +601,14 @@ public class SettingsMenuHelperUnitTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    @Config(qualifiers = "sw600dp")
-    public void testUpdateNavigationIcon_ShowSingleColumn_SettingsInTabDetailSettings() {
-        Activity activity = mock(Activity.class);
+    public void testUpdateNavigationIcon_ShowSingleColumn_shownInTabDetailSettings() {
+        TestOnBackPressedCallback backPressedCallback = new TestOnBackPressedCallback();
+        mActivity.getOnBackPressedDispatcher().addCallback(backPressedCallback);
 
         SettingsMenuHelper.updateNavigationIcon(
                 mToolbar,
-                activity,
+                mActivity,
+                /* shownInTab= */ true,
                 /* show= */ true,
                 /* isMultiColumn= */ false,
                 /* isMainSettings= */ false);
@@ -622,7 +623,7 @@ public class SettingsMenuHelperUnitTest {
         assertNotNull(shadowOf(navigationButton).getOnClickListener());
 
         navigationButton.performClick();
-        verify(activity).onBackPressed();
+        assertTrue(backPressedCallback.mBackPressed);
     }
 
     @Test
@@ -630,6 +631,7 @@ public class SettingsMenuHelperUnitTest {
         SettingsMenuHelper.updateNavigationIcon(
                 mToolbar,
                 mActivity,
+                /* shownInTab= */ false,
                 /* show= */ false,
                 /* isMultiColumn= */ false,
                 /* isMainSettings= */ false);
@@ -638,13 +640,12 @@ public class SettingsMenuHelperUnitTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    @Config(qualifiers = "sw600dp")
     public void testUpdateNavigationIcon_LogoAccessibility() {
         // Update the navigation icon to be the Chrome logo.
         SettingsMenuHelper.updateNavigationIcon(
                 mToolbar,
                 mActivity,
+                /* shownInTab= */ true,
                 /* show= */ true,
                 /* isMultiColumn= */ false,
                 /* isMainSettings= */ true);
@@ -663,16 +664,9 @@ public class SettingsMenuHelperUnitTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    @Config(qualifiers = "sw600dp")
     public void testUpdateNavigationIcon_BackButtonAccessibility() {
         // Update the navigation icon to be a back button.
-        SettingsMenuHelper.updateNavigationIcon(
-                mToolbar,
-                mActivity,
-                /* show= */ true,
-                /* isMultiColumn= */ false,
-                /* isMainSettings= */ false);
+        updateBackButtonInTab();
 
         // The navigation button should be a clickable back button for screen readers.
         View navigationButton = getNavigationButton();
@@ -684,29 +678,103 @@ public class SettingsMenuHelperUnitTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.SETTINGS_IN_TAB)
-    @Config(qualifiers = "sw600dp")
-    public void testUpdateNavigationIcon_BackButtonFocus_SettingsInTab() {
+    public void testUpdateNavigationIcon_BackButtonFocus_shownInTab() {
         mActivity.setContentView(mToolbar);
 
-        SettingsMenuHelper.updateNavigationIcon(
-                mToolbar,
-                mActivity,
-                /* show= */ true,
-                /* isMultiColumn= */ false,
-                /* isMainSettings= */ false);
+        updateBackButtonInTab();
 
+        // requestFocus() and the accessibility focus action are sent together, so view focus
+        // stands in for screen reader focus in these tests.
         View navigationButton = getNavigationButton();
         assertNotNull(navigationButton);
         assertTrue(navigationButton.isFocusable());
         assertTrue(navigationButton.isFocused());
     }
 
+    @Test
+    public void testUpdateNavigationIcon_BackButton_DoesNotFocusWhenAlreadyBackButton() {
+        mActivity.setContentView(mToolbar);
+
+        updateBackButtonInTab();
+
+        View navigationButton = getNavigationButton();
+        assertNotNull(navigationButton);
+        assertTrue(navigationButton.isFocused());
+
+        // Focus another view to simulate user moving focus elsewhere (e.g. a preference item).
+        View otherView = new View(mActivity);
+        otherView.setFocusable(true);
+        otherView.setFocusableInTouchMode(true);
+        mToolbar.addView(otherView);
+        otherView.requestFocus();
+        assertFalse(navigationButton.isFocused());
+
+        // Calling updateNavigationIcon again when already showing the back button should not
+        // steal focus back to the navigation button.
+        updateBackButtonInTab();
+
+        assertFalse(navigationButton.isFocused());
+    }
+
+    @Test
+    public void testUpdateNavigationIcon_BackButton_DoesNotFocusWhenToolbarNotOnScreen() {
+        // Regression test for crbug.com/556140901: the toolbar is built before it is attached to
+        // the window when the Activity is recreated (e.g. after a theme change). Showing the back
+        // button then must not force focus onto it, so the screen reader can decide where to go.
+        updateBackButtonInTab();
+
+        View navigationButton = getNavigationButton();
+        assertNotNull(navigationButton);
+        assertEquals(mActivity.getString(R.string.back), navigationButton.getContentDescription());
+        assertFalse(navigationButton.isFocused());
+
+        // Attaching the toolbar later and updating again must not focus it either, because the
+        // back button is already displayed.
+        mActivity.setContentView(mToolbar);
+        updateBackButtonInTab();
+
+        assertFalse(navigationButton.isFocused());
+    }
+
+    /**
+     * Shows the toolbar back button for settings in a tab, that is, single-column layout on a
+     * subpage rather than top-level main settings.
+     */
+    private void updateBackButtonInTab() {
+        SettingsMenuHelper.updateNavigationIcon(
+                mToolbar,
+                mActivity,
+                /* shownInTab= */ true,
+                /* show= */ true,
+                /* isMultiColumn= */ false,
+                /* isMainSettings= */ false);
+    }
+
+    @Test
+    public void testUpdateNavigationIcon_withExtraImageButton_returnsNavButton() {
+        ImageButton extraButton = new ImageButton(mActivity);
+        mToolbar.addView(extraButton, 0);
+
+        SettingsMenuHelper.updateNavigationIcon(
+                mToolbar,
+                mActivity,
+                /* shownInTab= */ true,
+                /* show= */ true,
+                /* isMultiColumn= */ true,
+                /* isMainSettings= */ false);
+
+        View navigationButton = getNavigationButton();
+        assertNotNull(navigationButton);
+        assertFalse(navigationButton.isClickable());
+        assertTrue(extraButton.isClickable());
+    }
+
     /** Returns the navigation button on the toolbar. */
     private View getNavigationButton() {
         for (int i = 0; i < mToolbar.getChildCount(); i++) {
             View child = mToolbar.getChildAt(i);
-            if (child instanceof ImageButton) {
+            if (child instanceof ImageButton
+                    && ((ImageButton) child).getDrawable() == mToolbar.getNavigationIcon()) {
                 return child;
             }
         }

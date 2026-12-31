@@ -35,8 +35,8 @@ void RecordReauthResult(ProfilePickerReauthResult result) {
 }
 
 GURL GetLoadingScreenURL() {
-  GURL url = GURL(chrome::kChromeUISyncConfirmationURL);
-  return url.Resolve(chrome::kChromeUISyncConfirmationLoadingPath);
+  return GURL(chrome::kChromeUIHistorySyncOptinURL)
+      .Resolve(chrome::kChromeUIHistorySyncOptinLoadingPath);
 }
 
 ForceSigninUIError ComputeReauthUIError(ProfilePickerReauthResult result,
@@ -69,8 +69,10 @@ ProfilePickerReauthProvider::ProfilePickerReauthProvider(
       gaia_id_to_reauth_(gaia_id_to_reauth),
       email_to_reauth_(email_to_reauth),
       on_reauth_completed_(std::move(on_reauth_completed)) {
+  // TODO(crbug.com/580195900): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
   DCHECK(!gaia_id_to_reauth_.empty());
-  DCHECK(!email_to_reauth_.empty());
+  CHECK(!email_to_reauth_.empty(), base::NotFatalUntil::M162);
 }
 
 ProfilePickerReauthProvider::~ProfilePickerReauthProvider() = default;
@@ -182,7 +184,6 @@ void ProfilePickerReauthProvider::ShowReauth() {
       reauth_url, signin_metrics::AccessPoint::kForcedSignin,
       signin_metrics::Reason::kReauthentication,
       signin_metrics::PromoAction::PROMO_ACTION_NO_SIGNIN_PROMO, GURL(), false,
-      DiceTabHelper::EnableSyncCallback(),
       DiceTabHelper::EnableHistorySyncOptinCallback(),
       base::BindRepeating(
           &ProfilePickerReauthProvider::OnDiceSigninHeaderReceived,

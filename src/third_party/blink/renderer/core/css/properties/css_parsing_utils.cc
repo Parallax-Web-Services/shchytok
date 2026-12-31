@@ -962,7 +962,7 @@ bool IsImageSet(const CSSValueID id) {
   return id == CSSValueID::kWebkitImageSet || id == CSSValueID::kImageSet;
 }
 
-// Consumes a single param(<dashed-ident>, <declaration-value>?) function
+// Consumes a single param(<dashed-ident>: <declaration-value>?) function
 // from |stream|. Returns a CSSParamValuePair on success.
 CSSParamValuePair* ConsumeParam(CSSParserTokenStream& stream,
                                 const CSSParserContext& context,
@@ -983,9 +983,9 @@ CSSParamValuePair* ConsumeParam(CSSParserTokenStream& stream,
       return nullptr;
     }
 
-    // Comma is required per
-    // https://github.com/w3c/csswg-drafts/issues/13767.
-    if (stream.Peek().GetType() != kCommaToken) {
+    // A parameter name and explicit value are separated by a colon per
+    // https://github.com/w3c/csswg-drafts/issues/14275.
+    if (stream.Peek().GetType() != kColonToken) {
       return nullptr;
     }
     stream.Consume();
@@ -1001,6 +1001,9 @@ CSSParamValuePair* ConsumeParam(CSSParserTokenStream& stream,
         /*restricted_value=*/false,
         /*comma_ends_declaration=*/false, important, context);
     if (!data) {
+      return nullptr;
+    }
+    if (data->NeedsVariableResolution()) {
       return nullptr;
     }
     value = MakeGarbageCollected<CSSUnparsedDeclarationValue>(data, &context);
@@ -1075,6 +1078,22 @@ bool ConsumeAnyComponentValue(CSSParserTokenStream& stream) {
   return false;
 }
 
+bool InPermittedIntegerRange(CSSPrimitiveValue::ValueRange value_range,
+                             double value) {
+  switch (value_range) {
+    case CSSPrimitiveValue::ValueRange::kAll:
+      NOTREACHED() << "unexpected value range for integer parsing";
+    case CSSPrimitiveValue::ValueRange::kInteger:
+      return true;
+    case CSSPrimitiveValue::ValueRange::kNonNegative:
+      NOTREACHED() << "unexpected value range for integer parsing";
+    case CSSPrimitiveValue::ValueRange::kNonNegativeInteger:
+      return !(value < 0.0);
+    case CSSPrimitiveValue::ValueRange::kPositiveInteger:
+      return !(value < 1.0);
+  }
+}
+
 }  // namespace
 
 void ConsumeAnyValue(CSSParserTokenStream& stream) {
@@ -1105,7 +1124,7 @@ class MathFunctionParser {
       const CSSParserContext& context,
       CSSParserLocalContext& local_context,
       CSSPrimitiveValue::ValueRange value_range,
-      const Flags parsing_flags = Flags({Flag::AllowPercent}),
+      const Flags parsing_flags = Flags(),
       CSSAnchorQueryTypes allowed_anchor_queries = kCSSAnchorQueryTypesNone,
       const CSSColorChannelMap& color_channel_map = {})
       : stream_(&stream), savepoint_(stream.Save()) {
@@ -1151,31 +1170,21 @@ class MathFunctionParser {
   CSSMathFunctionValue* calc_value_ = nullptr;
 };
 
-CSSPrimitiveValue* ConsumeIntegerInternal(CSSParserTokenStream& stream,
-                                          const CSSParserContext& context,
-                                          CSSParserLocalContext& local_context,
-                                          double minimum_value,
-                                          const bool is_percentage_allowed) {
+CSSPrimitiveValue* ConsumeIntegerInternal(
+    CSSParserTokenStream& stream,
+    const CSSParserContext& context,
+    CSSParserLocalContext& local_context,
+    CSSPrimitiveValue::ValueRange value_range,
+    const bool is_percentage_allowed) {
   const CSSParserToken token = stream.Peek();
   if (token.GetType() == kNumberToken) {
     if (token.GetNumericValueType() == kNumberValueType ||
-        token.NumericValue() < minimum_value) {
+        !InPermittedIntegerRange(value_range, token.NumericValue())) {
       return nullptr;
     }
     return CSSNumericLiteralValue::Create(
         stream.ConsumeIncludingWhitespace().NumericValue(),
         CSSPrimitiveValue::UnitType::kInteger);
-  }
-
-  DCHECK(minimum_value == -std::numeric_limits<double>::max() ||
-         minimum_value == 0 || minimum_value == 1);
-
-  CSSPrimitiveValue::ValueRange value_range =
-      CSSPrimitiveValue::ValueRange::kInteger;
-  if (minimum_value == 0) {
-    value_range = CSSPrimitiveValue::ValueRange::kNonNegativeInteger;
-  } else if (minimum_value == 1) {
-    value_range = CSSPrimitiveValue::ValueRange::kPositiveInteger;
   }
 
   using enum CSSMathExpressionNode::Flag;
@@ -1200,9 +1209,9 @@ CSSPrimitiveValue* ConsumeIntegerInternal(CSSParserTokenStream& stream,
 CSSPrimitiveValue* ConsumeInteger(CSSParserTokenStream& stream,
                                   const CSSParserContext& context,
                                   CSSParserLocalContext& local_context,
-                                  double minimum_value,
+                                  CSSPrimitiveValue::ValueRange value_range,
                                   const bool is_percentage_allowed) {
-  return ConsumeIntegerInternal(stream, context, local_context, minimum_value,
+  return ConsumeIntegerInternal(stream, context, local_context, value_range,
                                 is_percentage_allowed);
 }
 
@@ -1220,28 +1229,16 @@ CSSPrimitiveValue* ConsumeIntegerOrNumberCalc(
     const CSSParserContext& context,
     CSSParserLocalContext& local_context,
     CSSPrimitiveValue::ValueRange value_range) {
-  double minimum_value = -std::numeric_limits<double>::max();
-  switch (value_range) {
-    case CSSPrimitiveValue::ValueRange::kAll:
-      NOTREACHED() << "unexpected value range for integer parsing";
-    case CSSPrimitiveValue::ValueRange::kInteger:
-      minimum_value = -std::numeric_limits<double>::max();
-      break;
-    case CSSPrimitiveValue::ValueRange::kNonNegative:
-      NOTREACHED() << "unexpected value range for integer parsing";
-    case CSSPrimitiveValue::ValueRange::kNonNegativeInteger:
-      minimum_value = 0.0;
-      break;
-    case CSSPrimitiveValue::ValueRange::kPositiveInteger:
-      minimum_value = 1.0;
-      break;
-  }
   if (CSSPrimitiveValue* value =
-          ConsumeInteger(stream, context, local_context, minimum_value)) {
+          ConsumeInteger(stream, context, local_context, value_range)) {
     return value;
   }
 
-  MathFunctionParser math_parser(stream, context, local_context, value_range);
+  using enum CSSMathExpressionNode::Flag;
+  using Flags = CSSMathExpressionNode::Flags;
+
+  MathFunctionParser math_parser(stream, context, local_context, value_range,
+                                 Flags({AllowPercent}));
   if (const CSSMathFunctionValue* calculation = math_parser.Value()) {
     if (calculation->Category() != kCalcNumber) {
       return nullptr;
@@ -1255,7 +1252,8 @@ CSSPrimitiveValue* ConsumePositiveInteger(
     CSSParserTokenStream& stream,
     const CSSParserContext& context,
     CSSParserLocalContext& local_context) {
-  return ConsumeInteger(stream, context, local_context, 1);
+  return ConsumeInteger(stream, context, local_context,
+                        CSSPrimitiveValue::ValueRange::kPositiveInteger);
 }
 
 CSSPrimitiveValue* ConsumeNumber(CSSParserTokenStream& stream,
@@ -1272,7 +1270,10 @@ CSSPrimitiveValue* ConsumeNumber(CSSParserTokenStream& stream,
         stream.ConsumeIncludingWhitespace().NumericValue(),
         token.GetUnitType());
   }
-  MathFunctionParser math_parser(stream, context, local_context, value_range);
+  using enum CSSMathExpressionNode::Flag;
+  using Flags = CSSMathExpressionNode::Flags;
+  MathFunctionParser math_parser(stream, context, local_context, value_range,
+                                 Flags({AllowPercent}));
   if (const CSSMathFunctionValue* calculation = math_parser.Value()) {
     if (calculation->Category() != kCalcNumber) {
       return nullptr;
@@ -1407,7 +1408,10 @@ CSSPrimitiveValue* ConsumePercent(CSSParserTokenStream& stream,
         stream.ConsumeIncludingWhitespace().NumericValue(),
         CSSPrimitiveValue::UnitType::kPercentage);
   }
-  MathFunctionParser math_parser(stream, context, local_context, value_range);
+  using enum CSSMathExpressionNode::Flag;
+  using Flags = CSSMathExpressionNode::Flags;
+  MathFunctionParser math_parser(stream, context, local_context, value_range,
+                                 Flags({AllowPercent}));
   if (const CSSMathFunctionValue* calculation = math_parser.Value()) {
     if (calculation->Category() == kCalcPercent) {
       return math_parser.ConsumeValue();
@@ -1574,8 +1578,7 @@ static CSSPrimitiveValue* ConsumeMathFunctionAngle(
     const CSSParserContext& context,
     CSSParserLocalContext& local_context) {
   MathFunctionParser math_parser(stream, context, local_context,
-                                 CSSPrimitiveValue::ValueRange::kAll,
-                                 CSSMathExpressionNode::Flags());
+                                 CSSPrimitiveValue::ValueRange::kAll);
   if (const CSSMathFunctionValue* calculation = math_parser.Value()) {
     if (calculation->Category() != kCalcAngle) {
       return nullptr;
@@ -1616,8 +1619,7 @@ CSSPrimitiveValue* ConsumeTime(CSSParserTokenStream& stream,
     }
     return nullptr;
   }
-  MathFunctionParser math_parser(stream, context, local_context, value_range,
-                                 CSSMathExpressionNode::Flags());
+  MathFunctionParser math_parser(stream, context, local_context, value_range);
   if (const CSSMathFunctionValue* calculation = math_parser.Value()) {
     if (calculation->Category() == kCalcTime) {
       return math_parser.ConsumeValue();
@@ -1645,8 +1647,7 @@ CSSPrimitiveValue* ConsumeResolution(CSSParserTokenStream& stream,
   }
 
   MathFunctionParser math_parser(stream, context, local_context,
-                                 CSSPrimitiveValue::ValueRange::kNonNegative,
-                                 CSSMathExpressionNode::Flags());
+                                 CSSPrimitiveValue::ValueRange::kNonNegative);
   const CSSMathFunctionValue* math_value = math_parser.Value();
   if (math_value && math_value->IsResolution()) {
     return math_parser.ConsumeValue();
@@ -1728,10 +1729,10 @@ CSSFunctionValue* ConsumeIdentFunction(CSSParserTokenStream& stream,
       values.push_back(string_value);
       continue;
     }
-    if (CSSValue* integer_value = ConsumeInteger(
-            stream, context, local_context,
-            /*minimum_value=*/-std::numeric_limits<double>::max(),
-            /*is_percentage_allowed=*/false)) {
+    if (CSSValue* integer_value =
+            ConsumeInteger(stream, context, local_context,
+                           CSSPrimitiveValue::ValueRange::kInteger,
+                           /*is_percentage_allowed=*/false)) {
       // TODO(crbug.com/488111037): Add support for random() inside ident().
       if (integer_value->HasRandomFunctions()) {
         return nullptr;
@@ -2133,10 +2134,7 @@ static std::optional<ColorInterpolationSpace> ConsumeColorInterpolationSpace(
     ConsumeIdent(stream);
     auto& color_space = read_color_space.value();
     std::optional<Color::HueInterpolationMethod> read_hue{};
-    if (color_space == Color::ColorSpace::kHSL ||
-        color_space == Color::ColorSpace::kHWB ||
-        color_space == Color::ColorSpace::kLch ||
-        color_space == Color::ColorSpace::kOklch) {
+    if (Color::HueComponentIndex(color_space)) {
       switch (stream.Peek().Id()) {
         case CSSValueID::kShorter:
           read_hue = Color::HueInterpolationMethod::kShorter;
@@ -2179,15 +2177,35 @@ static std::optional<ColorInterpolationSpace> ConsumeColorInterpolationSpace(
 
 namespace {
 
-bool IsAllowedValueInParserContext(
-    const CSSValue* value,
-    const ColorParserContext& color_parser_context) {
-  if (auto* primitive_value = DynamicTo<CSSPrimitiveValue>(value)) {
-    return (color_parser_context.InElementContext() ||
-            !primitive_value->IsElementDependent()) &&
-           (color_parser_context.InPropertyContext() ||
-            !primitive_value->HasRandomFunctions());
+// Consumes a `<color> && <percentage [0,100]>?` argument of color-mix() and
+// appends it to `items`. Returns false if the argument is invalid.
+bool ConsumeColorMixItem(CSSParserTokenStream& stream,
+                         const CSSParserContext& context,
+                         CSSParserLocalContext& local_context,
+                         const ColorParserContext& color_parser_context,
+                         cssvalue::CSSColorMixValue::ItemVector& items) {
+  CSSValue* color =
+      ConsumeColor(stream, context, local_context, color_parser_context);
+  CSSPrimitiveValue* percentage = ConsumePercent(
+      stream, context, local_context, CSSPrimitiveValue::ValueRange::kAll);
+  if (!IsAllowedColorValue(percentage, color_parser_context)) {
+    return false;
   }
+  if (!color) {
+    color = ConsumeColor(stream, context, local_context, color_parser_context);
+    if (!color) {
+      return false;
+    }
+  }
+  // Only literals are range-checked when parsing; numeric functions such as
+  // calc() are clamped later instead.
+  // https://drafts.csswg.org/css-values-4/#functional-numeric
+  if (auto* numeric = DynamicTo<CSSNumericLiteralValue>(percentage);
+      numeric && (numeric->ComputePercentage() < 0.0 ||
+                  numeric->ComputePercentage() > 100.0)) {
+    return false;
+  }
+  items.push_back(cssvalue::CSSColorMixItem{color, percentage});
   return true;
 }
 
@@ -2223,51 +2241,17 @@ CSSValue* ConsumeColorMixFunction(
       return nullptr;
     }
 
-    CSSValue* color1 =
-        ConsumeColor(stream, context, local_context, color_parser_context);
-    CSSPrimitiveValue* p1 = ConsumePercent(stream, context, local_context,
-                                           CSSPrimitiveValue::ValueRange::kAll);
-    if (!IsAllowedValueInParserContext(p1, color_parser_context)) {
+    cssvalue::CSSColorMixValue::ItemVector items;
+    items.reserve(2);
+    if (!ConsumeColorMixItem(stream, context, local_context,
+                             color_parser_context, items)) {
       return nullptr;
     }
-    // Color can come after the percentage
-    if (!color1) {
-      color1 =
-          ConsumeColor(stream, context, local_context, color_parser_context);
-      if (!color1) {
-        return nullptr;
-      }
-    }
-    // Reject negative values and values > 100%, but not calc() values.
-    if (auto* p1_numeric = DynamicTo<CSSNumericLiteralValue>(p1);
-        p1_numeric && (p1_numeric->ComputePercentage() < 0.0 ||
-                       p1_numeric->ComputePercentage() > 100.0)) {
-      return nullptr;
-    }
-
     if (!ConsumeCommaIncludingWhitespace(stream)) {
       return nullptr;
     }
-
-    CSSValue* color2 =
-        ConsumeColor(stream, context, local_context, color_parser_context);
-    CSSPrimitiveValue* p2 = ConsumePercent(stream, context, local_context,
-                                           CSSPrimitiveValue::ValueRange::kAll);
-    if (!IsAllowedValueInParserContext(p2, color_parser_context)) {
-      return nullptr;
-    }
-    // Color can come after the percentage
-    if (!color2) {
-      color2 =
-          ConsumeColor(stream, context, local_context, color_parser_context);
-      if (!color2) {
-        return nullptr;
-      }
-    }
-    // Reject negative values and values > 100%, but not calc() values.
-    if (auto* p2_numeric = DynamicTo<CSSNumericLiteralValue>(p2);
-        p2_numeric && (p2_numeric->ComputePercentage() < 0.0 ||
-                       p2_numeric->ComputePercentage() > 100.0)) {
+    if (!ConsumeColorMixItem(stream, context, local_context,
+                             color_parser_context, items)) {
       return nullptr;
     }
 
@@ -2277,7 +2261,7 @@ CSSValue* ConsumeColorMixFunction(
 
     guard.Release();
     result = MakeGarbageCollected<cssvalue::CSSColorMixValue>(
-        color1, color2, p1, p2, color_space, hue_interpolation_method);
+        std::move(items), color_space, hue_interpolation_method);
   }
   stream.ConsumeWhitespace();
 
@@ -2303,7 +2287,6 @@ CSSValue* ConsumeContrastColorFunction(
     const CSSParserContext& context,
     CSSParserLocalContext& local_context,
     const ColorParserContext& color_parser_context) {
-  CHECK(RuntimeEnabledFeatures::CSSContrastColorEnabled());
   DCHECK_EQ(stream.Peek().FunctionId(), CSSValueID::kContrastColor);
 
   CSSParserTokenStream::RestoringBlockGuard guard(stream);
@@ -2348,8 +2331,8 @@ std::optional<Color> ParseQuirkyHexColor(CSSParserTokenStream& stream) {
     if (token.GetType() == kNumberToken) {  // e.g. 112233
       color = String::Number(static_cast<int>(token.NumericValue()));
     } else {  // e.g. 0001FF
-      color = StrCat({String::Number(static_cast<int>(token.NumericValue())),
-                      token.Value()});
+      color =
+          Format("{}{}", static_cast<int>(token.NumericValue()), token.Value());
     }
     while (color.length() < 6) {
       color = StrCat({"0", color});
@@ -2406,8 +2389,7 @@ CSSValue* ConsumeColor(CSSParserTokenStream& stream,
                                      color_parser_context);
   }
 
-  if (RuntimeEnabledFeatures::CSSContrastColorEnabled() &&
-      stream.Peek().FunctionId() == CSSValueID::kContrastColor) {
+  if (stream.Peek().FunctionId() == CSSValueID::kContrastColor) {
     return ConsumeContrastColorFunction(stream, context, local_context,
                                         color_parser_context);
   }
@@ -2475,6 +2457,18 @@ CSSValue* ConsumeAbsoluteColor(CSSParserTokenStream& stream,
                                CSSParserLocalContext& local_context) {
   return ConsumeColor(stream, context, local_context,
                       ColorParserContext::AbsoluteColorContext());
+}
+
+bool IsAllowedColorValue(const CSSValue* value,
+                         const ColorParserContext& color_parser_context) {
+  if (const CSSPrimitiveValue* primitive_value =
+          DynamicTo<CSSPrimitiveValue>(value)) {
+    return (color_parser_context.InElementContext() ||
+            !primitive_value->IsElementDependent()) &&
+           (color_parser_context.InPropertyContext() ||
+            !primitive_value->HasRandomFunctions());
+  }
+  return true;
 }
 
 CSSValue* ConsumeColorWithoutElementAndPropertyContext(
@@ -2980,7 +2974,10 @@ static CSSPrimitiveValue* ConsumeGradientAngleOrPercent(
   if (token.GetType() == kPercentageToken) {
     return ConsumePercent(stream, context, local_context, value_range);
   }
-  MathFunctionParser math_parser(stream, context, local_context, value_range);
+  using enum CSSMathExpressionNode::Flag;
+  using Flags = CSSMathExpressionNode::Flags;
+  MathFunctionParser math_parser(stream, context, local_context, value_range,
+                                 Flags({AllowPercent}));
   if (const CSSMathFunctionValue* calculation = math_parser.Value()) {
     CalculationResultCategory category = calculation->Category();
     if (category == kCalcAngle || category == kCalcPercent ||
@@ -4414,20 +4411,9 @@ bool FontFamilyNeedsQuoting(const AtomicString& string) {
           !can_serialize_unquoted);
 }
 
-// https://drafts.csswg.org/css-cascade/#default
-bool IsRevertKeyword(StringView keyword) {
-  return EqualIgnoringAsciiCase(keyword, "revert");
-}
-
 // https://drafts.csswg.org/css-values-4/#identifier-value
 bool IsDefaultKeyword(StringView keyword) {
   return EqualIgnoringAsciiCase(keyword, "default");
-}
-
-// https://drafts.csswg.org/css-syntax/#typedef-hash-token
-bool IsHashIdentifier(const CSSParserToken& token) {
-  return token.GetType() == kHashToken &&
-         token.GetHashTokenType() == kHashTokenId;
 }
 
 bool IsDashedIdent(const CSSParserToken& token) {
@@ -4471,14 +4457,6 @@ CSSValue* ConsumeCSSWideKeyword(CSSParserTokenStream& stream,
     default:
       NOTREACHED();
   }
-}
-
-bool IsTimelineName(const CSSParserToken& token) {
-  if (token.GetType() == kStringToken) {
-    return true;
-  }
-  return token.GetType() == kIdentToken &&
-         IsCustomIdent<CSSValueID::kNone>(token.Id());
 }
 
 CSSValue* ConsumeSelfPositionOverflowPosition(
@@ -4807,13 +4785,6 @@ CSSValue* ConsumeTimelineRangeNameAndPercent(
   }
   list->Append(*percentage);
   return list;
-}
-
-CSSValue* ConsumeAnimationDelay(CSSParserTokenStream& stream,
-                                const CSSParserContext& context,
-                                CSSParserLocalContext& local_context) {
-  return ConsumeTime(stream, context, local_context,
-                     CSSPrimitiveValue::ValueRange::kAll);
 }
 
 CSSValue* ConsumeAnimationRange(CSSParserTokenStream& stream,
@@ -5501,11 +5472,11 @@ bool ParseBackgroundOrMask(bool important,
           }
         }
 
-        if (shorthand_id == CSSPropertyID::kMask) {
-          longhands[i].push_back(To<Longhand>(property).InitialValue());
-        } else {
-          longhands[i].push_back(CSSInitialValue::Create());
-        }
+        // Store the property's actual initial value rather than the 'initial'
+        // keyword, so that reading a longhand back reports its canonical
+        // initial value (e.g. 'scroll' for background-attachment) as required
+        // by https://drafts.csswg.org/cssom/#serialize-a-css-value.
+        longhands[i].push_back(To<Longhand>(property).InitialValue());
       }
     }
   } while (ConsumeCommaIncludingWhitespace(stream));
@@ -5517,7 +5488,8 @@ bool ParseBackgroundOrMask(bool important,
     if (property.IDEquals(CSSPropertyID::kBackgroundColor)) {
       // There can only be one background-color (we've verified this earlier,
       // by means of previous_layer_had_background_color), so pick out only
-      // the last one (any others will just be “initial” over and over again).
+      // the last one (any others will just be its initial value over and
+      // over again).
       longhand = longhands[i].back().Get();
     } else {
       // To conserve memory we don't wrap a single value in a list.
@@ -5805,32 +5777,29 @@ CSSValue* ConsumeCornerShape(CSSParserTokenStream& stream,
   return MakeGarbageCollected<cssvalue::CSSSuperellipseValue>(*param);
 }
 
-bool ConsumeCorner(CSSParserTokenStream& stream,
-                   const CSSParserContext& context,
-                   CSSParserLocalContext& local_context,
-                   CSSValue*& radius,
-                   CSSValue*& shape) {
-  if (stream.Peek().GetType() == kIdentToken &&
-      stream.Peek().Id() == CSSValueID::kNormal) {
-    ConsumeIdent(stream);
-    radius = MakeGarbageCollected<CSSValuePair>(
-        CSSNumericLiteralValue::Create(0, CSSPrimitiveValue::UnitType::kPixels),
-        CSSNumericLiteralValue::Create(0, CSSPrimitiveValue::UnitType::kPixels),
-        CSSValuePair::kDropIdenticalValues);
-    shape = CSSIdentifierValue::Create(CSSValueID::kRound);
-    return true;
+CSSValue* ConsumeSingleCornerRadius(CSSParserTokenStream& stream,
+                                    const CSSParserContext& context,
+                                    CSSParserLocalContext& local_context) {
+  CSSParserSavePoint savepoint(stream);
+  CSSValue* horizontal =
+      ConsumeLengthOrPercent(stream, context, local_context,
+                             CSSPrimitiveValue::ValueRange::kNonNegative);
+  if (!horizontal) {
+    return nullptr;
   }
-
-  shape = ConsumeCornerShape(stream, context, local_context);
-  radius = ParseBorderRadiusCorner(stream, context, local_context);
-  if (!radius) {
-    return false;
+  const bool slash_separated = ConsumeSlashIncludingWhitespace(stream);
+  CSSValue* vertical =
+      ConsumeLengthOrPercent(stream, context, local_context,
+                             CSSPrimitiveValue::ValueRange::kNonNegative);
+  if (!vertical) {
+    if (slash_separated) {
+      return nullptr;
+    }
+    vertical = horizontal;
   }
-
-  if (!shape) {
-    shape = ConsumeCornerShape(stream, context, local_context);
-  }
-  return shape != nullptr;
+  savepoint.Release();
+  return MakeGarbageCollected<CSSValuePair>(horizontal, vertical,
+                                            CSSValuePair::kDropIdenticalValues);
 }
 
 CSSValue* ParseBorderWidthSide(CSSParserTokenStream& stream,
@@ -7281,7 +7250,7 @@ CSSValue* ConsumeGridLine(CSSParserTokenStream& stream,
     CSSCustomIdentValue* line_name = nullptr;
     do {
       if (!span_count) {
-        span_count = ConsumeInteger(stream, context, local_context, 1.0);
+        span_count = ConsumePositiveInteger(stream, context, local_context);
         if (span_count) {
           continue;
         }
@@ -7859,9 +7828,9 @@ CSSValue* ConsumeHangingPunctuation(CSSParserTokenStream& stream) {
   return list;
 }
 
-CSSValue* ConsumeFlowTolerance(CSSParserTokenStream& stream,
-                               const CSSParserContext& context,
-                               CSSParserLocalContext& local_context) {
+CSSValue* ConsumeFitTolerance(CSSParserTokenStream& stream,
+                              const CSSParserContext& context,
+                              CSSParserLocalContext& local_context) {
   if (stream.Peek().Id() == CSSValueID::kNormal ||
       stream.Peek().Id() == CSSValueID::kInfinite) {
     return ConsumeIdent(stream);
@@ -8445,16 +8414,16 @@ const CSSValuePair* ConsumeShapeCommandEndPoint(
     const CSSParserContext& context,
     CSSParserLocalContext& local_context,
     CSSValueID& point_origin) {
-  point_origin = args.ConsumeIncludingWhitespace().Id();
-  switch (point_origin) {
-    case CSSValueID::kTo:
-      return ConsumePosition(args, context, local_context,
-                             UnitlessQuirk::kForbid, std::nullopt);
-    case CSSValueID::kBy:
-      return ConsumeCoordinatePair(args, context, local_context);
-    default:
-      return nullptr;
+  point_origin = args.Peek().Id();
+  if (!IdentMatches<CSSValueID::kTo, CSSValueID::kBy>(point_origin)) {
+    return nullptr;
   }
+  args.ConsumeIncludingWhitespace();
+  if (point_origin == CSSValueID::kTo) {
+    return ConsumePosition(args, context, local_context, UnitlessQuirk::kForbid,
+                           std::nullopt);
+  }
+  return ConsumeCoordinatePair(args, context, local_context);
 }
 
 const CSSValuePair* ConsumeShapeCommandControlPoint(
@@ -8493,9 +8462,9 @@ const CSSValuePair* ConsumeShapeCommandControlPoint(
   if (args.AtEnd()) {
     return nullptr;
   }
-  control_point_origin = args.ConsumeIncludingWhitespace().Id();
-  if (IdentMatches<CSSValueID::kStart, CSSValueID::kEnd, CSSValueID::kOrigin>(
-          control_point_origin)) {
+  if (PeekedIdentMatches<CSSValueID::kStart, CSSValueID::kEnd,
+                         CSSValueID::kOrigin>(args)) {
+    control_point_origin = args.ConsumeIncludingWhitespace().Id();
     return control_point;
   }
   return nullptr;
@@ -8537,7 +8506,11 @@ cssvalue::CSSShapeValue* ConsumeBasicShapeShape(
   HeapVector<Member<const CSSShapeCommand>> commands;
   while (!args.AtEnd()) {
     CSSValueID end_point_origin = CSSValueID::kInvalid;
-    CSSValueID command_type = args.ConsumeIncludingWhitespace().Id();
+    CSSValueID command_type = args.Peek().Id();
+    if (command_type == CSSValueID::kInvalid) {
+      return nullptr;
+    }
+    args.ConsumeIncludingWhitespace();
     switch (command_type) {
       // https://drafts.csswg.org/css-shapes-2/#typedef-shape-move-command
       // <move-command> = move <command-end-point>
@@ -8572,7 +8545,11 @@ cssvalue::CSSShapeValue* ConsumeBasicShapeShape(
       // position component
       case CSSValueID::kHline:
       case CSSValueID::kVline: {
-        end_point_origin = args.ConsumeIncludingWhitespace().Id();
+        end_point_origin = args.Peek().Id();
+        if (end_point_origin == CSSValueID::kInvalid) {
+          return nullptr;
+        }
+        args.ConsumeIncludingWhitespace();
         bool horizontal_edge = command_type == CSSValueID::kVline;
         bool vertical_edge = !horizontal_edge;
         const CSSValue* end_point = nullptr;
@@ -9144,6 +9121,58 @@ bool ConsumeRadii(std::array<CSSValue*, 4>& horizontal_radii,
   return true;
 }
 
+std::optional<std::pair<CSSValue*, CSSValue*>>
+ConsumeBorderRadiusCornerShorthand(CSSParserTokenStream& stream,
+                                   const CSSParserContext& context,
+                                   CSSParserLocalContext& local_context) {
+  std::array<CSSValue*, 2> horizontal_radii = {nullptr};
+  std::array<CSSValue*, 2> vertical_radii = {nullptr};
+
+  wtf_size_t horizontal_value_count = 0;
+  for (;
+       horizontal_value_count < 2 && stream.Peek().GetType() != kDelimiterToken;
+       ++horizontal_value_count) {
+    horizontal_radii[horizontal_value_count] =
+        ConsumeLengthOrPercent(stream, context, local_context,
+                               CSSPrimitiveValue::ValueRange::kNonNegative);
+    if (!horizontal_radii[horizontal_value_count]) {
+      break;
+    }
+  }
+  if (horizontal_value_count == 0) {
+    return std::nullopt;
+  }
+  if (!horizontal_radii[1]) {
+    horizontal_radii[1] = horizontal_radii[0];
+  }
+
+  if (ConsumeSlashIncludingWhitespace(stream)) {
+    for (wtf_size_t i = 0; i < 2; ++i) {
+      vertical_radii[i] =
+          ConsumeLengthOrPercent(stream, context, local_context,
+                                 CSSPrimitiveValue::ValueRange::kNonNegative);
+      if (!vertical_radii[i]) {
+        break;
+      }
+    }
+    if (!vertical_radii[0]) {
+      return std::nullopt;
+    }
+    if (!vertical_radii[1]) {
+      vertical_radii[1] = vertical_radii[0];
+    }
+  } else {
+    vertical_radii[0] = horizontal_radii[0];
+    vertical_radii[1] = horizontal_radii[1];
+  }
+
+  return std::make_pair(
+      MakeGarbageCollected<CSSValuePair>(horizontal_radii[0], vertical_radii[0],
+                                         CSSValuePair::kDropIdenticalValues),
+      MakeGarbageCollected<CSSValuePair>(horizontal_radii[1], vertical_radii[1],
+                                         CSSValuePair::kDropIdenticalValues));
+}
+
 CSSValue* ConsumeBasicShape(CSSParserTokenStream& stream,
                             const CSSParserContext& context,
                             CSSParserLocalContext& local_context,
@@ -9651,14 +9680,9 @@ CSSValue* ParseSpacing(CSSParserTokenStream& stream,
   if (stream.Peek().Id() == CSSValueID::kNormal) {
     return ConsumeIdent(stream);
   }
-  if (RuntimeEnabledFeatures::CSSLetterAndWordSpacingPercentageEnabled()) {
-    return ConsumeLengthOrPercent(stream, context, local_context,
-                                  CSSPrimitiveValue::ValueRange::kAll,
-                                  UnitlessQuirk::kAllow);
-  }
-  return ConsumeLength(stream, context, local_context,
-                       CSSPrimitiveValue::ValueRange::kAll,
-                       UnitlessQuirk::kAllow);
+  return ConsumeLengthOrPercent(stream, context, local_context,
+                                CSSPrimitiveValue::ValueRange::kAll,
+                                UnitlessQuirk::kAllow);
 }
 
 CSSValue* ConsumeSingleContainerName(CSSParserTokenStream& stream,

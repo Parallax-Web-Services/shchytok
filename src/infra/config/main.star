@@ -241,6 +241,7 @@ chromium_luci.configure_targets(
             "chromeos-betty-finch": True,
             "ci_only": True,
             "crosier-no-arc": True,
+            "experiments": True,
             "gce": True,
             "gpu_enable_metal_debug_layers": True,
             "gpu_force_angle_d3d11": True,
@@ -248,7 +249,6 @@ chromium_luci.configure_targets(
             "gpu_force_angle_gles": True,
             "gpu_force_angle_metal": True,
             "gpu_force_angle_swiftshader": True,
-            "gpu_force_angle_vulkan": True,
             "gpu_force_command_decoder_passthrough": True,
             "gpu_force_command_decoder_validating": True,
             "gpu_force_high_performance_gpu": True,
@@ -271,7 +271,6 @@ chromium_luci.configure_targets(
             "linux_gpu_high_tier_ai_wpt_dimensions": True,
             "linux_gpu_high_tier_gemma4_ai_wpt_dimensions": targets.IGNORE_UNUSED,
             "long_skylab_timeout": True,
-            "mac_14_x64": True,
             "mac_default_arm64": True,
             "mac_15_x64": True,
             "mac_toolchain": True,
@@ -295,6 +294,8 @@ chromium_luci.configure_targets(
             "win-arm64": True,
             "win10": True,
             "win10-any": True,
+            "win_cpu_ai_wpt_dimensions": targets.IGNORE_UNUSED,
+            "win_gpu_ai_wpt_dimensions": targets.IGNORE_UNUSED,
             "win_gpu_gemma4_ai_wpt_dimensions": targets.IGNORE_UNUSED,
             "xcode_27_main": True,
             "xctest": True,
@@ -320,9 +321,10 @@ chromium_luci.configure_targets(
             "linux_intel_uhd_630_experimental": targets.IGNORE_UNUSED,
             "linux_intel_uhd_630_stable": targets.IGNORE_UNUSED,
             "linux_intel_uhd_770_stable": targets.IGNORE_UNUSED,
+            "linux_intel_uhd_770_wayland_stable": targets.IGNORE_UNUSED,
             "linux_nvidia_gtx_1660_experimental": targets.IGNORE_UNUSED,
             "linux_nvidia_gtx_1660_stable": targets.IGNORE_UNUSED,
-            "linux_nvidia_rtx_4070_super_stable": targets.IGNORE_UNUSED,
+            "linux_nvidia_rtx_4070_super_wayland_stable": targets.IGNORE_UNUSED,
             "mac_arm64_apple_m1_gpu_experimental": targets.IGNORE_UNUSED,
             "mac_arm64_apple_m1_gpu_stable": targets.IGNORE_UNUSED,
             "mac_arm64_apple_m2_retina_gpu_experimental": targets.IGNORE_UNUSED,
@@ -408,7 +410,7 @@ luci.realm(
         ),
         # Allow everyone to view Turbo CI workflows
         luci.binding(
-            roles = "role/turboci.nodeReaderExternal",
+            roles = "role/turboci.externalReader",
             groups = "all",
         ),
         # Other roles are inherited from @root which grants them to group:all.
@@ -422,6 +424,11 @@ luci.realm(
         luci.binding(
             roles = "role/resultdb.invocationCreator",
             groups = "project-chromium-ci-task-accounts",
+        ),
+        # Allow everyone to view Turbo CI workflows
+        luci.binding(
+            roles = "role/turboci.externalReader",
+            groups = "all",
         ),
     ],
 )
@@ -446,7 +453,7 @@ luci.realm(
         ),
         # Allow everyone to view Turbo CI workflows
         luci.binding(
-            roles = "role/turboci.nodeReaderExternal",
+            roles = "role/turboci.externalReader",
             groups = "all",
         ),
     ],
@@ -538,10 +545,10 @@ exec("@chromium-targets//declarations.star")
 
 exec("//notifiers.star")
 
-exec("//subprojects/build/subproject.star")
 exec("//subprojects/chrome/subproject.star")
 exec("//subprojects/chromium/subproject.star")
 exec("//subprojects/infra/subproject.star")
+branches.exec("//subprojects/build/subproject.star")
 branches.exec("//subprojects/codesearch/subproject.star")
 branches.exec("//subprojects/findit/subproject.star")
 branches.exec("//subprojects/flakiness/subproject.star")

@@ -239,10 +239,13 @@ void xsltNormalizeCompSteps(void *payload,
     xsltStylesheetPtr style = data;
     int ix;
 
-    for (ix = 0; ix < comp->nbStep; ix++) {
-        comp->steps[ix].previousExtra += style->extrasNr;
-        comp->steps[ix].indexExtra += style->extrasNr;
-        comp->steps[ix].lenExtra += style->extrasNr;
+    while (comp != NULL) {
+        for (ix = 0; ix < comp->nbStep; ix++) {
+            comp->steps[ix].previousExtra += style->extrasNr;
+            comp->steps[ix].indexExtra += style->extrasNr;
+            comp->steps[ix].lenExtra += style->extrasNr;
+        }
+        comp = comp->next;
     }
 }
 
@@ -581,6 +584,15 @@ xsltTestCompMatchDirect(xsltTransformContextPtr ctxt, xsltCompMatchPtr comp,
 	    nocache = 1;
 
 	if (nocache == 0) {
+	    /*
+	     * xmlXPathEval can re-enter this function for the same cache
+	     * slot, e.g. through a lazily evaluated global variable whose
+	     * value runs xsl:number. The nested call may free or replace
+	     * the cached object, so re-read it instead of using the value
+	     * read before the evaluation.
+	     */
+	    list = (xmlXPathObjectPtr)
+		XSLT_RUNTIME_EXTRA_LST(ctxt, sel->lenExtra);
 	    if (list != NULL)
 		xmlXPathFreeObject(list);
 	    list = newlist;
@@ -1156,19 +1168,28 @@ xsltCompMatchClearCache(xsltTransformContextPtr ctxt, xsltCompMatchPtr comp) {
     xsltStepOpPtr sel;
     xmlXPathObjectPtr list;
 
-    if ((ctxt == NULL) || (comp == NULL))
+    if (ctxt == NULL)
         return;
 
-    sel = &comp->steps[0];
-    list = (xmlXPathObjectPtr) XSLT_RUNTIME_EXTRA_LST(ctxt, sel->lenExtra);
+    while (comp != NULL) {
+        /*
+         * xsltTestCompMatchDirect caches only in comp->steps[0] so we don't
+         * need to look at other steps.
+         */
+        if (comp->nbStep > 0) {
+            sel = &comp->steps[0];
+            list = (xmlXPathObjectPtr) XSLT_RUNTIME_EXTRA_LST(ctxt, sel->lenExtra);
 
-    if (list != NULL) {
-        xmlXPathFreeObject(list);
+            if (list != NULL) {
+                xmlXPathFreeObject(list);
 
-        XSLT_RUNTIME_EXTRA_LST(ctxt, sel->lenExtra) = NULL;
-        XSLT_RUNTIME_EXTRA(ctxt, sel->previousExtra, ptr) = NULL;
-        XSLT_RUNTIME_EXTRA(ctxt, sel->indexExtra, ival) = 0;
-        XSLT_RUNTIME_EXTRA_FREE(ctxt, sel->lenExtra) = NULL;
+                XSLT_RUNTIME_EXTRA_LST(ctxt, sel->lenExtra) = NULL;
+                XSLT_RUNTIME_EXTRA(ctxt, sel->previousExtra, ptr) = NULL;
+                XSLT_RUNTIME_EXTRA(ctxt, sel->indexExtra, ival) = 0;
+                XSLT_RUNTIME_EXTRA_FREE(ctxt, sel->lenExtra) = NULL;
+            }
+        }
+        comp = comp->next;
     }
 }
 
@@ -2093,7 +2114,7 @@ xsltAddTemplate(xsltStylesheetPtr style, xsltTemplatePtr cur,
 	    pat->mode = xmlDictLookup(style->dict, mode, -1);
 	if (modeURI != NULL)
 	    pat->modeURI = xmlDictLookup(style->dict, modeURI, -1);
-	if (priority != XSLT_PAT_NO_PRIORITY)
+	if ((priority != XSLT_PAT_NO_PRIORITY) && !xmlXPathIsNaN(priority))
 	    pat->priority = priority;
 
 	/*

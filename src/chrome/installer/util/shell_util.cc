@@ -400,13 +400,10 @@ void GetShellIntegrationEntries(
   entries->push_back(std::make_unique<RegistryEntry>(
       capabilities + L"\\FileAssociations", L".pdf", GetPDFProgId(suffix)));
 
-  for (int i = 0;
-       UNSAFE_TODO(ShellUtil::kPotentialProtocolAssociations[i]) != nullptr;
-       i++) {
-    entries->push_back(std::make_unique<RegistryEntry>(
-        capabilities + L"\\URLAssociations",
-        UNSAFE_TODO(ShellUtil::kPotentialProtocolAssociations[i]),
-        html_prog_id));
+  for (std::wstring_view proto : ShellUtil::kPotentialProtocolAssociations) {
+    entries->push_back(
+        std::make_unique<RegistryEntry>(capabilities + L"\\URLAssociations",
+                                        std::wstring(proto), html_prog_id));
   }
 
   // Add the direct launch URL scheme if one is defined for this mode.
@@ -540,23 +537,18 @@ void GetXPStyleDefaultBrowserUserEntries(
     std::vector<std::unique_ptr<RegistryEntry>>* entries) {
   // File extension associations.
   std::wstring html_prog_id(GetBrowserProgId(suffix));
-  for (int i = 0;
-       UNSAFE_TODO(ShellUtil::kDefaultFileAssociations[i]) != nullptr; i++) {
-    GetAppDefaultRegistrationEntries(
-        html_prog_id, UNSAFE_TODO(ShellUtil::kDefaultFileAssociations[i]), true,
-        entries);
+  for (std::wstring_view ext : ShellUtil::kDefaultFileAssociations) {
+    GetAppDefaultRegistrationEntries(html_prog_id, std::wstring(ext), true,
+                                     entries);
   }
 
   // Protocols associations.
   std::wstring chrome_open = ShellUtil::GetChromeShellOpenCmd(chrome_exe);
   std::wstring chrome_icon = ShellUtil::FormatIconLocation(
       chrome_exe, install_static::GetAppIconResourceIndex());
-  for (int i = 0;
-       UNSAFE_TODO(ShellUtil::kBrowserProtocolAssociations[i]) != nullptr;
-       i++) {
-    GetXPStyleUserProtocolEntries(
-        UNSAFE_TODO(ShellUtil::kBrowserProtocolAssociations[i]), chrome_icon,
-        chrome_open, entries);
+  for (std::wstring_view proto : ShellUtil::kBrowserProtocolAssociations) {
+    GetXPStyleUserProtocolEntries(std::wstring(proto), chrome_icon, chrome_open,
+                                  entries);
   }
 
   // start->Internet shortcut.
@@ -909,8 +901,11 @@ base::win::ShortcutProperties TranslateShortcutProperties(
     shortcut_properties.set_working_dir(properties.target.DirName());
   }
 
-  if (properties.has_arguments())
+  if (properties.has_arguments()) {
     shortcut_properties.set_arguments(properties.arguments);
+  } else if (properties.has_arguments_to_merge()) {
+    shortcut_properties.set_arguments_to_merge(properties.arguments);
+  }
 
   if (properties.has_description())
     shortcut_properties.set_description(properties.description);
@@ -1169,6 +1164,7 @@ bool ShortcutOpListOrRemoveUnknownArgs(
       switches::kApp,
       switches::kAppId,
       switches::kProfileDirectory,
+      switches::kSourceShortcutLocation,
   };
   base::CommandLine desired_args(base::CommandLine::NO_PROGRAM);
   desired_args.CopySwitchesFrom(current_args, kept_switches);
@@ -1353,7 +1349,6 @@ bool RegisterChromeBrowserImpl(const base::FilePath& chrome_exe,
                                     &progid_and_appreg_entries);
     GetShellIntegrationEntries(chrome_exe, suffix, &shell_entries);
     GetDirectLaunchEntries(chrome_exe, &shell_entries);
-    const std::wstring html_prog_id = GetBrowserProgId(suffix);
     return ShellUtil::AddRegistryEntries(root, progid_and_appreg_entries,
                                          best_effort_no_rollback) &&
            ShellUtil::AddRegistryEntries(root, shell_entries,
@@ -1510,13 +1505,6 @@ const wchar_t* ShellUtil::kAppPathsRegistryKey =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths";
 const wchar_t* ShellUtil::kAppPathsRegistryPathName = L"Path";
 
-const wchar_t* ShellUtil::kDefaultFileAssociations[] = {
-    L".htm", L".html", L".shtml", L".xht", L".xhtml", nullptr};
-const wchar_t* ShellUtil::kBrowserProtocolAssociations[] = {L"http", L"https",
-                                                            nullptr};
-const wchar_t* ShellUtil::kPotentialProtocolAssociations[] = {
-    L"http", L"https", L"irc",   L"mailto", L"mms", L"news",   L"nntp",
-    L"sms",  L"smsto", L"snews", L"tel",    L"urn", L"webcal", nullptr};
 const wchar_t* ShellUtil::kRegUrlProtocol = L"URL Protocol";
 const wchar_t* ShellUtil::kRegApplication = L"\\Application";
 const wchar_t* ShellUtil::kRegAppUserModelId = L"AppUserModelId";
@@ -2305,9 +2293,6 @@ bool ShellUtil::AddFileAssociations(
 
 // static
 bool ShellUtil::DeleteFileAssociations(const std::wstring& app_prog_id) {
-  const std::wstring app_prog_id_path =
-      base::StrCat({kRegClasses, kFilePathSeparator, app_prog_id});
-
   // Get the list of file handler ProgIds for the app. Do this before the
   // `app_prog_id` key is deleted.
   const std::vector<std::wstring> file_handler_prog_ids =
@@ -2514,8 +2499,6 @@ std::wstring ShellUtil::GetAppName(const std::wstring& prog_id) {
 // static
 base::FilePath ShellUtil::GetApplicationPathForProgId(
     const std::wstring& prog_id) {
-  std::wstring prog_id_path =
-      base::StrCat({kRegClasses, kFilePathSeparator, prog_id});
   std::wstring shell_open_key =
       base::StrCat({kRegClasses, kFilePathSeparator, prog_id, kRegShellOpen});
   std::wstring command_line;

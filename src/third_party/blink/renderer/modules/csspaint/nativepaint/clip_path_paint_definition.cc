@@ -241,6 +241,9 @@ bool IsClipPathNone(const CSSValue* computed_value) {
 
 BasicShape* GetAnimatedShapeFromCSSValue(const CSSValue* computed_value,
                                          const StyleResolverState& state) {
+  if (!computed_value) {
+    return nullptr;
+  }
   // TODO(pdr): Support <geometry-box> (alone, or with a shape).
   if (CanExtractShapeOrPath(computed_value)) {
     return BasicShapeForValue(state, To<CSSValueList>(*computed_value).First());
@@ -295,8 +298,8 @@ std::optional<SkPath> GetFillRequiredByEffect(const AnimationEffect* effect,
     case Timing::FillMode::AUTO:
     case Timing::FillMode::NONE:
     case Timing::FillMode::FORWARDS: {
-      if (obj.StyleRef().HasClipPath()) {
-        ClipPathOperation* static_op = obj.StyleRef().ClipPath();
+      if (obj.Style().HasClipPath()) {
+        ClipPathOperation* static_op = obj.Style().ClipPath();
         Path path;
         switch (static_op->GetType()) {
           case ClipPathOperation::kShape:
@@ -338,13 +341,19 @@ bool ValidateClipPathValue(const Element* element,
                            const CSSValue* value,
                            const TypedInterpolationValue* interpolation_value) {
   if (value) {
+    if (!element || !element->GetComputedStyle()) {
+      return false;
+    }
     const CSSPropertyName property_name =
         CSSPropertyName(CSSPropertyID::kClipPath);
     const CSSValue* computed_value = StyleResolver::ComputeValue(
         const_cast<Element*>(element), property_name, *value);
+    if (!computed_value || !element->GetComputedStyle()) {
+      return false;
+    }
 
     // Don't try to composite animations where we can't extract a shape or path
-    if (computed_value && CanExtractShapeOrPath(computed_value)) {
+    if (CanExtractShapeOrPath(computed_value)) {
       const auto* list = DynamicTo<CSSValueList>(computed_value);
 
       // TODO(crbug.com/379052285): We do not currently support anything other
@@ -445,11 +454,17 @@ Animation* ClipPathPaintDefinition::GetAnimationIfCompositable(
     return compositable_animation;
   }
 
-  return AnimationIsValidForPaintWorklets(compositable_animation, element,
-                                          GetCSSPropertyClipPath(),
-                                          ValidateClipPathValue)
-             ? compositable_animation
-             : nullptr;
+  if (!AnimationIsValidForPaintWorklets(compositable_animation, element,
+                                        GetCSSPropertyClipPath(),
+                                        ValidateClipPathValue)) {
+    return nullptr;
+  }
+  if (!element->GetComputedStyle() || !element->GetElementAnimations() ||
+      element->GetElementAnimations()->PaintWorkletClipPathAnimation() !=
+          compositable_animation) {
+    return nullptr;
+  }
+  return compositable_animation;
 }
 
 // static
@@ -675,7 +690,7 @@ std::optional<gfx::RectF> ComputeKeyframeUnionIncludingExtrapolation(
   gfx::RectF reference_box = ClipPathClipper::CalcLocalReferenceBox(
       obj, ClipPathOperation::OperationType::kShape, GeometryBox::kBorderBox);
   const float zoom = ClipPathClipper::UsesZoomedReferenceBox(obj)
-                         ? obj.StyleRef().EffectiveZoom()
+                         ? obj.Style().EffectiveZoom()
                          : 1.f;
 
   if (effect->SpecifiedTiming().start_delay.time_delay > AnimationTimeDelta()) {
@@ -787,7 +802,7 @@ std::optional<gfx::RectF> ClipPathPaintDefinition::GetAnimationBoundingRect(
   // that we can use.
   if (!obj.HasLayer() ||
       obj.PaintingLayer()->HasDescendantWithTransformAnim() ||
-      obj.StyleRef().HasCurrentTransformRelatedAnimation() ||
+      obj.Style().HasCurrentTransformRelatedAnimation() ||
       rounded_inset_is_empty) {
     return std::nullopt;
   }

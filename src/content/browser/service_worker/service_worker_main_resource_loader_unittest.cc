@@ -5,8 +5,10 @@
 #include "content/browser/service_worker/service_worker_main_resource_loader.h"
 
 #include <string>
+#include <tuple>
 #include <utility>
 
+#include "base/base64.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
@@ -20,8 +22,10 @@
 #include "components/services/storage/public/mojom/cache_storage_control.mojom.h"
 #include "content/browser/loader/navigation_loader_interceptor.h"
 #include "content/browser/loader/response_head_update_params.h"
+#include "content/browser/process_lock.h"
 #include "content/browser/renderer_host/frame_tree_node.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
+#include "content/browser/security/cpsp/child_process_security_policy_impl.h"
 #include "content/browser/service_worker/embedded_worker_test_helper.h"
 #include "content/browser/service_worker/fake_embedded_worker_instance_client.h"
 #include "content/browser/service_worker/fake_service_worker.h"
@@ -31,6 +35,7 @@
 #include "content/browser/service_worker/service_worker_context_wrapper_test_api.h"
 #include "content/browser/service_worker/service_worker_fetch_dispatcher.h"
 #include "content/browser/service_worker/service_worker_registration.h"
+#include "content/browser/service_worker/service_worker_synthetic_response_manager.h"
 #include "content/browser/service_worker/service_worker_test_utils.h"
 #include "content/browser/service_worker/service_worker_version.h"
 #include "content/browser/storage_partition_impl.h"
@@ -52,6 +57,7 @@
 #include "services/network/public/cpp/single_request_url_loader_factory.h"
 #include "services/network/public/cpp/timing_allow_origin_parser.h"
 #include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
+#include "services/network/public/mojom/blocked_by_response_reason.mojom.h"
 #include "services/network/public/mojom/fetch_api.mojom.h"
 #include "services/network/public/mojom/service_worker_router_info.mojom-shared.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
@@ -60,6 +66,7 @@
 #include "storage/browser/blob/blob_data_handle.h"
 #include "storage/browser/blob/blob_impl.h"
 #include "storage/browser/blob/blob_storage_context.h"
+#include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
@@ -140,6 +147,10 @@ blink::mojom::FetchAPIResponsePtr OkResponse(
   response->response_source = response_source;
   response->response_time = response_time;
   response->cache_storage_cache_name = cache_storage_cache_name;
+  if (response_source == network::mojom::FetchResponseSource::kCacheStorage) {
+    std::ignore = response->cache_storage_side_data_writer
+                      .InitWithNewPipeAndPassReceiver();
+  }
   response->blob = std::move(blob_body);
   if (response->blob) {
     response->headers.emplace("Content-Length",
@@ -167,10 +178,14 @@ blink::mojom::FetchAPIResponsePtr RedirectResponse(
 }
 
 blink::mojom::FetchAPIResponsePtr HeadersResponse(
-    const base::flat_map<std::string, std::string>& headers) {
-  auto response = blink::mojom::FetchAPIResponse::New();
-  response->status_code = 200;
-  response->status_text = "OK";
+    const base::flat_map<std::string, std::string>& headers,
+    network::mojom::FetchResponseSource response_source =
+        network::mojom::FetchResponseSource::kUnspecified,
+    base::Time response_time = base::Time(),
+    std::string cache_storage_cache_name = std::string()) {
+  auto response =
+      OkResponse(/*blob_body=*/nullptr, response_source, response_time,
+                 std::move(cache_storage_cache_name));
   response->headers.insert(headers.begin(), headers.end());
   return response;
 }
@@ -419,8 +434,10 @@ class FetchEventServiceWorker : public FakeServiceWorker {
             .Run(blink::mojom::ServiceWorkerEventStatus::COMPLETED);
         break;
       case ResponseMode::kHeaders:
-        response_callback->OnResponse(HeadersResponse(headers_),
-                                      std::move(timing), /*errors=*/nullptr);
+        response_callback->OnResponse(
+            HeadersResponse(headers_, response_source_, response_time_,
+                            cache_storage_cache_name_),
+            std::move(timing), /*errors=*/nullptr);
         std::move(finish_callback)
             .Run(blink::mojom::ServiceWorkerEventStatus::COMPLETED);
         break;
@@ -742,8 +759,10 @@ class ServiceWorkerMainResourceLoaderTest : public testing::Test {
             helper_->browser_context()->GetDefaultStoragePartition()));
   }
 
-  std::unique_ptr<network::ResourceRequest> CreateRequestAndSetupCache(
-      const base::Time& cache_response_time) {
+  std::unique_ptr<network::ResourceRequest>
+  CreateRequestAndSetupCacheWithResponse(
+      const base::Time& cache_response_time,
+      blink::mojom::FetchAPIResponsePtr response) {
     auto request = CreateRequest();
 
     SetupStoragePartition();
@@ -775,10 +794,7 @@ class ServiceWorkerMainResourceLoaderTest : public testing::Test {
           operation_ptr_vec[0]->operation_type =
               blink::mojom::OperationType::kPut;
           operation_ptr_vec[0]->request = CreateFetchAPIRequest(request.get());
-          operation_ptr_vec[0]->response =
-              OkResponse(nullptr /* blob_body */,
-                         network::mojom::FetchResponseSource::kUnspecified,
-                         cache_response_time, kTestCacheName);
+          operation_ptr_vec[0]->response = std::move(response);
           cache.Bind(std::move(result.value()));
           cache->Batch(
               std::move(operation_ptr_vec), /* trace_id= */ 0,
@@ -788,6 +804,15 @@ class ServiceWorkerMainResourceLoaderTest : public testing::Test {
         }));
     run_loop.Run();
     return request;
+  }
+
+  std::unique_ptr<network::ResourceRequest> CreateRequestAndSetupCache(
+      const base::Time& cache_response_time) {
+    return CreateRequestAndSetupCacheWithResponse(
+        cache_response_time,
+        OkResponse(nullptr /* blob_body */,
+                   network::mojom::FetchResponseSource::kUnspecified,
+                   cache_response_time, kTestCacheName));
   }
 
   // Runs until the ServiceWorkerMainResourceLoader created in StartRequest()
@@ -926,6 +951,60 @@ class ServiceWorkerMainResourceLoaderTest : public testing::Test {
     return version->HasWorkInBrowser();
   }
 
+  // Starts a cache-storage-served worker script request whose
+  // ServiceWorkerClient lives in a MockRenderProcessHost locked to
+  // https://example.com. When `sandboxed_process` is true, the process is
+  // locked as a sandboxed-frame process, so
+  // ChildProcessSecurityPolicyImpl::CanAccessDataForOrigin() denies it access
+  // to the origin's data.
+  void StartWorkerRequestFromProcess(bool sandboxed_process) {
+    service_worker_->SetResponseSource(
+        network::mojom::FetchResponseSource::kCacheStorage);
+    service_worker_->RespondWithHeaders({});
+
+    auto request = CreateRequest();
+    request->destination = network::mojom::RequestDestination::kWorker;
+
+    worker_process_ =
+        std::make_unique<MockRenderProcessHost>(helper_->browser_context());
+    worker_process_->Init();
+    const GURL kOriginUrl("https://example.com");
+    IsolationContext isolation_context(
+        BrowsingInstanceId(1), helper_->browser_context(),
+        /*is_guest=*/false,
+        /*is_fenced=*/false,
+        OriginAgentClusterIsolationState::CreateNonIsolatedByDefault());
+    auto* policy = ChildProcessSecurityPolicyImpl::GetInstance();
+    policy->LockProcess(
+        worker_process_->GetID(),
+        ProcessLock::Create(
+            isolation_context,
+            UrlInfo(UrlInfoInit(kOriginUrl)
+                        .WithSandbox(sandboxed_process)
+                        .WithStoragePartitionConfig(
+                            StoragePartitionConfig::CreateDefault(
+                                helper_->browser_context())))));
+    policy->AddCommittedOrigin(worker_process_->GetID().GetUnsafeValue(),
+                               url::Origin::Create(kOriginUrl));
+
+    const blink::DedicatedWorkerToken worker_token;
+    service_worker_client_ = std::make_unique<ScopedServiceWorkerClient>(
+        helper_->context()
+            ->service_worker_client_owner()
+            .CreateServiceWorkerClientForWorker(
+                worker_process_->GetID(),
+                ServiceWorkerClientInfo(worker_token)));
+    service_worker_client()->UpdateUrls(
+        request->url, url::Origin::Create(request->url),
+        blink::StorageKey::CreateFirstParty(url::Origin::Create(request->url)));
+    service_worker_client()->AddMatchingRegistration(registration_.get());
+    service_worker_client()->SetControllerRegistration(
+        registration_, /*notify_controllerchange=*/false);
+
+    StartRequest(std::move(request));
+    client_.RunUntilComplete();
+  }
+
  protected:
   ServiceWorkerClient* service_worker_client() const {
     return service_worker_client_->get();
@@ -957,6 +1036,7 @@ class ServiceWorkerMainResourceLoaderTest : public testing::Test {
   std::unique_ptr<ServiceWorkerMainResourceLoader> loader_;
   mojo::Remote<network::mojom::URLLoader> loader_remote_;
   std::unique_ptr<ScopedServiceWorkerClient> service_worker_client_;
+  std::unique_ptr<MockRenderProcessHost> worker_process_;
 
   bool did_call_fallback_callback_ = false;
   base::OnceClosure quit_closure_for_fallback_callback_;
@@ -1101,7 +1181,7 @@ TEST_F(ServiceWorkerMainResourceLoaderTest, BrokenBlobResponse) {
 
   // Create the broken blob.
   std::unique_ptr<storage::BlobDataHandle> blob_handle =
-      blob_context_.AddBrokenBlob(kBrokenUUID, "", "",
+      blob_context_.AddBrokenBlob(kBrokenUUID, "",
                                   storage::BlobStatus::ERR_OUT_OF_MEMORY);
   auto blob = blink::mojom::SerializedBlob::New();
   blob->uuid = kBrokenUUID;
@@ -1901,6 +1981,8 @@ TEST_F(ServiceWorkerMainResourceLoaderTest, StaticRoutingCache) {
 
   histogram_tester.ExpectUniqueSample(kHistogramMainResourceFetchEvent,
                                       blink::ServiceWorkerStatusCode::kOk, 1);
+  histogram_tester.ExpectBucketCount(
+      "ServiceWorker.StaticRouter.MainResource.ValidResponse", true, 1);
   if (LoaderRecordsTimingMetrics()) {
     histogram_tester.ExpectTotalCount(
         "ServiceWorker.LoadTiming.MainFrame.MainResource."
@@ -1935,6 +2017,36 @@ TEST_F(ServiceWorkerMainResourceLoaderTest,
   EXPECT_EQ(net::OK, client_.completion_status().error_code);
   auto& info = client_.response_head();
   EXPECT_EQ(200, info->headers->response_code());
+}
+
+TEST_F(ServiceWorkerMainResourceLoaderTest,
+       StaticRoutingCache_OpaqueResponseBlocked) {
+  base::HistogramTester histogram_tester;
+
+  SetupStaticRoutingRules(
+      network::mojom::ServiceWorkerRouterSourceType::kCache);
+
+  base::Time response_time = base::Time::Now();
+  auto response = blink::mojom::FetchAPIResponse::New();
+  response->status_code = 200;
+  response->status_text = "OK";
+  response->response_type = network::mojom::FetchResponseType::kOpaque;
+  response->response_source =
+      network::mojom::FetchResponseSource::kCacheStorage;
+  response->response_time = response_time;
+  response->cache_storage_cache_name = kTestCacheName;
+  response->padding = 10;
+  response->url_list.emplace_back("https://other.example.com/resource");
+
+  auto request = CreateRequestAndSetupCacheWithResponse(response_time,
+                                                        std::move(response));
+
+  StartRequest(std::move(request));
+  client_.RunUntilComplete();
+
+  EXPECT_EQ(net::ERR_FAILED, client_.completion_status().error_code);
+  histogram_tester.ExpectUniqueSample(
+      "ServiceWorker.StaticRouter.MainResource.ValidResponse", false, 1);
 }
 
 // Similar to Basic test setup, but with matching cache static routing rule and
@@ -2189,6 +2301,8 @@ TEST_F(ServiceWorkerMainResourceLoaderTest,
 
   histogram_tester.ExpectUniqueSample(kHistogramMainResourceFetchEvent,
                                       blink::ServiceWorkerStatusCode::kOk, 1);
+  histogram_tester.ExpectBucketCount(
+      "ServiceWorker.StaticRouter.MainResource.ValidResponse", true, 1);
   if (LoaderRecordsTimingMetrics()) {
     histogram_tester.ExpectTotalCount(
         "ServiceWorker.LoadTiming.MainFrame.MainResource."
@@ -2201,15 +2315,79 @@ TEST_F(ServiceWorkerMainResourceLoaderTest,
   }
 }
 
-TEST_F(ServiceWorkerMainResourceLoaderTest, SearchPrefetchHitInSyntheticResponse) {
+// Similar to StaticRoutingRaceNetWorkAndCacheCacheWin, but cache returns
+// an opaque response for main resource navigation, which must be rejected.
+TEST_F(ServiceWorkerMainResourceLoaderTest,
+       StaticRoutingRaceNetWorkAndCache_OpaqueResponseBlocked) {
+  base::HistogramTester histogram_tester;
+
+  SetupStaticRoutingRules(
+      network::mojom::ServiceWorkerRouterSourceType::kRaceNetworkAndCache);
+
+  SetupErrorNetworkResponse();
+
+  // Defer the race network request processing to receive the cache
+  // response first.
+  DeferRequestHandling();
+
+  base::Time response_time = base::Time::Now();
+  auto response = blink::mojom::FetchAPIResponse::New();
+  response->status_code = 200;
+  response->status_text = "OK";
+  response->response_type = network::mojom::FetchResponseType::kOpaque;
+  response->response_source =
+      network::mojom::FetchResponseSource::kCacheStorage;
+  response->response_time = response_time;
+  response->cache_storage_cache_name = kTestCacheName;
+  response->padding = 10;
+  response->url_list.emplace_back("https://other.example.com/resource");
+
+  auto request = CreateRequestAndSetupCacheWithResponse(response_time,
+                                                        std::move(response));
+
+  StartRequest(std::move(request));
+  client_.RunUntilComplete();
+
+  // After receiving the cache response, resume the network request
+  // processing.
+  HandleDeferedRequest();
+
+  EXPECT_EQ(net::ERR_FAILED, client_.completion_status().error_code);
+  histogram_tester.ExpectUniqueSample(
+      "ServiceWorker.StaticRouter.MainResource.ValidResponse", false, 1);
+}
+
+TEST_F(ServiceWorkerMainResourceLoaderTest,
+       SearchPrefetchHitInSyntheticResponse) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitAndEnableFeatureWithParameters(
       blink::features::kServiceWorkerSyntheticResponse,
       {{"bypass_subresource", "true"}});
 
+  SetupStoragePartition();
+  registry().WaitForRegistrationsInitializedForTest();
+
   MockSearchPrefetchContentBrowserClient mock_browser_client;
   ContentBrowserClient* old_browser_client =
       SetBrowserClientForTesting(&mock_browser_client);
+  base::ScopedClosureRunner restore_client(base::BindLambdaForTesting(
+      [&]() { SetBrowserClientForTesting(old_browser_client); }));
+
+  const GURL kSyntheticUrl("https://synthetic.example.com/page");
+  base::RunLoop loop;
+  registry().FindRegistrationForClientUrl(
+      ServiceWorkerRegistry::Purpose::kNavigation, kSyntheticUrl,
+      blink::StorageKey::CreateFirstParty(url::Origin::Create(kSyntheticUrl)),
+      base::BindLambdaForTesting(
+          [&](blink::ServiceWorkerStatusCode status,
+              scoped_refptr<ServiceWorkerRegistration> found) {
+            ASSERT_EQ(blink::ServiceWorkerStatusCode::kOk, status);
+            registration_ = std::move(found);
+            version_ = registration_->active_version();
+            loop.Quit();
+          }));
+  loop.Run();
+  ASSERT_TRUE(version_);
 
   bool handler_called = false;
   mock_browser_client.set_handler(base::BindLambdaForTesting(
@@ -2220,6 +2398,7 @@ TEST_F(ServiceWorkerMainResourceLoaderTest, SearchPrefetchHitInSyntheticResponse
       }));
 
   std::unique_ptr<network::ResourceRequest> request = CreateRequest();
+  request->url = kSyntheticUrl;
   SetUpTestWebContentsAndNavigation(request->url);
   request->is_outermost_main_frame = true;
 
@@ -2229,8 +2408,81 @@ TEST_F(ServiceWorkerMainResourceLoaderTest, SearchPrefetchHitInSyntheticResponse
   EXPECT_EQ(service_worker_client()->fetch_handler_bypass_option(),
             blink::mojom::ServiceWorkerFetchHandlerBypassOption::
                 kSyntheticResponse);
+}
 
-  SetBrowserClientForTesting(old_browser_client);
+// Verifies that a real (non-synthetic) service worker version bypasses
+// `MaybeStartSyntheticNetworkRequest()` before embedder preload interception or
+// dry-run handling, dispatching fetch events and evaluating static router
+// network rules without marking responses as synthetic (crbug.com/582423396).
+TEST_F(ServiceWorkerMainResourceLoaderTest,
+       RealServiceWorkerIgnoresSyntheticResponse) {
+  base::HistogramTester histogram_tester;
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeature(
+      blink::features::kServiceWorkerSyntheticResponse);
+  ServiceWorkerSyntheticResponseManager::SetDryRunMode(true);
+
+  SetupStoragePartition();
+
+  MockSearchPrefetchContentBrowserClient mock_browser_client;
+  ContentBrowserClient* old_browser_client =
+      SetBrowserClientForTesting(&mock_browser_client);
+  base::ScopedClosureRunner cleanup(base::BindLambdaForTesting([&]() {
+    ServiceWorkerSyntheticResponseManager::SetDryRunMode(false);
+    SetBrowserClientForTesting(old_browser_client);
+  }));
+
+  bool preload_handler_called = false;
+  mock_browser_client.set_handler(base::BindLambdaForTesting(
+      [&](const network::ResourceRequest& resource_request,
+          mojo::PendingReceiver<network::mojom::URLLoader> url_loader_receiver,
+          mojo::PendingRemote<network::mojom::URLLoaderClient> client) {
+        preload_handler_called = true;
+      }));
+
+  // 1. Outermost main-frame navigation dispatches to the real worker's fetch
+  // handler without invoking the synthetic preload interceptor or caching a
+  // synthetic response head.
+  std::unique_ptr<network::ResourceRequest> first_request = CreateRequest();
+  SetUpTestWebContentsAndNavigation(first_request->url);
+  first_request->is_outermost_main_frame = true;
+  StartRequest(std::move(first_request));
+  client_.RunUntilComplete();
+
+  EXPECT_FALSE(preload_handler_called);
+  EXPECT_EQ(net::OK, client_.completion_status().error_code);
+  EXPECT_TRUE(client_.response_head()->was_fetched_via_service_worker);
+  EXPECT_FALSE(client_.response_head()->from_synthetic_response);
+  EXPECT_FALSE(version_->GetResponseHeadForSyntheticResponse());
+  histogram_tester.ExpectUniqueSample(kHistogramMainResourceFetchEvent,
+                                      blink::ServiceWorkerStatusCode::kOk, 1);
+
+  // 2. With a static router `kNetwork` rule in dry-run mode, fallback proceeds
+  // through the static router with `is_synthetic_response_dry_run_mode` unset.
+  SetupStaticRoutingRules(
+      network::mojom::ServiceWorkerRouterSourceType::kNetwork);
+  loader_remote_.reset();
+  network::TestURLLoaderClient second_client;
+  std::unique_ptr<network::ResourceRequest> second_request = CreateRequest();
+  second_request->is_outermost_main_frame = true;
+  loader_ = std::make_unique<ServiceWorkerMainResourceLoader>(
+      base::BindOnce(&ServiceWorkerMainResourceLoaderTest::Fallback,
+                     base::Unretained(this)),
+      /*fetch_event_client_id=*/"", service_worker_client()->AsWeakPtr(),
+      /*find_registration_start_time=*/base::TimeTicks::Now());
+  loader_->StartRequest(loader_remote_.BindNewPipeAndPassReceiver(),
+                        /*request_id=*/0, /*options=*/0, *second_request,
+                        second_client.CreateRemote(),
+                        net::MutableNetworkTrafficAnnotationTag());
+  RunUntilFallbackCallback();
+
+  EXPECT_TRUE(did_call_fallback_callback_);
+  EXPECT_FALSE(response_head_update_params_.is_synthetic_response_dry_run_mode);
+  EXPECT_FALSE(preload_handler_called);
+  histogram_tester.ExpectTotalCount(
+      "ServiceWorker.SyntheticResponse.Eligibility", 0);
+  histogram_tester.ExpectTotalCount(
+      "ServiceWorker.SyntheticResponse.HasSearchPrefetchCache", 0);
 }
 
 // Tests that when the Service Worker fetch handler responds faster than the
@@ -2380,6 +2632,7 @@ struct TimingAllowTestCase {
   network::mojom::FetchResponseType response_type;
   std::optional<std::string> timing_allow_origin;
   bool expected_timing_allow_passed;
+  bool response_timing_allow_passed = true;
 };
 
 class ServiceWorkerMainResourceLoaderTimingAllowTest
@@ -2403,6 +2656,7 @@ TEST_P(ServiceWorkerMainResourceLoaderTimingAllowTest, CheckTimingAllowPassed) {
   response->status_code = 200;
   response->status_text = "OK";
   response->response_type = test_case.response_type;
+  response->timing_allow_passed = test_case.response_timing_allow_passed;
   if (test_case.timing_allow_origin) {
     response->parsed_headers = network::mojom::ParsedHeaders::New();
     response->parsed_headers->timing_allow_origin =
@@ -2487,7 +2741,85 @@ INSTANTIATE_TEST_SUITE_P(
                             std::nullopt, false},
         TimingAllowTestCase{std::nullopt,
                             network::mojom::FetchResponseType::kCors, "*",
-                            false}));
+                            false},
 
+        // 4. Responses where response->timing_allow_passed is false:
+        // Even with same-origin initiator or valid TAO headers, they fail.
+        TimingAllowTestCase{"https://example.com",
+                            network::mojom::FetchResponseType::kBasic,
+                            std::nullopt,
+                            /*expected_timing_allow_passed=*/false,
+                            /*response_timing_allow_passed=*/false},
+        TimingAllowTestCase{"https://example.com",
+                            network::mojom::FetchResponseType::kDefault,
+                            std::nullopt,
+                            /*expected_timing_allow_passed=*/false,
+                            /*response_timing_allow_passed=*/false},
+        TimingAllowTestCase{"https://example.com",
+                            network::mojom::FetchResponseType::kCors, "*",
+                            /*expected_timing_allow_passed=*/false,
+                            /*response_timing_allow_passed=*/false},
+        TimingAllowTestCase{"https://example.com",
+                            network::mojom::FetchResponseType::kOpaque, "*",
+                            /*expected_timing_allow_passed=*/false,
+                            /*response_timing_allow_passed=*/false},
+        TimingAllowTestCase{"https://example.com",
+                            network::mojom::FetchResponseType::kCors,
+                            "https://example.com",
+                            /*expected_timing_allow_passed=*/false,
+                            /*response_timing_allow_passed=*/false},
+        TimingAllowTestCase{"https://other.example.com",
+                            network::mojom::FetchResponseType::kBasic,
+                            "https://other.example.com",
+                            /*expected_timing_allow_passed=*/false,
+                            /*response_timing_allow_passed=*/false},
+        TimingAllowTestCase{"https://other.example.com",
+                            network::mojom::FetchResponseType::kCors,
+                            "https://other.example.com",
+                            /*expected_timing_allow_passed=*/false,
+                            /*response_timing_allow_passed=*/false}));
+
+TEST_F(ServiceWorkerMainResourceLoaderTest, SRIMessageSignatureRejected) {
+  service_worker_->RespondWithHeaders(
+      {{"Signature",
+        "sig=:"
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        "AAAAAAAAAAAAAAAAAAAA=:"},
+       {"Signature-Input",
+        "sig=(\"unencoded-digest\";sf);keyid=\"JrQLj5P/"
+        "89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=\";tag=\"ed25519-integrity\""},
+       {"Unencoded-Digest",
+        "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:"}});
+
+  std::unique_ptr<network::ResourceRequest> request = CreateRequest();
+  request->expected_public_keys = {
+      *base::Base64Decode("JrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=")};
+  StartRequest(std::move(request));
+  client_.RunUntilComplete();
+
+  EXPECT_EQ(net::ERR_BLOCKED_BY_RESPONSE,
+            client_.completion_status().error_code);
+  EXPECT_THAT(client_.completion_status().blocked_by_response_reason,
+              testing::Optional(network::mojom::BlockedByResponseReason::
+                                    kSRIMessageSignatureMismatch));
+}
+
+TEST_F(ServiceWorkerMainResourceLoaderTest,
+       SideDataWriterNotForwardedToUntrustedWorkerProcess) {
+  StartWorkerRequestFromProcess(/*sandboxed_process=*/true);
+  EXPECT_EQ(net::OK, client_.completion_status().error_code);
+  ASSERT_TRUE(client_.response_head());
+  EXPECT_FALSE(
+      client_.response_head()->cache_storage_side_data_writer.is_valid());
+}
+
+TEST_F(ServiceWorkerMainResourceLoaderTest,
+       SideDataWriterForwardedToTrustedWorkerProcess) {
+  StartWorkerRequestFromProcess(/*sandboxed_process=*/false);
+  EXPECT_EQ(net::OK, client_.completion_status().error_code);
+  ASSERT_TRUE(client_.response_head());
+  EXPECT_TRUE(
+      client_.response_head()->cache_storage_side_data_writer.is_valid());
+}
 }  // namespace service_worker_main_resource_loader_unittest
 }  // namespace content

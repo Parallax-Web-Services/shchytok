@@ -18,15 +18,16 @@
 #include "components/prefs/pref_change_registrar.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
-#include "ui/base/window_open_disposition.h"
+#include "ui/base/mojom/window_open_disposition.mojom-forward.h"
 
 class MetricsReporter;
 class OmniboxController;
+class Profile;
 
 struct AiModeButtonUiConfig;
 
 namespace content {
-class WebUI;
+class WebContents;
 }  // namespace content
 
 // Handles bidirectional communication between NTP realbox JS and the browser.
@@ -38,7 +39,8 @@ class WebuiOmniboxHandler : public ContextualSearchboxHandler,
       mojo::PendingRemote<searchbox::mojom::Page> pending_page,
       MetricsReporter* metrics_reporter,
       OmniboxController* omnibox_controller,
-      content::WebUI* web_ui,
+      Profile* profile,
+      content::WebContents* web_contents,
       GetSessionHandleCallback get_session_callback);
 
   WebuiOmniboxHandler(const WebuiOmniboxHandler&) = delete;
@@ -47,10 +49,11 @@ class WebuiOmniboxHandler : public ContextualSearchboxHandler,
   ~WebuiOmniboxHandler() override;
 
   // searchbox::mojom::PageHandler:
-  void ActivateKeyword(uint8_t line,
-                       const GURL& url,
-                       base::TimeTicks match_selection_timestamp,
-                       bool is_mouse_event) override;
+  void ActivateKeyword(
+      uint8_t line,
+      const GURL& url,
+      base::TimeTicks match_selection_timestamp,
+      searchbox::mojom::KeywordActivationMethod activation_method) override;
   void OnThumbnailRemoved() override {}
   void OpenLensSearch() override;
   void AddTabContext(int32_t tab_id,
@@ -61,12 +64,14 @@ class WebuiOmniboxHandler : public ContextualSearchboxHandler,
   // - When the WebUI Omnibox full popup is enabled:
   //   - If targeting the active tab (or if `tab_id` is nullopt), triggers
   //     autocomplete and syncs the active native view text/caret.
-  //   - If targeting a background tab (e.g., an in-flight IPC arriving after a
-  //     tab switch), updates that background tab's saved draft state via
-  //     `SetUserTextForTab` without running autocomplete or mutating the active
-  //     view.
-  // - When the full popup is disabled, requires `!tab_id.has_value()` and
-  //   forwards directly to `SearchboxHandler::QueryAutocomplete`.
+  //   - If targeting a background tab in the same profile and attached browser
+  //     window (e.g., an in-flight IPC arriving after a tab switch), updates
+  //     that background tab's saved draft state via `SetUserTextForTab` without
+  //     running autocomplete or mutating the active view. Other or detached
+  //     `tab_id` values are ignored.
+  // - When the full popup is disabled, ignores requests carrying an explicit
+  //   `tab_id` and otherwise forwards directly to
+  //   `SearchboxHandler::QueryAutocomplete`.
   void QueryAutocomplete(int32_t query_id,
                          std::optional<int32_t> tab_id,
                          const std::u16string& input,
@@ -79,11 +84,20 @@ class WebuiOmniboxHandler : public ContextualSearchboxHandler,
 
   void StepSelection(OmniboxPopupSelection::Direction direction,
                      OmniboxPopupSelection::Step step);
-  void OpenCurrentSelection(WindowOpenDisposition disposition);
+  void OpenCurrentSelection(ui::mojom::WindowOpenDisposition disposition);
   void SetAimButtonVisible(bool visible) override;
 
+  // Stops observing the omnibox of the browser window that embeds the popup
+  // and drops the state tied to that window. Called before the popup's
+  // WebContents moves to another browser window.
+  void DetachFromOmniboxController();
+
+  // Observes `omnibox_controller`, the omnibox of the browser window that now
+  // embeds the popup, and sends its current results to the page.
+  void AttachToOmniboxController(OmniboxController* omnibox_controller);
+
   // SearchboxHandler:
-  WindowOpenDisposition ComputeWindowOpenDisposition(
+  ui::mojom::WindowOpenDisposition ComputeWindowOpenDisposition(
       uint8_t mouse_button,
       bool alt_key,
       bool ctrl_key,

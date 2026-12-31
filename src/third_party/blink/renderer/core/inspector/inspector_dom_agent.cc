@@ -33,6 +33,7 @@
 #include <memory>
 
 #include "base/notreached.h"
+#include "third_party/blink/public/common/dom/dom_node_id.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/platform/task_type.h"
 #include "third_party/blink/renderer/bindings/core/v8/binding_security.h"
@@ -78,8 +79,6 @@
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/frame/location.h"
 #include "third_party/blink/renderer/core/frame/remote_frame.h"
-#include "third_party/blink/renderer/core/html/fenced_frame/document_fenced_frames.h"
-#include "third_party/blink/renderer/core/html/fenced_frame/html_fenced_frame_element.h"
 #include "third_party/blink/renderer/core/html/forms/html_button_element.h"
 #include "third_party/blink/renderer/core/html/forms/html_form_control_element.h"
 #include "third_party/blink/renderer/core/html/forms/html_input_element.h"
@@ -336,6 +335,7 @@ protocol::DOM::PseudoType InspectorDOMAgent::ProtocolPseudoElementType(
     case kAfterLastInternalPseudoId:
     case kPseudoIdNone:
     case kPseudoIdInvalid:
+    case kPseudoIdPrecomputedHover:
       NOTREACHED();
   }
 }
@@ -1122,6 +1122,9 @@ int InspectorDOMAgent::PushNodePathToFrontend(Node* node_to_push) {
 }
 
 int InspectorDOMAgent::BoundNodeId(Node* node) const {
+  if (!node) {
+    return 0;
+  }
   auto it = document_node_to_id_map_->find(node);
   return it != document_node_to_id_map_->end() ? it->value : 0;
 }
@@ -2091,28 +2094,13 @@ protocol::Response InspectorDOMAgent::getAnchorElement(
         "The box or the container of the box does not exist");
   }
 
-  const LayoutObject* target_object;
+  const LayoutObject* target_object = nullptr;
   if (anchor_specifier.has_value()) {
     target_object = box->FindTargetAnchor(*MakeGarbageCollected<ScopedCSSName>(
         AtomicString(anchor_specifier.value()),
         &querying_object->GetDocument()));
-  } else {
-    const DefaultAnchorData default_anchor_data =
-        box->StyleRef().GetDefaultAnchorData();
-    using Type = StylePositionAnchor::Type;
-    switch (default_anchor_data.GetType()) {
-      case Type::kNone:
-        target_object = nullptr;
-        break;
-      case Type::kAuto:
-        target_object = box->AcceptableImplicitAnchor();
-        break;
-      case Type::kName:
-        target_object = box->FindTargetAnchor(default_anchor_data.GetName());
-        break;
-      case Type::kNormal:
-        NOTREACHED();
-    }
+  } else if (box->IsOutOfFlowPositioned()) {
+    target_object = box->FindDefaultAnchor();
   }
 
   if (target_object) {
@@ -3384,11 +3372,11 @@ class InspectableNode final
   explicit InspectableNode(Node* node) : node_id_(node->GetDomNodeId()) {}
 
   v8::Local<v8::Value> get(v8::Local<v8::Context> context) override {
-    return NodeV8Value(context, DOMNodeIds::NodeForId(node_id_));
+    return NodeV8Value(context, DOMNodeIds::NodeForId(node_id_.value()));
   }
 
  private:
-  DOMNodeId node_id_;
+  DOMNodeIdType node_id_;
 };
 
 protocol::Response InspectorDOMAgent::setInspectedNode(int node_id) {
@@ -3497,18 +3485,6 @@ protocol::Response InspectorDOMAgent::getFrameOwner(
       break;
     }
 
-    if (IsA<LocalFrame>(frame)) {
-      if (auto* fenced_frames = DocumentFencedFrames::Get(
-              *To<LocalFrame>(frame)->GetDocument())) {
-        for (HTMLFencedFrameElement* ff : fenced_frames->GetFencedFrames()) {
-          Frame* ff_frame = ff->ContentFrame();
-          if (ff_frame && IdentifiersFactory::FrameId(ff_frame) == frame_id) {
-            found_frame = ff_frame;
-            break;
-          }
-        }
-      }
-    }
   }
 
   if (!found_frame) {
@@ -3560,7 +3536,7 @@ protocol::Response InspectorDOMAgent::getDetachedDomNodes(
   *detached_nodes =
       std::make_unique<protocol::Array<protocol::DOM::DetachedElementInfo>>();
   v8::HandleScope handles(isolate_);
-  std::map<DOMNodeId, size_t> seen_ids;
+  std::map<DOMNodeIdType, size_t> seen_ids;
 
   for (v8::Local<v8::Value> data :
        isolate_->GetHeapProfiler()->GetDetachedJSWrapperObjects()) {
@@ -3590,7 +3566,7 @@ protocol::Response InspectorDOMAgent::getDetachedDomNodes(
     // times. We don't want to return the same tree more than once, so we record
     // the ID and skip to avoid duplicate returns. We do want to return the ID
     // of the retained object `node`.
-    blink::DOMNodeId parent_id = parent->GetDomNodeId();
+    DOMNodeIdType parent_id(parent->GetDomNodeId());
     if (seen_ids.contains(parent_id)) {
       size_t parent_index = seen_ids[parent_id];
       (**detached_nodes)[parent_index]->getRetainedNodeIds()->emplace_back(
@@ -3600,7 +3576,7 @@ protocol::Response InspectorDOMAgent::getDetachedDomNodes(
     // Remember where the top-level node resides in the detached_nodes array
     seen_ids[parent_id] = (*detached_nodes)->size();
 
-    auto children = std::make_unique<protocol::Array<blink::DOMNodeId>>();
+    auto children = std::make_unique<protocol::Array<int>>();
     children->emplace_back(node->GetDomNodeId());
     std::unique_ptr<protocol::DOM::DetachedElementInfo> value =
         protocol::DOM::DetachedElementInfo::create()

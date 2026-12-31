@@ -127,6 +127,10 @@ class UrlBarProperties {
     public static final WritableBooleanPropertyKey AI_MODE_PREF_ENABLED =
             new WritableBooleanPropertyKey();
 
+    /** The label for the "Always Show AI Mode" context menu item. */
+    public static final WritableObjectPropertyKey<String> AI_MODE_PREF_LABEL =
+            new WritableObjectPropertyKey<>();
+
     /** The callback to run when the "Always Show AI Mode" menu item is toggled. */
     public static final WritableObjectPropertyKey<Callback<Boolean>> AI_MODE_PREF_TOGGLE_CALLBACK =
             new WritableObjectPropertyKey<>();
@@ -215,6 +219,10 @@ class UrlBarProperties {
     public static final WritableObjectPropertyKey<Callback<Integer>> URL_DIRECTION_LISTENER =
             new WritableObjectPropertyKey<>();
 
+    /** Whether the URL bar should configure the IME for natural text composition. */
+    public static final WritableBooleanPropertyKey USE_NATURAL_TEXT_IME =
+            new WritableBooleanPropertyKey();
+
     /** Whether the URL bar should use a small text size. */
     public static final WritableBooleanPropertyKey USE_SMALL_TEXT =
             new WritableBooleanPropertyKey();
@@ -225,6 +233,7 @@ class UrlBarProperties {
                 ACCESSIBILITY_WARNING,
                 ACTION_MODE_CALLBACK,
                 AI_MODE_PREF_ENABLED,
+                AI_MODE_PREF_LABEL,
                 AI_MODE_PREF_TOGGLE_CALLBACK,
                 ALLOW_FOCUS,
                 ALLOW_MULTILINE_INPUT,
@@ -247,6 +256,7 @@ class UrlBarProperties {
                 TEXT_STATE,
                 TEXT_WRAPPED_CALLBACK,
                 URL_DIRECTION_LISTENER,
+                USE_NATURAL_TEXT_IME,
                 USE_SMALL_TEXT
                 // go/keep-sorted end
             };

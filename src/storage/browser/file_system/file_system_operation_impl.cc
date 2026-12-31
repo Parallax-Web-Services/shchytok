@@ -23,9 +23,7 @@
 #include "storage/browser/file_system/file_observers.h"
 #include "storage/browser/file_system/file_system_backend.h"
 #include "storage/browser/file_system/file_system_context.h"
-#include "storage/browser/file_system/file_system_file_util.h"
 #include "storage/browser/file_system/remove_operation_delegate.h"
-#include "storage/browser/file_system/sandbox_file_system_backend_delegate.h"
 #include "storage/browser/quota/quota_manager_proxy.h"
 #include "storage/common/file_system/file_system_types.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
@@ -377,18 +375,6 @@ void FileSystemOperationImpl::MoveFileLocal(const FileSystemURL& src_url,
                      base::File::FILE_ERROR_FAILED));
 }
 
-base::File::Error FileSystemOperationImpl::SyncGetPlatformPath(
-    const FileSystemURL& url,
-    base::FilePath* platform_path) {
-  CheckOperationType(OperationType::kGetLocalPath);
-  if (!file_system_context()->IsSandboxFileSystem(url.type()))
-    return base::File::FILE_ERROR_INVALID_OPERATION;
-  FileSystemFileUtil* file_util =
-      file_system_context()->sandbox_delegate()->sync_file_util();
-  file_util->GetLocalFilePath(operation_context_.get(), url, platform_path);
-  return base::File::FILE_OK;
-}
-
 FileSystemOperationImpl::FileSystemOperationImpl(
     OperationType type,
     const FileSystemURL& url,
@@ -427,7 +413,7 @@ void FileSystemOperationImpl::GetBucketSpaceRemainingAndRunTask(
 
   DCHECK(quota_manager_proxy);
   quota_manager_proxy->GetBucketSpaceRemaining(
-      bucket, base::SequencedTaskRunner::GetCurrentDefault(),
+      bucket,
       base::BindOnce(&FileSystemOperationImpl::DidGetBucketSpaceRemaining,
                      weak_ptr_, std::move(task), std::move(error_callback)));
 }

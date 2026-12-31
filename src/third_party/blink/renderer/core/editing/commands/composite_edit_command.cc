@@ -107,7 +107,7 @@ bool IsWhitespaceForRebalance(const Text& text_node, UChar character) {
   if (IsWhitespace(character)) {
     if (character == uchar::kLineFeed) {
       return !text_node.GetLayoutObject() ||
-             text_node.GetLayoutObject()->StyleRef().ShouldCollapseBreaks();
+             text_node.GetLayoutObject()->Style().ShouldCollapseBreaks();
     }
     return true;
   }
@@ -186,7 +186,14 @@ bool CompositeEditCommand::Apply() {
   GetDocument().UpdateStyleAndLayout(DocumentUpdateReason::kEditing);
 
   LocalFrame* frame = GetDocument().GetFrame();
-  DCHECK(frame);
+  if (RuntimeEnabledFeatures::EditingCommandAbortOnDocumentChangeEnabled()) {
+    if (!frame || frame->GetDocument() != &GetDocument() ||
+        !frame->GetEditor().IsExecutingCommandDocumentCurrent(GetDocument())) {
+      return false;
+    }
+  } else {
+    DCHECK(frame);
+  }
   // directional is stored at the top level command, so that before and after
   // executing command same directional will be there.
   SetSelectionIsDirectional(frame->Selection().IsDirectional());
@@ -233,10 +240,6 @@ bool CompositeEditCommand::IsCommandGroupWrapper() const {
 }
 
 bool CompositeEditCommand::IsDragAndDropCommand() const {
-  return false;
-}
-
-bool CompositeEditCommand::IsReplaceSelectionCommand() const {
   return false;
 }
 
@@ -541,17 +544,13 @@ void CompositeEditCommand::UpdatePositionForNodeRemovalPreservingChildren(
 
 HTMLSpanElement*
 CompositeEditCommand::ReplaceElementWithSpanPreservingChildrenAndAttributes(
-    HTMLElement* node) {
+    HTMLElement* node,
+    EditingState* editing_state) {
   // It would also be possible to implement all of ReplaceNodeWithSpanCommand
   // as a series of existing smaller edit commands.  Someone who wanted to
   // reduce the number of edit commands could do so here.
   auto* command = MakeGarbageCollected<ReplaceNodeWithSpanCommand>(node);
-  // ReplaceNodeWithSpanCommand is never aborted.
-  ApplyCommandToComposite(command, ASSERT_NO_EDITING_ABORT);
-  // Returning a raw pointer here is OK because the command is retained by
-  // applyCommandToComposite (thus retaining the span), and the span is also
-  // in the DOM tree, and thus alive whie it has a parent.
-  DCHECK(command->SpanElement()->isConnected()) << command->SpanElement();
+  ApplyCommandToComposite(command, editing_state);
   return command->SpanElement();
 }
 
@@ -656,11 +655,14 @@ Position CompositeEditCommand::ReplaceSelectedTextInNode(
     return Position();
   }
 
+  const String replacement_text = text;
   ReplaceTextInNode(text_node, start.OffsetInContainerNode(),
                     end.OffsetInContainerNode() - start.OffsetInContainerNode(),
-                    text, password_echo_behavior);
+                    replacement_text, password_echo_behavior);
 
-  return Position(text_node, start.OffsetInContainerNode() + text.length());
+  return Position(text_node, std::min(start.OffsetInContainerNode() +
+                                          replacement_text.length(),
+                                      text_node->length()));
 }
 
 Position CompositeEditCommand::PositionOutsideTabSpan(const Position& pos) {
@@ -769,7 +771,7 @@ bool CompositeEditCommand::CanRebalance(const Position& position) const {
     return false;
 
   LayoutText* layout_text = text_node->GetLayoutObject();
-  if (layout_text && layout_text->StyleRef().ShouldPreserveWhiteSpaces()) {
+  if (layout_text && layout_text->Style().ShouldPreserveWhiteSpaces()) {
     return false;
   }
 
@@ -877,7 +879,7 @@ void CompositeEditCommand::PrepareWhitespaceAtPositionForSplit(
   if (text_node->length() == 0)
     return;
   LayoutText* layout_text = text_node->GetLayoutObject();
-  if (layout_text && layout_text->StyleRef().ShouldPreserveWhiteSpaces()) {
+  if (layout_text && layout_text->Style().ShouldPreserveWhiteSpaces()) {
     return;
   }
 
@@ -2190,7 +2192,7 @@ bool CompositeEditCommand::BreakOutOfEmptyMailBlockquotedParagraph(
   DCHECK(IsA<HTMLBRElement>(caret_pos.AnchorNode()) ||
          (caret_pos.AnchorNode()->IsTextNode() && caret_pos.AnchorNode()
                                                       ->GetLayoutObject()
-                                                      ->StyleRef()
+                                                      ->Style()
                                                       .ShouldPreserveBreaks()))
       << caret_pos;
 
@@ -2468,12 +2470,16 @@ void CompositeEditCommand::Trace(Visitor* visitor) const {
 
 void CompositeEditCommand::AppliedEditing() {
   DCHECK(!IsCommandGroupWrapper());
+  LocalFrame* const frame = GetDocument().GetFrame();
+  if (!frame || !GetDocument().IsActive() ||
+      frame->GetDocument() != &GetDocument()) {
+    return;
+  }
   EventQueueScope scope;
 
   const UndoStep& undo_step = *GetUndoStep();
   DispatchEditableContentChangedEvents(undo_step.StartingRootEditableElement(),
                                        undo_step.EndingRootEditableElement());
-  LocalFrame* const frame = GetDocument().GetFrame();
   Editor& editor = frame->GetEditor();
   // TODO(editing-dev): Filter empty InputType after spec is finalized.
   DispatchInputEventEditableContentChanged(
@@ -2540,6 +2546,8 @@ void CompositeEditCommand::AppliedEditing() {
         .DidUserChangeContentEditableContent(*element);
   }
   editor.RespondToChangedContents(new_selection.Anchor());
+
+  GetDocument().DidHaveUserEdit();
 
   if (auto* rc = GetDocument().GetResourceCoordinator()) {
     rc->SetHadUserEdits();

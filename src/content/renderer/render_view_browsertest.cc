@@ -543,7 +543,7 @@ class RenderViewImplScaleFactorTest : public RenderViewImplTest {
         MakeVisualPropertiesWithDeviceScaleFactor(dsf));
 
     ASSERT_EQ(dsf, GetMainRenderFrame()->GetDeviceScaleFactor());
-    ASSERT_EQ(dsf, widget->GetOriginalScreenInfo().device_scale_factor);
+    ASSERT_EQ(dsf, widget->GetOriginalDeviceScaleFactor());
   }
 
   blink::VisualProperties MakeVisualPropertiesWithDeviceScaleFactor(float dsf) {
@@ -582,8 +582,7 @@ class RenderViewImplScaleFactorTest : public RenderViewImplTest {
     EXPECT_EQ(height, emulated_height);
     EXPECT_TRUE(ExecuteJavaScriptAndReturnIntValue(get_dpr, &emulated_dpr));
     EXPECT_EQ(static_cast<int>(dpr * 10), emulated_dpr);
-    ASSERT_EQ(dsf,
-              main_frame_widget()->GetOriginalScreenInfo().device_scale_factor);
+    ASSERT_EQ(dsf, main_frame_widget()->GetOriginalDeviceScaleFactor());
   }
 
   void EnableAutoResize(const gfx::Size& min_size, const gfx::Size& max_size) {
@@ -1036,15 +1035,13 @@ TEST_F(RenderViewImplScaleFactorTest, DeviceEmulationWithOOPIF) {
   // Verify that the system device scale factor has propagated into the
   // WebRemoteFrame.
   EXPECT_EQ(device_scale, GetMainRenderFrame()->GetDeviceScaleFactor());
-  EXPECT_EQ(device_scale,
-            main_frame_widget()->GetOriginalScreenInfo().device_scale_factor);
+  EXPECT_EQ(device_scale, main_frame_widget()->GetOriginalDeviceScaleFactor());
 
   TestEmulatedSizeDprDsf(640, 480, 3.f, device_scale);
 
   // Verify that the WebRemoteFrame device scale factor is still the same.
   EXPECT_EQ(3.f, GetMainRenderFrame()->GetDeviceScaleFactor());
-  EXPECT_EQ(device_scale,
-            main_frame_widget()->GetOriginalScreenInfo().device_scale_factor);
+  EXPECT_EQ(device_scale, main_frame_widget()->GetOriginalDeviceScaleFactor());
 
   ReceiveDisableDeviceEmulation();
 
@@ -1554,8 +1551,16 @@ TEST_F(RenderViewImplTextInputStateChanged,
 // Ensure `EditContext::DeleteSurroundingText` clamps `before`/`after` such that
 // the synced selection stays within the text bounds even if a deletion range
 // is provided that would otherwise exceed the bounds of the text.
+// TODO(crbug.com/579091969): Timing out on Linux ASan LSan Tests (1).
+#if BUILDFLAG(IS_LINUX) && defined(ADDRESS_SANITIZER)
+#define MAYBE_DeleteSurroundingTextUnderflowDoesNotCorruptSyncedSelection \
+  DISABLED_DeleteSurroundingTextUnderflowDoesNotCorruptSyncedSelection
+#else
+#define MAYBE_DeleteSurroundingTextUnderflowDoesNotCorruptSyncedSelection \
+  DeleteSurroundingTextUnderflowDoesNotCorruptSyncedSelection
+#endif
 TEST_F(RenderViewImplTextInputStateChanged,
-       DeleteSurroundingTextUnderflowDoesNotCorruptSyncedSelection) {
+       MAYBE_DeleteSurroundingTextUnderflowDoesNotCorruptSyncedSelection) {
   LoadHTML(
       "<html>"
       "<head>"
@@ -2452,8 +2457,16 @@ TEST_F(RenderViewImplTest, OnDeleteSurroundingText) {
 // This test verifies that when a JavaScript event listener modifies the
 // selection during DeleteSurroundingText (e.g., via setSelectionRange),
 // the new selection is preserved rather than being overridden.
+// TODO(crbug.com/596184246): Timing out on Linux ASan LSan Tests (1).
+#if BUILDFLAG(IS_LINUX) && defined(ADDRESS_SANITIZER)
+#define MAYBE_DeleteSurroundingTextRespectsEventListenerSelection \
+  DISABLED_DeleteSurroundingTextRespectsEventListenerSelection
+#else
+#define MAYBE_DeleteSurroundingTextRespectsEventListenerSelection \
+  DeleteSurroundingTextRespectsEventListenerSelection
+#endif
 TEST_F(RenderViewImplTest,
-       DeleteSurroundingTextRespectsEventListenerSelection) {
+       MAYBE_DeleteSurroundingTextRespectsEventListenerSelection) {
   LoadHTML(
       "<html>"
       "<head>"
@@ -3224,7 +3237,6 @@ TEST_F(RenderViewImplScaleFactorTest,
   ExecuteJavaScriptForTests("document.getElementById('test').focus();");
 
   auto* widget_input_handler = GetWidgetInputHandler();
-  const std::u16string empty_string;
   const std::vector<ui::ImeTextSpan> empty_ime_text_span;
   std::vector<gfx::Rect> bounds_at_1x;
   widget_input_handler->SetFocus(blink::mojom::FocusState::kFocused);

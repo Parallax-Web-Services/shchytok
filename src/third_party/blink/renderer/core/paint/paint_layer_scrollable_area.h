@@ -70,6 +70,7 @@ class Element;
 class HitTestResult;
 class LayoutBox;
 class LayoutCustomScrollbarPart;
+class LocalFrameView;
 struct PaintInvalidatorContext;
 class PaintLayer;
 class ScrollingCoordinator;
@@ -154,6 +155,7 @@ class CORE_EXPORT PaintLayerScrollableArea final
     : public GarbageCollected<PaintLayerScrollableArea>,
       public ScrollableArea {
   friend class Internals;
+  friend class PaintLayerScrollableAreaTest;
 
  private:
   class ScrollbarManager {
@@ -214,6 +216,11 @@ class CORE_EXPORT PaintLayerScrollableArea final
  public:
   // If a FreezeScrollbarScope object is alive, updateAfterLayout() will not
   // recompute the existence of overflow:auto scrollbars.
+  //
+  // TODO(crbug.com/589094220): This state is static, so it is shared by all
+  // frames in the process, but the lifecycle of another frame (e.g. an
+  // SVGImage's) can run inside this one's. Keep it per frame, as
+  // PaintLayerScrollableArea::DelayScrollOffsetClampScope does.
   class FreezeScrollbarsScope {
     STACK_ALLOCATED();
 
@@ -250,26 +257,31 @@ class CORE_EXPORT PaintLayerScrollableArea final
     std::optional<FreezeScrollbarsScope> freezer_;
   };
 
-  // If a DelayScrollOffsetClampScope object is alive, UpdateAfterLayout() will
-  // not clamp scroll offsets to ensure they are in the valid range.  When the
-  // last DelayScrollOffsetClampScope object is destructed, all
-  // PaintLayerScrollableArea's that delayed clamping their offsets will
+  // If a DelayScrollOffsetClampScope object is alive for a LocalFrameView,
+  // UpdateAfterLayout() will not clamp the scroll offsets of that frame's
+  // scrollable areas to ensure they are in the valid range. When the last
+  // DelayScrollOffsetClampScope object for the frame view is destructed, all
+  // of its PaintLayerScrollableAreas that delayed clamping their offsets will
   // immediately clamp them.
+  //
+  // The state is kept on LocalFrameView, not in statics, because the
+  // lifecycle of another frame view (e.g. an SVGImage's) can run inside this
+  // frame's lifecycle, e.g. from custom scrollbar or container query style
+  // resolution.
   class CORE_EXPORT DelayScrollOffsetClampScope {
     STACK_ALLOCATED();
 
    public:
-    DelayScrollOffsetClampScope();
+    explicit DelayScrollOffsetClampScope(LocalFrameView&);
     ~DelayScrollOffsetClampScope();
 
-    static bool ClampingIsDelayed() { return count_; }
+    static bool ClampingIsDelayed(const PaintLayerScrollableArea&);
     static void SetNeedsClamp(PaintLayerScrollableArea*);
 
    private:
-    static void ClampScrollableAreas();
-    static HeapVector<Member<PaintLayerScrollableArea>>& NeedsClampList();
+    static LocalFrameView* FrameViewOf(const PaintLayerScrollableArea&);
 
-    static int count_;
+    LocalFrameView* frame_view_;
   };
 
   // FIXME: We should pass in the LayoutBox but this opens a window
@@ -323,8 +335,10 @@ class CORE_EXPORT PaintLayerScrollableArea final
   }
   ScrollOffset GetScrollOffset() const override;
   // Commits a final scroll offset for the frame, if it might have changed.
-  // If it did change, enqueues a scroll event.
-  void EnqueueScrollEventIfNeeded();
+  // If it did change, enqueues a scroll event and returns true; otherwise
+  // returns false.
+  bool EnqueueScrollEventIfNeeded();
+  void ProcessDeferredScrollEvents();
   gfx::Vector2d MinimumScrollOffsetInt() const override;
   gfx::Vector2d MaximumScrollOffsetInt() const override;
   PhysicalRect LayoutContentRect(
@@ -374,7 +388,7 @@ class CORE_EXPORT PaintLayerScrollableArea final
   // to find the appropriate snap position. This ensures consistent behavior
   // across all paging operations (clicking scrollbar track, page down, space
   // bar, ::scroll-button). Returns true if the scroll was performed.
-  bool ScrollByPageWithSnap(ScrollDirectionPhysical direction,
+  bool ScrollByPageWithSnap(mojom::blink::ScrollDirectionPhysical direction,
                             mojom::blink::ScrollBehavior scroll_behavior =
                                 mojom::blink::ScrollBehavior::kAuto);
 
@@ -446,8 +460,6 @@ class CORE_EXPORT PaintLayerScrollableArea final
   // Test if a pointer/touch position is in the resize control area.
   bool IsAbsolutePointInResizeControl(const gfx::Point& absolute_point,
                                       ResizerHitTestType) const;
-  bool IsLocalPointInResizeControl(const gfx::Point& local_point,
-                                   ResizerHitTestType) const;
 
   bool HitTestOverflowControls(HitTestResult&, const gfx::Point& local_point);
 
@@ -505,29 +517,6 @@ class CORE_EXPORT PaintLayerScrollableArea final
   // DelayableClampScrollOffsetsAfterLayout() in UpdateAfterLayout()?
   bool NeedsScrollOffsetClamp() const { return needs_scroll_offset_clamp_; }
   void SetNeedsScrollOffsetClamp(bool val) { needs_scroll_offset_clamp_ = val; }
-
-  // Did PreventRelayoutScope prevent us from running re-layout due to
-  // adding/subtracting scrollbars in updateAfterLayout()?
-  bool NeedsRelayout() const { return needs_relayout_; }
-  void SetNeedsRelayout(bool val) { needs_relayout_ = val; }
-
-  // Were we laid out with a horizontal scrollbar at the time we were marked as
-  // needing relayout by PreventRelayoutScope?
-  bool HadHorizontalScrollbarBeforeRelayout() const {
-    return had_horizontal_scrollbar_before_relayout_;
-  }
-  void SetHadHorizontalScrollbarBeforeRelayout(bool val) {
-    had_horizontal_scrollbar_before_relayout_ = val;
-  }
-
-  // Were we laid out with a vertical scrollbar at the time we were marked as
-  // needing relayout by PreventRelayoutScope?
-  bool HadVerticalScrollbarBeforeRelayout() const {
-    return had_vertical_scrollbar_before_relayout_;
-  }
-  void SetHadVerticalScrollbarBeforeRelayout(bool val) {
-    had_vertical_scrollbar_before_relayout_ = val;
-  }
 
   void EnqueueForSnapUpdateIfNeeded();
 
@@ -810,10 +799,10 @@ class CORE_EXPORT PaintLayerScrollableArea final
   bool UsedColorSchemeScrollbarsChanged(const ComputedStyle* old_style) const;
   bool IsGlobalRootNonOverlayScroller() const override;
 
-  // Helper function to map element ids to Node* pointers. Used by both event
+  // Helper function to map element ids to Element* pointers. Used by both event
   // dispatching and container queries.
-  Node* GetSnapTargetAlongAxis(cc::TargetSnapAreaElementIds,
-                               cc::SnapAxis) const;
+  Element* GetSnapTargetAlongAxis(cc::TargetSnapAreaElementIds,
+                                  cc::SnapAxis) const;
 
   // Get the current target for a snap event of |type| (either
   // "scrollsnapchange" or scrollsnapchanging) along axis |axis|.
@@ -851,9 +840,6 @@ class CORE_EXPORT PaintLayerScrollableArea final
   unsigned scrolls_overflow_ : 1;
 
   unsigned needs_scroll_offset_clamp_ : 1;
-  unsigned needs_relayout_ : 1;
-  unsigned had_horizontal_scrollbar_before_relayout_ : 1;
-  unsigned had_vertical_scrollbar_before_relayout_ : 1;
   unsigned had_resizer_before_relayout_ : 1;
   unsigned scroll_origin_changed_ : 1;
 

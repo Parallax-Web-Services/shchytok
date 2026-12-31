@@ -108,9 +108,7 @@ ProxyRule ProxyRuleFor(
 class ProxyConfigurationProviderTest : public PlatformTest {
  public:
   ProxyConfigurationProviderTest()
-      : web_client_(std::make_unique<FakeWebClient>()) {
-    browser_state_.SetWebKitStorageID(base::Uuid::GenerateRandomV4());
-  }
+      : web_client_(std::make_unique<FakeWebClient>()) {}
   ~ProxyConfigurationProviderTest() override = default;
 
   void SetUp() override {
@@ -118,6 +116,19 @@ class ProxyConfigurationProviderTest : public PlatformTest {
     if (!@available(iOS 17.0, *)) {
       GTEST_SKIP() << "ProxyConfigurationProvider requires iOS 17.0+";
     }
+  }
+
+  void TearDown() override {
+    // Ensure no proxyConfigurations outlive these tests to avoid flake of
+    // unrelated tests.
+    if (@available(iOS 17.0, *)) {
+      WKWebViewConfigurationProvider& config_provider =
+          WKWebViewConfigurationProvider::FromBrowserState(&browser_state_);
+      WKWebsiteDataStore* data_store = config_provider.GetWebsiteDataStore();
+      data_store.proxyConfigurations = @[];
+    }
+
+    PlatformTest::TearDown();
   }
 
  protected:
@@ -257,6 +268,40 @@ TEST_F(ProxyConfigurationProviderTest, HttpsProxyConfigurationSupported) {
 
     VerifyNativeProxyConfigurations(&browser_state_,
                                     {{.match_domains = {"*.secure.com"}}});
+  }
+}
+
+// Tests that Apple's native `Network.framework` proxy configuration APIs
+// correctly accept and retain wildcards (e.g., `*.apple.com`), domain
+// suffixes (e.g., `apple.com`), IPv4 literals, and IPv6 literals without
+// crash or string corruption.
+//
+// Undocumented Apple behavior rationale:
+// Apple's `Network.framework` API (`nw_proxy_config_add_match_domain`) does
+// not explicitly document wildcard prefix or IP literal support, but the
+// underlying WebKit proxy subsystem relies on this behavior to steer traffic
+// to HTTP CONNECT proxies.
+//
+// Meaning of test failure:
+// If this test fails in a future iOS release, Apple has changed the native
+// parsing or acceptance of wildcard/IP matchers in `nw_proxy_config_t`. This
+// will break traffic steering for Enterprise Secure Gateway, causing
+// corporate requests to bypass the gateway or fail to connect.
+TEST_F(ProxyConfigurationProviderTest, UndocumentedNativeMatcherBehaviors) {
+  if (@available(iOS 17.0, *)) {
+    ProxyConfigurationProvider& provider =
+        ProxyConfigurationProvider::FromBrowserState(&browser_state_);
+
+    provider.UpdateProxyConfiguration({
+        ProxyRuleFor(
+            "secure-proxy.corp.com", 443,
+            {"*.apple.com", "apple.com", "192.168.1.1", "[2001:db8::1]"},
+            net::ProxyServer::SCHEME_HTTPS),
+    });
+
+    VerifyNativeProxyConfigurations(
+        &browser_state_, {{.match_domains = {"*.apple.com", "apple.com",
+                                             "192.168.1.1", "[2001:db8::1]"}}});
   }
 }
 

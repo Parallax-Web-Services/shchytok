@@ -16,6 +16,7 @@
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
 #include "base/files/file_util.h"
+#include "base/files/important_file_writer.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/json/json_writer.h"
@@ -25,6 +26,7 @@
 #include "base/memory/ref_counted_memory.h"
 #include "base/message_loop/message_pump_type.h"
 #include "base/strings/escape.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/string_view_util.h"
@@ -57,6 +59,7 @@
 #include "net/server/http_server_response_info.h"
 #include "net/socket/server_socket.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "url/origin.h"
 #include "v8/include/v8-version-string.h"
 
 #if BUILDFLAG(IS_ANDROID)
@@ -86,6 +89,14 @@ const char kTargetFaviconUrlField[] = "faviconUrl";
 const char kTargetWebSocketDebuggerUrlField[] = "webSocketDebuggerUrl";
 const char kTargetDevtoolsFrontendUrlField[] = "devtoolsFrontendUrl";
 const char kMissingGitRevision[] = "@0000000000000000000000000000000000000000";
+
+#if BUILDFLAG(IS_WIN)
+const char kNativeFilePathStyle[] = "windows";
+#elif BUILDFLAG(IS_POSIX) || BUILDFLAG(IS_FUCHSIA)
+const char kNativeFilePathStyle[] = "posix";
+#else
+#error Unsupported native file path style
+#endif
 
 const int32_t kSendBufferSizeForDevTools = 256 * 1024 * 1024;  // 256Mb
 const int32_t kReceiveBufferSizeForDevTools = 100 * 1024 * 1024;  // 100Mb
@@ -148,8 +159,7 @@ class ServerWrapper : net::HttpServer::Delegate {
   void AcceptWebSocket(int connection_id,
                        const net::HttpServerRequestInfo& request);
   void SendOverWebSocket(int connection_id, std::string message);
-  void SendResponse(int connection_id,
-                    const net::HttpServerResponseInfo& response);
+  void SendResponse(int connection_id, net::HttpServerResponseInfo response);
   void Send200(int connection_id,
                std::string_view data,
                std::string_view mime_type);
@@ -168,6 +178,8 @@ class ServerWrapper : net::HttpServer::Delegate {
                           const net::HttpServerRequestInfo& info) override;
   void OnWebSocketMessage(int connection_id, std::string data) override;
   void OnClose(int connection_id) override;
+  void PopulateDefaultResponseHeaders(
+      net::HttpServerResponseInfo& response) override;
 
   base::WeakPtr<DevToolsHttpHandler> handler_;
   std::unique_ptr<net::HttpServer> server_;
@@ -202,7 +214,8 @@ void ServerWrapper::SendOverWebSocket(int connection_id, std::string message) {
 }
 
 void ServerWrapper::SendResponse(int connection_id,
-                                 const net::HttpServerResponseInfo& response) {
+                                 net::HttpServerResponseInfo response) {
+  PopulateDefaultResponseHeaders(response);
   server_->SendResponse(connection_id, response,
                         kDevtoolsHttpHandlerTrafficAnnotation);
 }
@@ -302,7 +315,11 @@ void StartServerOnHandlerThread(
           output_directory.Append(kDevToolsActivePortFileName);
       std::string port_target_string = base::StringPrintf(
           "%d\n%s", ip_address->port(), browser_guid.c_str());
-      if (!base::WriteFile(path, port_target_string)) {
+      // Write to a temporary file and rename it over `path`. This replaces a
+      // symlink that another process planted at `path` instead of following
+      // it. base::WriteFile() follows symlinks on POSIX.
+      if (!base::ImportantFileWriter::WriteFileAtomically(path,
+                                                          port_target_string)) {
         PLOG(ERROR) << "Error writing DevTools active port to file " << path;
       }
     }
@@ -329,11 +346,13 @@ class DevToolsAgentHostClientImpl : public DevToolsAgentHostClient {
       scoped_refptr<base::SingleThreadTaskRunner> task_runner,
       ServerWrapper* server_wrapper,
       int connection_id,
-      scoped_refptr<DevToolsAgentHost> agent_host)
+      scoped_refptr<DevToolsAgentHost> agent_host,
+      const net::IPEndPoint& peer_address)
       : task_runner_(std::move(task_runner)),
         server_wrapper_(server_wrapper),
         connection_id_(connection_id),
-        agent_host_(agent_host) {
+        agent_host_(agent_host),
+        peer_address_(peer_address) {
     CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
     // TODO(dgozman): handle return value of AttachClient.
     agent_host_->AttachClient(this);
@@ -346,6 +365,11 @@ class DevToolsAgentHostClientImpl : public DevToolsAgentHostClient {
   }
 
   std::string GetTypeForMetrics() override { return "RemoteDebugger"; }
+
+  PeerMetadata GetPeerMetadata() override {
+    return {.transport_type = PeerMetadata::TransportType::kWebSocket,
+            .peer_address = peer_address_};
+  }
 
   void AgentHostClosed(DevToolsAgentHost* agent_host) override {
     CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
@@ -385,6 +409,7 @@ class DevToolsAgentHostClientImpl : public DevToolsAgentHostClient {
   const raw_ptr<ServerWrapper> server_wrapper_;
   const int connection_id_;
   scoped_refptr<DevToolsAgentHost> agent_host_;
+  const net::IPEndPoint peer_address_;
 };
 
 static bool TimeComparator(scoped_refptr<DevToolsAgentHost> host1,
@@ -484,7 +509,7 @@ void ServerWrapper::OnHttpRequest(int connection_id,
 
   if (!base::StartsWith(info.path, "/devtools/",
                         base::CompareCase::SENSITIVE)) {
-    server_->Send404(connection_id, kDevtoolsHttpHandlerTrafficAnnotation);
+    Send404(connection_id);
     return;
   }
 
@@ -496,8 +521,7 @@ void ServerWrapper::OnHttpRequest(int connection_id,
     base::FilePath filepath = debug_frontend_dir_.AppendASCII(filename);
     std::string data;
     base::ReadFileToString(filepath, &data);
-    server_->Send200(connection_id, data, mime_type,
-                     kDevtoolsHttpHandlerTrafficAnnotation);
+    Send200(connection_id, data, mime_type);
     return;
   }
 
@@ -508,7 +532,7 @@ void ServerWrapper::OnHttpRequest(int connection_id,
                        handler_, connection_id, std::string(filename)));
     return;
   }
-  server_->Send404(connection_id, kDevtoolsHttpHandlerTrafficAnnotation);
+  Send404(connection_id);
 }
 
 void ServerWrapper::OnWebSocketRequest(
@@ -535,6 +559,15 @@ void ServerWrapper::OnClose(int connection_id) {
   GetUIThreadTaskRunner({})->PostTask(
       FROM_HERE,
       base::BindOnce(&DevToolsHttpHandler::OnClose, handler_, connection_id));
+}
+
+void ServerWrapper::PopulateDefaultResponseHeaders(
+    net::HttpServerResponseInfo& response) {
+  response.AddHeader("Cross-Origin-Opener-Policy", "same-origin");
+  response.AddHeader("Cross-Origin-Embedder-Policy", "require-corp");
+  response.AddHeader("Cross-Origin-Resource-Policy", "same-origin");
+  response.AddHeader("X-Frame-Options", "DENY");
+  response.AddHeader("Content-Security-Policy", "frame-ancestors 'none'");
 }
 
 std::string DevToolsHttpHandler::GetFrontendURLInternal(
@@ -618,6 +651,7 @@ void DevToolsHttpHandler::OnJsonRequest(
     version.Set("Protocol-Version", DevToolsAgentHost::GetProtocolVersion());
     version.Set("WebKit-Version", GetWebKitVersion());
     version.Set("Browser", GetContentClient()->browser()->GetProduct());
+    version.Set("File-Path-Style", kNativeFilePathStyle);
     version.Set("User-Agent", GetContentClient()->browser()->GetUserAgent());
     version.Set("V8-Version", V8_VERSION_STRING);
     std::string host = info.GetHeaderValue("host");
@@ -697,6 +731,14 @@ void DevToolsHttpHandler::OnJsonRequest(
       return;
     }
 
+    DevToolsManager* manager = DevToolsManager::GetInstance();
+    if (manager->delegate() &&
+        !manager->delegate()->AllowInspectingTarget(agent_host.get())) {
+      SendJson(connection_id, net::HTTP_FORBIDDEN, std::nullopt,
+               "Target is not inspectable");
+      return;
+    }
+
     if (command == "activate") {
       if (agent_host->Activate()) {
         SendJson(connection_id, net::HTTP_OK, std::nullopt, "Target activated");
@@ -763,7 +805,6 @@ void DevToolsHttpHandler::OnDiscoveryPageRequest(int connection_id) {
     return;
   }
   net::HttpServerResponseInfo response(net::HTTP_OK);
-  response.AddHeader("X-Frame-Options", "DENY");
   response.SetBody(delegate_->GetDiscoveryPageHTML(),
                    "text/html; charset=UTF-8");
 
@@ -802,7 +843,7 @@ void DevToolsHttpHandler::HandleDebuggingApproval(
     connection_to_client_[connection_id] =
         std::make_unique<DevToolsAgentHostClientImpl>(
             thread_->task_runner(), server_wrapper_.get(), connection_id,
-            browser_agent);
+            browser_agent, request.peer);
     AcceptWebSocket(connection_id, request);
   } else {
     Send403(connection_id, "Connection rejected");
@@ -815,8 +856,14 @@ void DevToolsHttpHandler::OnWebSocketRequest(
   if (!thread_)
     return;
 
-  if (request.headers.count("origin") &&
-      !remote_allow_origins_.count(request.headers.at("origin")) &&
+  bool is_same_origin =
+      server_ip_address_ &&
+      url::Origin::Create(
+          GURL(base::StrCat({"http://", server_ip_address_->ToString()})))
+          .IsSameOriginWith(GURL(request.GetHeaderValue("origin")));
+  if (request.headers.count("origin") && !is_same_origin &&
+      !remote_allow_origins_.count(
+          base::ToLowerASCII(request.headers.at("origin"))) &&
       !remote_allow_origins_.count("*")) {
     const std::string& origin = request.headers.at("origin");
     const std::string message = base::StringPrintf(
@@ -855,7 +902,7 @@ void DevToolsHttpHandler::OnWebSocketRequest(
     connection_to_client_[connection_id] =
         std::make_unique<DevToolsAgentHostClientImpl>(
             thread_->task_runner(), server_wrapper_.get(), connection_id,
-            browser_agent);
+            browser_agent, request.peer);
     AcceptWebSocket(connection_id, request);
     return;
   }
@@ -874,9 +921,17 @@ void DevToolsHttpHandler::OnWebSocketRequest(
     return;
   }
 
+  DevToolsManager* manager = DevToolsManager::GetInstance();
+  if (manager->delegate() &&
+      !manager->delegate()->AllowInspectingTarget(agent.get())) {
+    Send403(connection_id, "Target is not inspectable");
+    return;
+  }
+
   connection_to_client_[connection_id] =
       std::make_unique<DevToolsAgentHostClientImpl>(
-          thread_->task_runner(), server_wrapper_.get(), connection_id, agent);
+          thread_->task_runner(), server_wrapper_.get(), connection_id, agent,
+          request.peer);
 
   AcceptWebSocket(connection_id, request);
 }
@@ -958,10 +1013,8 @@ void DevToolsHttpHandler::SendJson(int connection_id,
     base::JSONWriter::WriteWithOptions(
         *value, base::JSONWriter::OPTIONS_PRETTY_PRINT, &json_value);
   }
-  std::string json_message = base::WriteJson(message).value_or("");
 
   net::HttpServerResponseInfo response(status_code);
-  response.AddHeader("Content-Security-Policy", "frame-ancestors 'none'");
   response.SetBody(base::StrCat({json_value, message}),
                    "application/json; charset=UTF-8");
 

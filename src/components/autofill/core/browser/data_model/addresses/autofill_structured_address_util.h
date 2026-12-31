@@ -25,12 +25,8 @@
 namespace autofill {
 
 struct AddressToken {
-  // The original value.
-  std::u16string value;
   // The normalized value.
   std::u16string normalized_value;
-  // The token position in the original string.
-  int position;
 };
 
 enum class RegEx;
@@ -58,19 +54,11 @@ enum class SortedTokenComparisonStatus {
   kSuperset
 };
 
-// The result from comparing two sets of sorted tokens containing the status and
-// the additional tokens in the super/sub sets.
+// The result from comparing two sets of sorted tokens.
 struct SortedTokenComparisonResult {
-  explicit SortedTokenComparisonResult(
-      SortedTokenComparisonStatus status,
-      std::vector<AddressToken> additional_tokens = {});
-  SortedTokenComparisonResult(SortedTokenComparisonResult&& other);
-  SortedTokenComparisonResult& operator=(SortedTokenComparisonResult&& other);
-  ~SortedTokenComparisonResult();
+  explicit SortedTokenComparisonResult(SortedTokenComparisonStatus status);
   // The status of the token comparison.
   SortedTokenComparisonStatus status = SortedTokenComparisonStatus::kDistinct;
-  // The additional elements in the super/subsets.
-  std::vector<AddressToken> additional_tokens{};
   // Return true if one is a subset of the other.
   bool OneIsSubset() const;
   // Returns true if one contains the other.
@@ -251,17 +239,14 @@ std::string CaptureTypeWithPatternOptional(
 
 // Determines the 2-letter country code from a given value.
 // This function handles two cases:
-// 1. The value is expected to be a country code (e.g.,
-// autocomplete="country-code").
-//   It validates the value as a 2-letter code. If validation fails,
-//   it falls back to treating it as a full country name (to handle
-//   incorrectly tagged fields).
-// 2. The value is expected to be a full country name (e.g.,
-// autocomplete="country").
-//   It attempts to find a matching country code from the name.
-std::string ParseCountryCode(const AutofillType& type,
-                             std::u16string_view value,
-                             std::string_view app_locale);
+// 1. The value is expected to be a country code.
+//    It validates the value as a 2-letter code. If validation fails,
+//    it falls back to treating it as a full country name (to handle
+//    incorrectly tagged fields).
+// 2. The value is expected to be a full country name.
+//    It attempts to find a matching country code from the name.
+std::string ParseCountry(std::u16string_view value,
+                         std::string_view app_locale);
 
 // Returns true of both vectors contain the same tokens in the same order.
 bool AreSortedTokensEqual(const std::vector<AddressToken>& first,

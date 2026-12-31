@@ -32,6 +32,7 @@
 #import "ios/testing/earl_grey/app_launch_manager.h"
 #import "ios/testing/earl_grey/earl_grey_test.h"
 #import "net/test/embedded_test_server/embedded_test_server.h"
+#import "third_party/omnibox_proto/tool_mode.pb.h"
 #import "ui/base/l10n/l10n_util.h"
 
 namespace {
@@ -52,6 +53,10 @@ id<GREYMatcher> ComposeboxClearButtonMatcher() {
       grey_accessibilityID(kOmniboxClearButtonAccessibilityIdentifier),
       grey_sufficientlyVisible(), nil);
 }
+
+// A short prefix that completes autocomplete synchronously to populate the
+// initial match before typing a longer query.
+NSString* const kShortPrefix = @"foo:bar";
 
 // A long text used to ensure the composebox is expanded when it is on a compact
 // mode.
@@ -214,11 +219,7 @@ void RemoveAttachmentWithTitle(NSString* title) {
 }
 
 - (void)setUp {
-  [self addTeardownBlock:^{
-    [ComposeboxAppInterface setAllToolsEnabled:NO];
-  }];
   [super setUp];
-  [ComposeboxAppInterface enableAllTools];
   self.testServer->RegisterRequestHandler(
       base::BindRepeating(&StandardResponse));
   GREYAssertTrue(self.testServer->Start(), @"Test server failed to start.");
@@ -375,6 +376,58 @@ void RemoveAttachmentWithTitle(NSString* title) {
       selectElementWithMatcher:grey_accessibilityID(
                                    kComposeboxAIMButtonAccessibilityIdentifier)]
       assertWithMatcher:grey_notVisible()];
+}
+
+// Tests that typing a long text and tapping the Send button in AI mode accepts
+// the full text without truncation.
+- (void)testComposeboxAIModeSendLongText {
+  [ComposeboxAppInterface setFuseboxEligible:YES];
+
+  [ChromeEarlGrey
+      loadURL:self.testServer->GetURL(base::StringPrintf(kPageURL, 1))];
+  [ChromeEarlGreyUI focusOmnibox];
+
+  // Wait for the composebox to be visible and clear the omnibox.
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:ComposeboxMatcher()];
+  [[EarlGrey selectElementWithMatcher:ComposeboxClearButtonMatcher()]
+      performAction:grey_tap()];
+
+  // Enable AI mode from the plus menu.
+  [[EarlGrey
+      selectElementWithMatcher:
+          grey_accessibilityID(kComposeboxPlusButtonAccessibilityIdentifier)]
+      performAction:grey_tap()];
+  [[EarlGrey
+      selectElementWithMatcher:grey_accessibilityID(
+                                   kComposeboxAIMActionAccessibilityIdentifier)]
+      performAction:grey_tap()];
+  [ChromeEarlGrey
+      waitForUIElementToAppearWithMatcher:
+          grey_accessibilityID(kComposeboxAIMButtonAccessibilityIdentifier)];
+
+  // Enter a short prefix that completes synchronously to populate
+  // `current_match`, then update to a long query while `SearchProvider` is
+  // pending.
+  [ChromeEarlGreyUI replaceTextInOmnibox:kShortPrefix];
+  [ChromeEarlGreyUI replaceTextInOmnibox:kLongText];
+
+  // Tap the Send button.
+  id<GREYMatcher> sendButtonMatcher = grey_allOf(
+      grey_accessibilityID(kComposeboxSendButtonAccessibilityIdentifier),
+      grey_enabled(), grey_sufficientlyVisible(), nil);
+  [ChromeEarlGrey waitForUIElementToAppearWithMatcher:sendButtonMatcher];
+  [[EarlGrey selectElementWithMatcher:sendButtonMatcher]
+      performAction:grey_tap()];
+
+  // Verify that the full long text was accepted and sent for the AIM query.
+  ConditionBlock querySentCondition = ^{
+    return [[ComposeboxAppInterface lastSentAIMQueryText]
+        isEqualToString:kLongText];
+  };
+  GREYAssert(base::test::ios::WaitUntilConditionOrTimeout(
+                 base::test::ios::kWaitForUIElementTimeout, querySentCondition),
+             @"Expected full long text '%@' to be sent, but got '%@'.",
+             kLongText, [ComposeboxAppInterface lastSentAIMQueryText]);
 }
 
 // Tests that all buttons in the plus menu are enabled.
@@ -675,8 +728,6 @@ void RemoveAttachmentWithTitle(NSString* title) {
   config.relaunch_policy = ForceRelaunchByKilling;
   [[AppLaunchManager sharedManager] ensureAppLaunchedWithConfiguration:config];
 
-  // Re-enable tools after restart since they are reset.
-  [ComposeboxAppInterface enableAllTools];
   [ComposeboxAppInterface setFuseboxEligible:YES];
   [ComposeboxAppInterface setTabUploadAutoSucceed:YES];
 
@@ -748,6 +799,9 @@ void RemoveAttachmentWithTitle(NSString* title) {
 @implementation ComposeboxEligiblityTestCase
 
 - (void)setUp {
+  [self addTeardownBlock:^{
+    [ComposeboxAppInterface resetDefaultTools];
+  }];
   [super setUp];
   self.testServer->RegisterRequestHandler(
       base::BindRepeating(&StandardResponse));
@@ -767,7 +821,9 @@ void RemoveAttachmentWithTitle(NSString* title) {
 // Tests that the image generation action is not available when not eligible.
 - (void)testComposeboxCreateImageNotEligible {
   [ComposeboxAppInterface setFuseboxEligible:YES];
-  [ComposeboxAppInterface setCreateImagesEligible:NO];
+  [ComposeboxAppInterface
+      setToolEnabled:NO
+         forToolMode:omnibox::ToolMode::TOOL_MODE_IMAGE_GEN];
 
   [ChromeEarlGrey loadURL:self.testServer->GetURL("/")];
   [ChromeEarlGreyUI focusOmnibox];
@@ -796,7 +852,9 @@ void RemoveAttachmentWithTitle(NSString* title) {
         @"Skipped when kComposeboxServerSideState is enabled.");
   }
   [ComposeboxAppInterface setFuseboxEligible:YES];
-  [ComposeboxAppInterface setCreateImagesEligible:YES];
+  [ComposeboxAppInterface
+      setToolEnabled:YES
+         forToolMode:omnibox::ToolMode::TOOL_MODE_IMAGE_GEN];
 
   // Add a tab and attach it.
   [ChromeEarlGrey closeAllNormalTabs];
@@ -888,7 +946,9 @@ void RemoveAttachmentWithTitle(NSString* title) {
   }
 
   [ComposeboxAppInterface setFuseboxEligible:YES];
-  [ComposeboxAppInterface setCreateImagesEligible:YES];
+  [ComposeboxAppInterface
+      setToolEnabled:YES
+         forToolMode:omnibox::ToolMode::TOOL_MODE_IMAGE_GEN];
 
   [ChromeEarlGrey loadURL:self.testServer->GetURL("/")];
   [ChromeEarlGreyUI focusOmnibox];
@@ -924,7 +984,6 @@ void RemoveAttachmentWithTitle(NSString* title) {
   }
 
   [ComposeboxAppInterface setFuseboxEligible:YES];
-  [ComposeboxAppInterface enableAllTools];
 
   // Close all normal tabs and open 10 tabs.
   [ChromeEarlGrey closeAllNormalTabs];

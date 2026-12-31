@@ -8,6 +8,7 @@
 
 #include "build/build_config.h"
 #include "chrome/browser/ui/actions/chrome_action_id.h"
+#include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/exclusive_access/exclusive_access_manager.h"
@@ -15,6 +16,7 @@
 #include "chrome/browser/ui/global_media_controls/media_notification_service.h"
 #include "chrome/browser/ui/global_media_controls/media_notification_service_factory.h"
 #include "chrome/browser/ui/global_media_controls/media_toolbar_button_controller.h"
+#include "chrome/browser/ui/interaction/browser_elements.h"
 #include "chrome/browser/ui/media_router/media_router_ui.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/top_container_view.h"
@@ -24,8 +26,11 @@
 #include "chrome/browser/ui/views/media_router/cast_dialog_view.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
 #include "components/media_router/browser/presentation/start_presentation_context.h"
+#include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_delegate.h"
+#include "ui/base/interaction/element_tracker.h"
 #include "ui/display/types/display_constants.h"
 #include "ui/views/bubble/bubble_anchor.h"
 
@@ -68,13 +73,13 @@ bool MediaRouterDialogControllerViews::ShowMediaRouterDialogForPresentation(
   // here). Dropping fullscreen once is sufficient to prevent spoofing without
   // permanently blocking fullscreen.
   ShowGlobalMediaControlsDialog(std::move(context));
+  return true;
 #else
   // On desktop platforms, keep fullscreen blocked until the MediaDialogView
   // widget is destroyed.
-  fullscreen_blocker_ = std::move(*blocker);
-  ShowGlobalMediaControlsDialogAsync(std::move(context));
+  return ShowGlobalMediaControlsDialogAsync(std::move(context),
+                                            std::move(*blocker));
 #endif  // BUILDFLAG(IS_CHROMEOS)
-  return true;
 }
 
 void MediaRouterDialogControllerViews::CreateMediaRouterDialog(
@@ -151,8 +156,11 @@ void MediaRouterDialogControllerViews::OnDialogCreated(
     return;
   }
 
-  scoped_widget_observations_.AddObservation(
-      cast_dialog_coordinator_.GetCastDialogWidget());
+  // CastDialogCoordinator only reports kSuccess while the dialog widget is
+  // showing.
+  views::Widget* widget = cast_dialog_coordinator_.GetCastDialogWidget();
+  CHECK(widget);
+  scoped_widget_observations_.AddObservation(widget);
 
   if (dialog_creation_callback_) {
     dialog_creation_callback_.Run();
@@ -172,6 +180,7 @@ bool MediaRouterDialogControllerViews::IsShowingMediaRouterDialog() const {
 }
 
 void MediaRouterDialogControllerViews::Reset() {
+  media_button_shown_subscription_ = {};
   // If |ui_| is null, Reset() has already been called for Cast dialogs.
   if (ui_) {
     if (GetActionController()) {
@@ -188,7 +197,8 @@ void MediaRouterDialogControllerViews::Reset() {
 
 void MediaRouterDialogControllerViews::OnWidgetDestroying(
     views::Widget* widget) {
-  DCHECK(scoped_widget_observations_.IsObservingSource(widget));
+  CHECK(scoped_widget_observations_.IsObservingSource(widget),
+        base::NotFatalUntil::M162);
   if (ui_) {
     ui_->LogMediaSinkStatus();
   }
@@ -216,7 +226,7 @@ MediaRouterDialogControllerViews::MediaRouterDialogControllerViews(
           *web_contents),
       MediaRouterDialogController(web_contents),
       media_router_ui_service_(GetMediaRouterUIService(web_contents)) {
-  DCHECK(media_router_ui_service_);
+  CHECK(media_router_ui_service_, base::NotFatalUntil::M162);
   media_router_ui_service_->AddObserver(this);
 }
 
@@ -253,10 +263,21 @@ void MediaRouterDialogControllerViews::ShowGlobalMediaControlsDialog(
       std::move(context));
 }
 #else
-void MediaRouterDialogControllerViews::ShowGlobalMediaControlsDialogAsync(
-    std::unique_ptr<StartPresentationContext> context) {
-  // Show the WebContents requesting a dialog.
-  initiator()->GetDelegate()->ActivateContents(initiator());
+bool MediaRouterDialogControllerViews::ShowGlobalMediaControlsDialogAsync(
+    std::unique_ptr<StartPresentationContext> context,
+    base::ScopedClosureRunner fullscreen_blocker) {
+  // Show the WebContents requesting a dialog. Activating the WebContents may
+  // synchronously destroy it (and consequently this WebContentsUserData).
+  base::WeakPtr<MediaRouterDialogControllerViews> weak_this =
+      weak_ptr_factory_.GetWeakPtr();
+  if (auto* delegate = initiator()->GetDelegate()) {
+    delegate->ActivateContents(initiator());
+    if (!weak_this) {
+      return false;
+    }
+  }
+
+  fullscreen_blocker_ = std::move(fullscreen_blocker);
 
   Profile* const profile =
       Profile::FromBrowserContext(initiator()->GetBrowserContext());
@@ -271,44 +292,78 @@ void MediaRouterDialogControllerViews::ShowGlobalMediaControlsDialogAsync(
       base::BindOnce(
           &MediaRouterDialogControllerViews::ShowGlobalMediaControlsDialog,
           weak_ptr_factory_.GetWeakPtr()));
+  return true;
 }
 
 void MediaRouterDialogControllerViews::ShowGlobalMediaControlsDialog() {
+  media_button_shown_subscription_ = {};
+
   Profile* const profile =
       Profile::FromBrowserContext(initiator()->GetBrowserContext());
   MediaNotificationService* const service =
       MediaNotificationServiceFactory::GetForProfile(profile);
+  base::WeakPtr<MediaRouterDialogControllerViews> weak_this =
+      weak_ptr_factory_.GetWeakPtr();
   MediaToolbarButton* const media_button = GetMediaButton();
+  views::Widget* widget = nullptr;
   // If there exists a media button, anchor the dialog to this media button.
   if (media_button) {
-    scoped_widget_observations_.AddObservation(MediaDialogView::ShowDialog(
+    tabs::TabInterface* const tab =
+        tabs::TabInterface::MaybeGetFromContents(initiator());
+    BrowserWindowInterface* const browser =
+        tab ? tab->GetBrowserWindowInterface() : nullptr;
+    BrowserElements* const elements =
+        browser ? BrowserElements::From(browser) : nullptr;
+    if (elements && !elements->GetElement(kToolbarMediaButtonElementId)) {
+      media_button_shown_subscription_ =
+          ui::ElementTracker::GetElementTracker()->AddElementShownCallback(
+              kToolbarMediaButtonElementId, elements->GetContext(),
+              base::BindRepeating(
+                  &MediaRouterDialogControllerViews::OnMediaButtonShown,
+                  weak_ptr_factory_.GetWeakPtr()));
+      return;
+    }
+    widget = MediaDialogView::ShowDialog(
         media_button->GetBubbleAnchor(), views::BubbleBorder::TOP_RIGHT,
         service, profile, initiator(),
-        global_media_controls::GlobalMediaControlsEntryPoint::kPresentation));
+        global_media_controls::GlobalMediaControlsEntryPoint::kPresentation);
+  } else {
+    BrowserWindowInterface* const browser =
+        GlobalBrowserCollection::GetInstance()->FindBrowserWithTab(initiator());
+    BrowserView* const browser_view =
+        browser ? BrowserView::GetBrowserViewForBrowser(browser) : nullptr;
+    // If there exists a browser_view, anchor the dialog to the top center of
+    // the browser_view. This is necessary only for Mac, but works for other
+    // platforms.
+    if (browser_view) {
+      widget = MediaDialogView::ShowDialog(
+          views::BubbleAnchor(browser_view->top_container()),
+          views::BubbleBorder::TOP_CENTER, service, profile, initiator(),
+          global_media_controls::GlobalMediaControlsEntryPoint::kPresentation);
+    } else {
+      // Show the GMC dialog anchored to the top of the web contents.
+      gfx::Rect anchor_bounds = initiator()->GetContainerBounds();
+      anchor_bounds.set_height(0);
+      widget = MediaDialogView::ShowDialogCentered(
+          anchor_bounds, service, profile, initiator(),
+          global_media_controls::GlobalMediaControlsEntryPoint::kPresentation);
+    }
+  }
+  // Showing the dialog widget activates it, which may synchronously destroy the
+  // initiator WebContents (and consequently this WebContentsUserData).
+  if (!weak_this) {
+    MediaDialogView::HideDialog();
     return;
   }
-  BrowserWindowInterface* const browser =
-      GlobalBrowserCollection::GetInstance()->FindBrowserWithTab(initiator());
-  BrowserView* const browser_view =
-      browser ? BrowserView::GetBrowserViewForBrowser(browser) : nullptr;
-  // If there exists a browser_view, anchor the dialog to the top center of the
-  // browser_view. This is necessary only for Mac, but works for other
-  // platforms.
-  if (browser_view) {
-    scoped_widget_observations_.AddObservation(MediaDialogView::ShowDialog(
-        views::BubbleAnchor(browser_view->top_container()),
-        views::BubbleBorder::TOP_CENTER, service, profile, initiator(),
-        global_media_controls::GlobalMediaControlsEntryPoint::kPresentation));
-  } else {
-    // Show the GMC dialog anchored to the top of the web contents.
-    gfx::Rect anchor_bounds = initiator()->GetContainerBounds();
-    anchor_bounds.set_height(0);
-    scoped_widget_observations_.AddObservation(
-        MediaDialogView::ShowDialogCentered(
-            anchor_bounds, service, profile, initiator(),
-            global_media_controls::GlobalMediaControlsEntryPoint::
-                kPresentation));
+  scoped_widget_observations_.AddObservation(widget);
+  if (dialog_creation_callback_) {
+    dialog_creation_callback_.Run();
   }
+}
+
+void MediaRouterDialogControllerViews::OnMediaButtonShown(
+    ui::TrackedElement* element) {
+  ShowGlobalMediaControlsDialog();
 }
 #endif  // BUILDFLAG(IS_CHROMEOS)
 

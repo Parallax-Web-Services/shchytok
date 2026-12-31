@@ -27,7 +27,6 @@
 #include "crypto/sign.h"
 #include "crypto/unexportable_key.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
-#include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
 
 namespace unexportable_keys {
 
@@ -55,7 +54,7 @@ enum class SpareKeyPoolRetrievalResult {
   kAlgorithmNotSupported = 5,
   kMaxValue = kAlgorithmNotSupported,
 };
-// LINT.ThenChange(/tools/metrics/histograms/metadata/net/enums.xml:SpareKeyPoolRetrievalResult)
+// LINT.ThenChange(//tools/metrics/histograms/metadata/crypto/enums.xml:SpareKeyPoolRetrievalResult)
 
 class UnexportableKeyTaskManager;
 
@@ -63,10 +62,14 @@ class COMPONENT_EXPORT(UNEXPORTABLE_KEYS) UnexportableKeyServiceImpl
     : public UnexportableKeyService {
  public:
   // `task_manager` must outlive `UnexportableKeyServiceImpl`.
+  // When the service creates its spare signing key pool, it also creates a
+  // spare attestation key pool if `enable_spare_attestation_key_pool` is true.
+  // Only DBSC single sign-on requests attestation keys.
   explicit UnexportableKeyServiceImpl(
       UnexportableKeyTaskManager& task_manager,
       BackgroundTaskOrigin task_origin,
-      crypto::UnexportableKeyProvider::Config config);
+      crypto::UnexportableKeyProvider::Config config,
+      bool enable_spare_attestation_key_pool = false);
 
   ~UnexportableKeyServiceImpl() override;
 

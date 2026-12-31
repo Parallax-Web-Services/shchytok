@@ -18,9 +18,11 @@ from selenium.webdriver import ChromeOptions
 
 _DRIVER_CREATION_TIMEOUT_SEC = 30
 
+
 @attr.attrs()
 class DesktopDriverFactory(driver_factory.DriverFactory):
   """Driver factory for desktop platforms."""
+
   channel: Optional[str] = attr.attrib()
   crash_dump_dir: Optional[str] = attr.attrib()
 
@@ -33,23 +35,24 @@ class DesktopDriverFactory(driver_factory.DriverFactory):
   def create_driver(
     self,
     seed_file: Optional[str] = None,
-    options: Optional[ChromeOptions] = None
-    ) -> webdriver.Remote:
+    options: Optional[ChromeOptions] = None,
+  ) -> webdriver.Remote:
     os.environ['BREAKPAD_DUMP_LOCATION'] = self.crash_dump_dir
 
     options = options or self.default_options
 
     if seed_file:
-      assert os.path.exists(seed_file)
-      options.add_argument(f'variations-test-seed-path={seed_file}')
-      options.add_argument(
-        f'fake-variations-channel={self.channel}')
-    options.add_experimental_option('excludeSwitches',
-                                    ['disable-background-networking'])
+      staged_seed_file = self.prepare_seed_file(seed_file)
+      options.add_argument(f'variations-test-seed-path={staged_seed_file}')
+      options.add_argument(f'fake-variations-channel={self.channel}')
+      options.add_argument('accept-empty-variations-seed-signature')
+      options.add_argument('disable-variations-seed-fetch')
+    options.add_experimental_option(
+      'excludeSwitches', ['disable-background-networking']
+    )
     driver = None
     try:
-      logging.info('Launching Chrome w/ caps: %s',
-                   options.to_capabilities())
+      logging.info('Launching Chrome w/ caps: %s', options.to_capabilities())
       driver = self.get_driver(options)
       self.wait_for_window(driver)
       yield driver
@@ -64,4 +67,3 @@ class DesktopDriverFactory(driver_factory.DriverFactory):
       if driver:
         driver.quit()
       shutil.rmtree(self.crash_dump_dir, ignore_errors=True)
-

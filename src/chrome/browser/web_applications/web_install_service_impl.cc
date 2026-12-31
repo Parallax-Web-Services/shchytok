@@ -61,6 +61,7 @@
 #include "services/metrics/public/cpp/ukm_source_id.h"
 #include "services/network/public/mojom/web_sandbox_flags.mojom.h"
 #include "third_party/blink/public/common/features_generated.h"
+#include "third_party/blink/public/common/manifest/manifest.h"
 #include "third_party/blink/public/common/manifest/manifest_util.h"
 #include "third_party/blink/public/common/permissions/permission_utils.h"
 #include "third_party/blink/public/mojom/devtools/inspector_issue.mojom.h"
@@ -99,10 +100,11 @@ std::optional<blink::mojom::WebInstallIssueReason> GetIssueReasonForFetchError(
   switch (error) {
     case WebInstallManifestFetchError::kDownloadFailed:
     case WebInstallManifestFetchError::kRedirected:
+    // TODO(crbug.com/575536637): Surface a new DevTools issue for invalid
+    // manifest content type.
+    case WebInstallManifestFetchError::kInvalidContentType:
       return blink::mojom::WebInstallIssueReason::
           kManifestParsingOrNetworkError;
-    case WebInstallManifestFetchError::kInvalidContentType:
-      return std::nullopt;
   }
 }
 
@@ -205,10 +207,12 @@ void EmitInstallTypeUma(bool triggered_from_element,
 
 WebInstallServiceImpl::WebInstallServiceImpl(
     content::RenderFrameHost& render_frame_host,
-    mojo::PendingReceiver<blink::mojom::WebInstallService> receiver)
+    mojo::PendingReceiver<blink::mojom::WebInstallService> receiver,
+    base::SelfDeletingPassKey key)
     : content::DocumentService<blink::mojom::WebInstallService>(
           render_frame_host,
-          std::move(receiver)),
+          std::move(receiver),
+          key),
       content::WebContentsObserver(
           content::WebContents::FromRenderFrameHost(&render_frame_host)),
       frame_routing_id_(render_frame_host.GetGlobalId()),
@@ -251,7 +255,8 @@ void WebInstallServiceImpl::CreateIfAllowed(
     return;
   }
 
-  new WebInstallServiceImpl(*render_frame_host, std::move(receiver));
+  base::MakeSelfDeleting<WebInstallServiceImpl>(*render_frame_host,
+                                                std::move(receiver));
 }
 
 // static
@@ -504,7 +509,8 @@ void WebInstallServiceImpl::InstallFromManifestInternal(
       content::WebContents::FromRenderFrameHost(&render_frame_host());
 
   // Null in two cases: `AreWebAppsUserInstallable` is false (e.g.
-  // Incognito/OTR), OR `AttachTabHelpers` never ran on this WebContents.
+  // Incognito/OTR), OR `TabFeatures` was never initialized for this
+  // WebContents.
   webapps::MLInstallabilityPromoter* promoter =
       webapps::MLInstallabilityPromoter::FromWebContents(web_contents);
   if (promoter && promoter->HasCurrentInstall()) {
@@ -603,7 +609,7 @@ void WebInstallServiceImpl::InstallCurrentDocumentInternal(
   auto* web_contents =
       content::WebContents::FromRenderFrameHost(&render_frame_host());
   // Null if `AreWebAppsUserInstallable` is false (e.g. Incognito/OTR), or
-  // `AttachTabHelpers` did not run on `web_contents`.
+  // `TabFeatures` was not initialized for `web_contents`.
   webapps::MLInstallabilityPromoter* promoter =
       webapps::MLInstallabilityPromoter::FromWebContents(web_contents);
   if (promoter && promoter->HasCurrentInstall()) {
@@ -665,7 +671,7 @@ void WebInstallServiceImpl::OnDidCheckInstallabilityForCurrentDocumentInstall(
     InstallFromManifestCallbackWithMetrics callback_with_metrics,
     base::WeakPtr<WebAppDataRetriever> data_retriever,
     std::optional<GURL> linked_manifest_url,
-    blink::mojom::ManifestPtr manifest,
+    std::optional<blink::Manifest> manifest,
     bool valid_manifest_for_web_app,
     webapps::InstallableStatusCode error_code) {
   // Remove the data retriever from the set now that the callback has completed.
@@ -706,7 +712,7 @@ void WebInstallServiceImpl::OnDidCheckInstallabilityForCurrentDocumentInstall(
 
   // The Web Install API currently requires that the manifest is from the same
   // trusted origin as the current document to prevent origin spoofing.
-  if (!origin().IsSameOriginWith(manifest->id)) {
+  if (!origin().IsSameOriginWith(manifest->id())) {
     std::move(callback_with_metrics)
         .Run(web_app::WebInstallServiceResult::kInstallCommandFailed,
              blink::mojom::WebInstallServiceResult::kDataError);
@@ -715,7 +721,7 @@ void WebInstallServiceImpl::OnDidCheckInstallabilityForCurrentDocumentInstall(
 
   // The Web Install API no-argument signature requires the manifest to have a
   // developer-specified id to prevent multiple installs of the same app.
-  if (!manifest->has_custom_id) {
+  if (!manifest->has_custom_id()) {
     if (!IsInitiatingPageGoneOrChanged() && linked_manifest_url &&
         linked_manifest_url->is_valid() &&
         origin().IsSameOriginWith(url::Origin::Create(*linked_manifest_url))) {
@@ -763,7 +769,7 @@ void WebInstallServiceImpl::OnDidCheckInstallabilityForCurrentDocumentInstall(
   auto* provider = WebAppProvider::GetForWebContents(web_contents);
   CHECK(provider);
   std::optional<webapps::ManifestId> computed_manifest_id =
-      webapps::ManifestId::Create(manifest->id);
+      webapps::ManifestId::Create(manifest->id());
   CHECK(computed_manifest_id);
 
   std::optional<webapps::AppId> installed_app_id =
@@ -924,12 +930,12 @@ void WebInstallServiceImpl::OnManifestParsed(
              blink::mojom::WebInstallServiceResult::kDataError);
     return;
   }
-  blink::mojom::ManifestPtr parsed_manifest = std::move(parse_result).value();
+  blink::Manifest parsed_manifest = std::move(parse_result).value();
 
   // If the developer provided a manifest ID, it should match what was just
   // parsed and computed.
   if (options->manifest_id.has_value()) {
-    if (parsed_manifest->id != *options->manifest_id) {
+    if (parsed_manifest.id() != *options->manifest_id) {
       std::move(callback_with_metrics)
           .Run(web_app::WebInstallServiceResult::kManifestIdMismatch,
                blink::mojom::WebInstallServiceResult::kDataError);
@@ -938,7 +944,7 @@ void WebInstallServiceImpl::OnManifestParsed(
   } else {
     // The developer did not provide a manifest ID, so the parsed manifest
     // must have declared one.
-    if (!parsed_manifest->has_custom_id) {
+    if (!parsed_manifest.has_custom_id()) {
       if (can_report_devtools_issue) {
         ReportWebInstallIssue(
             render_frame_host(), options->manifest_url,
@@ -949,6 +955,15 @@ void WebInstallServiceImpl::OnManifestParsed(
                blink::mojom::WebInstallServiceResult::kDataError);
       return;
     }
+  }
+
+  // Explicit manifest installs require at least one parsed icon. Check before
+  // profile and permission checks to preserve DataError behavior.
+  if (parsed_manifest.icons().empty()) {
+    std::move(callback_with_metrics)
+        .Run(web_app::WebInstallServiceResult::kNoManifestIcons,
+             blink::mojom::WebInstallServiceResult::kDataError);
+    return;
   }
 
   // The initiating page changed during parsing - this intentionally comes
@@ -1018,10 +1033,9 @@ void WebInstallServiceImpl::OnManifestPermissionDecided(
     InstallFromManifestCallbackWithMetrics callback_with_metrics,
     blink::mojom::ManifestInstallOptionsPtr options,
     std::unique_ptr<webapps::MlInstallOperationTracker> install_tracker,
-    blink::mojom::ManifestPtr manifest,
+    blink::Manifest manifest,
     const std::vector<content::PermissionResult>& permission_result) {
   CHECK(options);
-  CHECK(manifest);
   CHECK_EQ(permission_result.size(), 1u);
 
   if (permission_result[0].status != PermissionStatus::GRANTED) {
@@ -1039,7 +1053,7 @@ void WebInstallServiceImpl::ContinueManifestInstall(
     InstallFromManifestCallbackWithMetrics callback_with_metrics,
     blink::mojom::ManifestInstallOptionsPtr options,
     std::unique_ptr<webapps::MlInstallOperationTracker> install_tracker,
-    blink::mojom::ManifestPtr manifest) {
+    blink::Manifest manifest) {
   CHECK(options);
 
   if (IsInitiatingPageGoneOrChanged()) {
@@ -1051,7 +1065,7 @@ void WebInstallServiceImpl::ContinueManifestInstall(
 
   // At this point, `AreWebAppsUserInstallable` is guaranteed true (false case
   // falls out in `OnManifestParsed`), but `install_tracker` may still be null
-  // if `AttachTabHelpers` was never called on this WebContents (e.g.
+  // if `TabFeatures` was never initialized for this WebContents (e.g.
   // background/offscreen WebContents, certain test-created WebContents,
   // non browser embedder-owned WebContents, etc.). These WebContents are not
   // expected to call the Web Install API, but must still be handled gracefully.
@@ -1070,7 +1084,7 @@ void WebInstallServiceImpl::ContinueManifestInstall(
   // If the app described by this manifest is already installed, show a launch
   // dialog, instead of install.
   std::optional<webapps::ManifestId> valid_manifest_id =
-      webapps::ManifestId::Create(manifest->id);
+      webapps::ManifestId::Create(manifest.id());
   // A successfully parsed manifest always has a valid computed ID.
   CHECK(valid_manifest_id);
   // These reads can be unsafe as the launch command itself rechecks the app
@@ -1095,7 +1109,7 @@ void WebInstallServiceImpl::ContinueManifestInstall(
 
   provider->ui_manager().TriggerInstallDialogForManifestInstall(
       content::WebContents::FromRenderFrameHost(&render_frame_host()),
-      initiating_page_, std::move(install_tracker), std::move(manifest),
+      initiating_page_, std::move(install_tracker), manifest,
       options->manifest_url, last_committed_url_,
       base::BindOnce(&WebInstallServiceImpl::OnAppInstalledFromManifest,
                      weak_ptr_factory_.GetWeakPtr(),
@@ -1127,6 +1141,10 @@ void WebInstallServiceImpl::OnAppInstalledFromManifest(
       case webapps::InstallResultCode::kManifestIdMismatch:
         install_result = blink::mojom::WebInstallServiceResult::kDataError;
         uma_result = web_app::WebInstallServiceResult::kManifestIdMismatch;
+        break;
+      case webapps::InstallResultCode::kNoValidIconsInManifest:
+        install_result = blink::mojom::WebInstallServiceResult::kDataError;
+        uma_result = web_app::WebInstallServiceResult::kNoManifestIcons;
         break;
       // TODO(crbug.com/534847491): Distinguish AbortErrors caused by user
       // cancellation.
@@ -1339,7 +1357,6 @@ void WebInstallServiceImpl::RequestWebInstallPermission(
       break;
   }
 
-  GURL requesting_origin = origin().GetURL();
   // User gesture requirement is enforced in NavigatorWebInstall::InstallImpl.
   permission_controller->RequestPermissionsFromCurrentDocument(
       &render_frame_host(),
@@ -1347,7 +1364,7 @@ void WebInstallServiceImpl::RequestWebInstallPermission(
           content::PermissionDescriptorUtil::
               CreatePermissionDescriptorForPermissionType(
                   blink::PermissionType::WEB_APP_INSTALLATION),
-          /*user_gesture=*/true, requesting_origin),
+          /*user_gesture=*/true),
       std::move(callback));
 }
 

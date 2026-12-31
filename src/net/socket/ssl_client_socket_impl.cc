@@ -208,9 +208,6 @@ class SSLClientSocketImpl::SSLContext {
     SSL_CTX_set_timeout(ssl_ctx_.get(), 1 * 60 * 60 /* one hour */);
 
     SSL_CTX_set_grease_enabled(ssl_ctx_.get(), 1);
-    if (base::FeatureList::IsEnabled(features::kTlsGreaseSigalgs)) {
-      SSL_CTX_set_grease_sigalgs_enabled(ssl_ctx_.get(), 1);
-    }
 
     // Deduplicate all certificates minted from the SSL_CTX in memory.
     SSL_CTX_set0_buffer_pool(ssl_ctx_.get(), x509_util::GetBufferPool());
@@ -767,8 +764,11 @@ int SSLClientSocketImpl::Init() {
   // then disable it.
   SSL_set_options(ssl_.get(), SSL_OP_LEGACY_SERVER_CONNECT);
 
-  SSL_set_mode(ssl_.get(),
-               SSL_MODE_CBC_RECORD_SPLITTING | SSL_MODE_ENABLE_FALSE_START);
+  uint32_t mode = SSL_MODE_CBC_RECORD_SPLITTING;
+  if (!base::FeatureList::IsEnabled(features::kSuppressTLS12FalseStart)) {
+    mode |= SSL_MODE_ENABLE_FALSE_START;
+  }
+  SSL_set_mode(ssl_.get(), mode);
 
   // Use BoringSSL defaults, but disable 3DES and HMAC-SHA1 ciphers in ECDSA.
   // These are the remaining CBC-mode ECDSA ciphers.

@@ -35,8 +35,8 @@
 #include "third_party/metrics_proto/omnibox_event.pb.h"
 #include "third_party/omnibox_proto/chrome_aim_entry_point.pb.h"
 #include "ui/base/models/menu_model.h"
+#include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "ui/base/page_transition_types.h"
-#include "ui/base/window_open_disposition.h"
 
 #if !BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/ui/user_education/browser_user_education_interface.h"
@@ -68,9 +68,9 @@ ComposeboxOmniboxClient::GetContextualInputData() const {
 void ComposeboxOmniboxClient::OnAutocompleteAccept(
     const GURL& destination_url,
     TemplateURLRef::PostContent* post_content,
-    WindowOpenDisposition disposition,
+    ui::mojom::WindowOpenDisposition disposition,
     ui::PageTransition transition,
-    AutocompleteMatchType::Type match_type,
+    omnibox::AutocompleteMatchType match_type,
     base::TimeTicks match_selection_timestamp,
     bool destination_url_entered_without_scheme,
     bool destination_url_entered_with_http_scheme,
@@ -213,7 +213,7 @@ void ComposeboxHandler::NavigateUrl(const GURL& url) {
   }
   content::OpenURLParams params =
       content::OpenURLParams::CreateBrowserInitiated(
-          url, WindowOpenDisposition::NEW_FOREGROUND_TAB,
+          url, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
           ui::PAGE_TRANSITION_LINK);
   browser_window_interface->OpenURL(std::move(params),
                                     /*navigation_handle_callback=*/{});
@@ -265,7 +265,7 @@ void ComposeboxHandler::ClearFiles(bool should_block_auto_suggested_tabs) {
   if (GetInputState().active_tool ==
       omnibox::ToolMode::TOOL_MODE_IMAGE_GEN_UPLOAD) {
     if (auto* model = input_state_model()) {
-      model->setActiveTool(omnibox::ToolMode::TOOL_MODE_IMAGE_GEN);
+      model->SetActiveTool(omnibox::ToolMode::TOOL_MODE_IMAGE_GEN);
     }
   }
 }
@@ -277,7 +277,7 @@ void ComposeboxHandler::SubmitQuery(const std::string& query_text,
                                     bool meta_key,
                                     bool shift_key,
                                     bool is_voice_search) {
-  const WindowOpenDisposition disposition = ui::DispositionFromClick(
+  const ui::mojom::WindowOpenDisposition disposition = ui::DispositionFromClick(
       /*middle_button=*/mouse_button == 1, alt_key, ctrl_key, meta_key,
       shift_key);
   auto* session_handle = GetContextualSessionHandle();
@@ -299,7 +299,7 @@ void ComposeboxHandler::SubmitQuery(const std::string& query_text,
 
 void ComposeboxHandler::SubmitQuery(
     const std::string& query_text,
-    WindowOpenDisposition disposition,
+    ui::mojom::WindowOpenDisposition disposition,
     omnibox::ChromeAimEntryPoint aim_entrypoint,
     std::map<std::string, std::string> additional_params,
     bool is_voice_search) {
@@ -324,8 +324,12 @@ void ComposeboxHandler::SubmitQuery(
 
 void ComposeboxHandler::ProcessContextAndOpenUrl(
     GURL url,
-    const WindowOpenDisposition disposition) {
+    const ui::mojom::WindowOpenDisposition disposition) {
+  auto weak_this = weak_ptr_factory_.GetWeakPtr();
   ContextualSearchboxHandler::ProcessContextAndOpenUrl(url, disposition);
+  if (!weak_this) {
+    return;
+  }
   // To keep the current composebox in a valid state after passing along its
   // session handle and input state model, clear both of these values. This
   // way the state will reset on the next use of the composebox. Clear the

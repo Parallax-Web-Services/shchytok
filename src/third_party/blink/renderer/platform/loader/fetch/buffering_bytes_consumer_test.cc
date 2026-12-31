@@ -6,6 +6,8 @@
 
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/stringprintf.h"
+#include "base/test/gtest_util.h"
+#include "base/test/run_until.h"
 #include "base/test/task_environment.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/platform/scheduler/test/renderer_scheduler_test_support.h"
@@ -230,7 +232,7 @@ TEST_F(BufferingBytesConsumerTest, DrainAsDataPipeFailsWithoutDelay) {
   auto* bytes_consumer = BufferingBytesConsumer::Create(data_pipe_consumer);
 
   EXPECT_EQ(PublicState::kReadableOrWaiting, bytes_consumer->GetPublicState());
-  auto pipe = bytes_consumer->DrainAsDataPipe();
+  auto pipe = bytes_consumer->DrainAsDataPipe(nullptr);
   EXPECT_FALSE(pipe.is_valid());
 }
 
@@ -246,7 +248,7 @@ TEST_F(BufferingBytesConsumerTest, DrainAsDataPipeSucceedsWithDelay) {
       data_pipe_consumer, scheduler::GetSingleThreadTaskRunnerForTesting());
 
   EXPECT_EQ(PublicState::kReadableOrWaiting, bytes_consumer->GetPublicState());
-  auto drained_consumer_handle = bytes_consumer->DrainAsDataPipe();
+  auto drained_consumer_handle = bytes_consumer->DrainAsDataPipe(nullptr);
   EXPECT_TRUE(drained_consumer_handle.is_valid());
 }
 
@@ -264,7 +266,7 @@ TEST_F(BufferingBytesConsumerTest, DrainAsDataPipeFailsWithExpiredDelay) {
   task_environment_.FastForwardBy(base::Milliseconds(51));
 
   EXPECT_EQ(PublicState::kReadableOrWaiting, bytes_consumer->GetPublicState());
-  auto drained_consumer_handle = bytes_consumer->DrainAsDataPipe();
+  auto drained_consumer_handle = bytes_consumer->DrainAsDataPipe(nullptr);
   EXPECT_FALSE(drained_consumer_handle.is_valid());
 }
 
@@ -377,6 +379,223 @@ INSTANTIATE_TEST_SUITE_P(
                       MaxBytesParams{1024 * 1024, kMaxBufferSize},
                       MaxBytesParams{kMaxBufferSize, kMaxBufferSize}),
     ::testing::PrintToStringParamName());
+
+class CountingBytesConsumerClient final
+    : public GarbageCollected<CountingBytesConsumerClient>,
+      public BytesConsumer::Client {
+ public:
+  void OnStateChange() override { ++count_; }
+  String DebugName() const override { return "CountingBytesConsumerClient"; }
+  int Count() const { return count_; }
+
+ private:
+  int count_ = 0;
+};
+
+TEST_F(BufferingBytesConsumerTest,
+       DeferErrorStateChangeDuringBufferingTwoPhaseRead) {
+  auto task_runner = task_environment_.GetMainThreadTaskRunner();
+  MojoCreateDataPipeOptions data_pipe_options{sizeof(MojoCreateDataPipeOptions),
+                                              MOJO_CREATE_DATA_PIPE_FLAG_NONE,
+                                              1, 65536};
+  mojo::ScopedDataPipeConsumerHandle consumer_handle;
+  mojo::ScopedDataPipeProducerHandle producer_handle;
+  ASSERT_EQ(MOJO_RESULT_OK,
+            mojo::CreateDataPipe(&data_pipe_options, producer_handle,
+                                 consumer_handle));
+
+  DataPipeBytesConsumer::CompletionNotifier* notifier = nullptr;
+  auto* data_pipe_consumer = MakeGarbageCollected<DataPipeBytesConsumer>(
+      task_runner, std::move(consumer_handle), &notifier);
+  ASSERT_TRUE(notifier);
+
+  auto* bytes_consumer = BufferingBytesConsumer::Create(data_pipe_consumer);
+  auto* client = MakeGarbageCollected<CountingBytesConsumerClient>();
+  bytes_consumer->SetClient(client);
+
+  const Vector<char> expected_chunk(4096, 'A');
+  size_t written = 0;
+  ASSERT_EQ(MOJO_RESULT_OK, producer_handle->WriteData(
+                                base::as_byte_span(expected_chunk),
+                                MOJO_WRITE_DATA_FLAG_ALL_OR_NONE, written));
+  ASSERT_TRUE(base::test::RunUntil([&]() { return client->Count() > 0; }));
+  const int count_before_read = client->Count();
+
+  base::span<const char> buffer;
+  ASSERT_EQ(Result::kOk, bytes_consumer->BeginRead(buffer));
+  ASSERT_EQ(expected_chunk.size(), buffer.size());
+
+  // Signalling an error while the two-phase read is active must not notify the
+  // client or clear buffered data before EndRead() is called.
+  notifier->SignalError(BytesConsumer::Error("aborted"));
+  EXPECT_EQ(count_before_read, client->Count());
+  EXPECT_EQ(base::span(expected_chunk), buffer);
+
+  EXPECT_EQ(Result::kError, bytes_consumer->EndRead(buffer.size()));
+  EXPECT_EQ(PublicState::kErrored, bytes_consumer->GetPublicState());
+}
+
+TEST_F(BufferingBytesConsumerTest,
+       DeferErrorStateChangeDuringStoppedBufferingTwoPhaseRead) {
+  auto task_runner = task_environment_.GetMainThreadTaskRunner();
+  MojoCreateDataPipeOptions data_pipe_options{sizeof(MojoCreateDataPipeOptions),
+                                              MOJO_CREATE_DATA_PIPE_FLAG_NONE,
+                                              1, 65536};
+  mojo::ScopedDataPipeConsumerHandle consumer_handle;
+  mojo::ScopedDataPipeProducerHandle producer_handle;
+  ASSERT_EQ(MOJO_RESULT_OK,
+            mojo::CreateDataPipe(&data_pipe_options, producer_handle,
+                                 consumer_handle));
+
+  DataPipeBytesConsumer::CompletionNotifier* notifier = nullptr;
+  auto* data_pipe_consumer = MakeGarbageCollected<DataPipeBytesConsumer>(
+      task_runner, std::move(consumer_handle), &notifier);
+  ASSERT_TRUE(notifier);
+
+  auto* bytes_consumer = BufferingBytesConsumer::Create(data_pipe_consumer);
+  auto* client = MakeGarbageCollected<CountingBytesConsumerClient>();
+  bytes_consumer->SetClient(client);
+
+  const Vector<char> expected_chunk(4096, 'B');
+  size_t written = 0;
+  ASSERT_EQ(MOJO_RESULT_OK, producer_handle->WriteData(
+                                base::as_byte_span(expected_chunk),
+                                MOJO_WRITE_DATA_FLAG_ALL_OR_NONE, written));
+  ASSERT_TRUE(base::test::RunUntil([&]() { return client->Count() > 0; }));
+
+  bytes_consumer->StopBuffering();
+  const int count_before_read = client->Count();
+
+  base::span<const char> buffer;
+  ASSERT_EQ(Result::kOk, bytes_consumer->BeginRead(buffer));
+  ASSERT_EQ(expected_chunk.size(), buffer.size());
+
+  notifier->SignalError(BytesConsumer::Error("aborted"));
+  EXPECT_EQ(count_before_read, client->Count());
+  EXPECT_EQ(base::span(expected_chunk), buffer);
+
+  EXPECT_EQ(Result::kError, bytes_consumer->EndRead(buffer.size()));
+  EXPECT_EQ(PublicState::kErrored, bytes_consumer->GetPublicState());
+}
+
+TEST_F(BufferingBytesConsumerTest,
+       CompleteDuringStoppedBufferingTwoPhaseReadReturnsDone) {
+  auto task_runner = task_environment_.GetMainThreadTaskRunner();
+  MojoCreateDataPipeOptions data_pipe_options{sizeof(MojoCreateDataPipeOptions),
+                                              MOJO_CREATE_DATA_PIPE_FLAG_NONE,
+                                              1, 65536};
+  mojo::ScopedDataPipeConsumerHandle consumer_handle;
+  mojo::ScopedDataPipeProducerHandle producer_handle;
+  ASSERT_EQ(MOJO_RESULT_OK,
+            mojo::CreateDataPipe(&data_pipe_options, producer_handle,
+                                 consumer_handle));
+
+  DataPipeBytesConsumer::CompletionNotifier* notifier = nullptr;
+  auto* data_pipe_consumer = MakeGarbageCollected<DataPipeBytesConsumer>(
+      task_runner, std::move(consumer_handle), &notifier);
+  ASSERT_TRUE(notifier);
+
+  auto* bytes_consumer = BufferingBytesConsumer::Create(data_pipe_consumer);
+  auto* client = MakeGarbageCollected<CountingBytesConsumerClient>();
+  bytes_consumer->SetClient(client);
+
+  size_t written = 0;
+  ASSERT_EQ(MOJO_RESULT_OK, producer_handle->WriteData(
+                                base::byte_span_from_cstring("first"),
+                                MOJO_WRITE_DATA_FLAG_ALL_OR_NONE, written));
+  ASSERT_TRUE(base::test::RunUntil([&]() { return client->Count() > 0; }));
+
+  bytes_consumer->StopBuffering();
+  const int count_before_read = client->Count();
+
+  base::span<const char> buffer;
+  ASSERT_EQ(Result::kOk, bytes_consumer->BeginRead(buffer));
+  EXPECT_EQ("first", String(buffer));
+
+  producer_handle.reset();
+  notifier->SignalComplete();
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return data_pipe_consumer->GetPublicState() == PublicState::kClosed;
+  }));
+  EXPECT_EQ(count_before_read, client->Count());
+
+  EXPECT_EQ(Result::kDone, bytes_consumer->EndRead(buffer.size()));
+  EXPECT_EQ(PublicState::kClosed, bytes_consumer->GetPublicState());
+}
+
+TEST_F(BufferingBytesConsumerTest,
+       PassThroughEndReadDoesNotNotifyClientSynchronouslyOnError) {
+  auto task_runner = task_environment_.GetMainThreadTaskRunner();
+  MojoCreateDataPipeOptions data_pipe_options{sizeof(MojoCreateDataPipeOptions),
+                                              MOJO_CREATE_DATA_PIPE_FLAG_NONE,
+                                              1, 65536};
+  mojo::ScopedDataPipeConsumerHandle consumer_handle;
+  mojo::ScopedDataPipeProducerHandle producer_handle;
+  ASSERT_EQ(MOJO_RESULT_OK,
+            mojo::CreateDataPipe(&data_pipe_options, producer_handle,
+                                 consumer_handle));
+
+  DataPipeBytesConsumer::CompletionNotifier* notifier = nullptr;
+  auto* data_pipe_consumer = MakeGarbageCollected<DataPipeBytesConsumer>(
+      task_runner, std::move(consumer_handle), &notifier);
+  ASSERT_TRUE(notifier);
+
+  auto* bytes_consumer = BufferingBytesConsumer::Create(data_pipe_consumer);
+  bytes_consumer->StopBuffering();
+
+  auto* client = MakeGarbageCollected<CountingBytesConsumerClient>();
+  bytes_consumer->SetClient(client);
+
+  size_t written = 0;
+  ASSERT_EQ(MOJO_RESULT_OK, producer_handle->WriteData(
+                                base::byte_span_from_cstring("live"),
+                                MOJO_WRITE_DATA_FLAG_ALL_OR_NONE, written));
+  ASSERT_TRUE(base::test::RunUntil([&]() { return client->Count() > 0; }));
+  const int count_before_read = client->Count();
+
+  base::span<const char> buffer;
+  ASSERT_EQ(Result::kOk, bytes_consumer->BeginRead(buffer));
+  EXPECT_EQ("live", String(buffer));
+
+  notifier->SignalError(BytesConsumer::Error("failed"));
+  EXPECT_EQ(count_before_read, client->Count());
+
+  EXPECT_EQ(Result::kError, bytes_consumer->EndRead(buffer.size()));
+  EXPECT_EQ(count_before_read, client->Count());
+  EXPECT_EQ(PublicState::kErrored, bytes_consumer->GetPublicState());
+}
+
+TEST_F(BufferingBytesConsumerTest, BeginReadDuringActiveTwoPhaseReadCrashes) {
+  auto task_runner = base::MakeRefCounted<scheduler::FakeTaskRunner>();
+  auto* replaying_bytes_consumer =
+      MakeGarbageCollected<ReplayingBytesConsumer>(task_runner);
+  replaying_bytes_consumer->Add(Command(Command::kData, "hello"));
+  replaying_bytes_consumer->Add(Command(Command::kDone));
+
+  auto* bytes_consumer =
+      BufferingBytesConsumer::Create(replaying_bytes_consumer);
+
+  base::span<const char> buffer;
+  ASSERT_EQ(Result::kOk, bytes_consumer->BeginRead(buffer));
+
+  base::span<const char> nested_buffer;
+  EXPECT_CHECK_DEATH(std::ignore = bytes_consumer->BeginRead(nested_buffer));
+
+  EXPECT_EQ(Result::kDone, bytes_consumer->EndRead(buffer.size()));
+}
+
+TEST_F(BufferingBytesConsumerTest, EndReadWithoutActiveTwoPhaseReadCrashes) {
+  auto task_runner = base::MakeRefCounted<scheduler::FakeTaskRunner>();
+  auto* replaying_bytes_consumer =
+      MakeGarbageCollected<ReplayingBytesConsumer>(task_runner);
+  replaying_bytes_consumer->Add(Command(Command::kData, "hello"));
+  replaying_bytes_consumer->Add(Command(Command::kDone));
+
+  auto* bytes_consumer =
+      BufferingBytesConsumer::Create(replaying_bytes_consumer);
+
+  EXPECT_CHECK_DEATH(std::ignore = bytes_consumer->EndRead(0));
+}
 
 }  // namespace
 }  // namespace blink

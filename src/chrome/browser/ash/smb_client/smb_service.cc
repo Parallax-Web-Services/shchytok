@@ -98,12 +98,12 @@ enum class AuthMethod {
 };
 
 void RecordMountResult(SmbMountResult result) {
-  DCHECK_LE(result, SmbMountResult::kMaxValue);
+  CHECK_LE(result, SmbMountResult::kMaxValue, base::NotFatalUntil::M160);
   UMA_HISTOGRAM_ENUMERATION("NativeSmbFileShare.MountResult", result);
 }
 
 void RecordAuthenticationMethod(AuthMethod method) {
-  DCHECK_LE(method, AuthMethod::kMaxValue);
+  CHECK_LE(method, AuthMethod::kMaxValue, base::NotFatalUntil::M160);
   UMA_HISTOGRAM_ENUMERATION("NativeSmbFileShare.AuthenticationMethod", method);
 }
 
@@ -115,9 +115,9 @@ SmbService::SmbService(Profile* profile,
                        std::unique_ptr<base::TickClock> tick_clock)
     : provider_id_(file_system_provider::ProviderId::CreateFromNativeId("smb")),
       profile_(profile),
-      registry_(profile) {
+      registry_(CHECK_DEREF(profile->GetPrefs())) {
   user_manager::User* user = ProfileHelper::Get()->GetUserByProfile(profile_);
-  DCHECK(user);
+  CHECK(user, base::NotFatalUntil::M160);
 
   SmbProviderClient* client = GetSmbProviderClient();
   if (!client) {
@@ -202,7 +202,7 @@ void SmbService::RegisterProfilePrefs(
 }
 
 void SmbService::UnmountSmbFs(const base::FilePath& mount_path) {
-  DCHECK(!mount_path.empty());
+  CHECK(!mount_path.empty(), base::NotFatalUntil::M160);
 
   for (auto it = smbfs_shares_.begin(); it != smbfs_shares_.end(); ++it) {
     SmbFsShare* share = it->second.get();
@@ -224,7 +224,7 @@ void SmbService::UnmountSmbFs(const base::FilePath& mount_path) {
 
 void SmbService::OnSmbfsRemoveSavedCredentialsDone(const std::string& mount_id,
                                                    bool success) {
-  DCHECK(!mount_id.empty());
+  CHECK(!mount_id.empty(), base::NotFatalUntil::M160);
 
   auto it = smbfs_shares_.find(mount_id);
   if (it == smbfs_shares_.end()) {
@@ -239,6 +239,8 @@ void SmbService::OnSmbfsRemoveSavedCredentialsDone(const std::string& mount_id,
 }
 
 SmbFsShare* SmbService::GetSmbFsShareForPath(const base::FilePath& path) {
+  // TODO(crbug.com/577749850): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
   DCHECK(!path.empty());
   DCHECK(path.IsAbsolute());
 
@@ -309,7 +311,7 @@ void SmbService::Mount(const std::string& display_name,
   std::string workgroup;
 
   user_manager::User* user = ProfileHelper::Get()->GetUserByProfile(profile_);
-  DCHECK(user);
+  CHECK(user, base::NotFatalUntil::M160);
 
   if (use_kerberos) {
     // Differentiate between AD and KerberosEnabled via policy in metrics.
@@ -371,7 +373,7 @@ void SmbService::OnUserInitiatedMountDone(
     return;
   }
 
-  DCHECK(!mount_path.empty());
+  CHECK(!mount_path.empty(), base::NotFatalUntil::M160);
   if (should_open_file_manager_after_mount) {
     platform_util::ShowItemInFolder(profile_, mount_path);
   }
@@ -394,7 +396,7 @@ void SmbService::MountInternal(const SmbShareInfo& info,
   }
 
   user_manager::User* user = ProfileHelper::Get()->GetUserByProfile(profile_);
-  DCHECK(user);
+  CHECK(user, base::NotFatalUntil::M160);
 
   SmbFsShare::MountOptions smbfs_options;
   smbfs_options.resolved_host =
@@ -590,7 +592,7 @@ void SmbService::CompleteSetup() {
 }
 
 void SmbService::OnSetupCompleteForTesting(base::OnceClosure callback) {
-  DCHECK(!setup_complete_callback_);
+  CHECK(!setup_complete_callback_, base::NotFatalUntil::M160);
   if (share_finder_) {
     std::move(callback).Run();
     return;
@@ -649,7 +651,7 @@ bool SmbService::IsShareMounted(const SmbUrl& share) const {
     base::FilePath share_path =
         GetSharePathFromFileSystemId(info.file_system_id());
     SmbUrl parsed_url(share_path.value());
-    DCHECK(parsed_url.IsValid());
+    CHECK(parsed_url.IsValid(), base::NotFatalUntil::M160);
     if (parsed_url.ToString() == share.ToString()) {
       return true;
     }

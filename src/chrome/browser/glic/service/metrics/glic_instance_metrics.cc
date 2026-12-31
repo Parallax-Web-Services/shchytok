@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "base/check_deref.h"
 #include "base/functional/bind.h"
@@ -20,12 +21,18 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
+#include "build/build_config.h"
 #include "chrome/browser/glic/glic_metrics.h"
 #include "chrome/browser/glic/glic_pref_names.h"
 #include "chrome/browser/glic/public/context/glic_sharing_manager.h"
 #include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/public/glic_cui_tracker.h"
 #include "chrome/browser/glic/public/glic_enabling.h"
+#include "chrome/browser/glic/public/glic_feature.h"
+#include "chrome/browser/glic/public/glic_fre_impression_cui_tracker.h"
+#include "chrome/browser/glic/public/glic_provider_metrics.h"
+#include "chrome/browser/glic/public/glic_provider_spec.h"
+#include "chrome/browser/glic/public/glic_response_completion_cui_tracker.h"
 #include "chrome/browser/glic/public/glic_submit_query_cui_tracker.h"
 #include "chrome/browser/glic/service/glic_instance_helper.h"
 #include "chrome/browser/glic/service/glic_state_tracker.h"
@@ -57,6 +64,8 @@
 #endif
 
 namespace glic {
+
+// User actions are not split by provider; histograms carry the provider split.
 
 namespace {
 
@@ -108,7 +117,9 @@ enum class GlicTurnSource {
 // LINT.ThenChange(//tools/metrics/histograms/metadata/glic/enums.xml:GlicTurnSource)
 
 void RecordSelectionOverlayMetrics(
-    const std::vector<tabs::TabInterface*>& pinned_tabs) {
+    bool is_capture_region_enabled,
+    const std::vector<raw_ptr<tabs::TabInterface>>& pinned_tabs,
+    const GlicMetricReporter& reporter) {
 // Selection Overlays are not currently implemented on Android.
 #if !BUILDFLAG(IS_ANDROID)
   int selection_areas_count = 0;
@@ -126,17 +137,69 @@ void RecordSelectionOverlayMetrics(
       }
     }
   }
-  if (base::FeatureList::IsEnabled(features::kGlicCaptureRegion)) {
-    base::UmaHistogramExactLinear("Glic.Instance.InputSubmitted.SelectionCount",
-                                  selection_areas_count, 10);
+  if (is_capture_region_enabled) {
+    reporter.RecordExactLinear("Instance.InputSubmitted.SelectionCount",
+                               selection_areas_count, 10);
   }
   if (base::FeatureList::IsEnabled(features::kGlicRegionSelectionLine)) {
     for (int count : polyline_point_counts) {
-      base::UmaHistogramCounts1000(
-          "Glic.Instance.InputSubmitted.Selection.PolylinePointCount", count);
+      reporter.RecordCounts1000(
+          "Instance.InputSubmitted.Selection.PolylinePointCount", count);
     }
   }
 #endif
+}
+
+#if BUILDFLAG(STRUCTURED_METRICS_ENABLED)
+// Translates the browser-side enum into the structured metrics enum generated
+// from structured.xml. Written as an exhaustive switch with no default so that
+// adding a ClientLoadErrorReason without adding the matching structured.xml
+// variant is a compile error rather than a silently mislabelled metric.
+// LINT.IfChange(ToStructuredReason)
+metrics::structured::events::v2::glic::GlicClientLoadErrorReason
+ToStructuredReason(ClientLoadErrorReason reason) {
+  using Reason =
+      metrics::structured::events::v2::glic::GlicClientLoadErrorReason;
+  switch (reason) {
+    case ClientLoadErrorReason::kUnknown:
+      return Reason::UNKNOWN;
+    case ClientLoadErrorReason::kUnavailable:
+      return Reason::UNAVAILABLE;
+    case ClientLoadErrorReason::kIneligibleAccount:
+      return Reason::INELIGIBLE_ACCOUNT;
+    case ClientLoadErrorReason::kLocationMismatch:
+      return Reason::LOCATION_MISMATCH;
+    case ClientLoadErrorReason::kDisabledByAdmin:
+      return Reason::DISABLED_BY_ADMIN;
+    case ClientLoadErrorReason::kOffline:
+      return Reason::OFFLINE;
+    case ClientLoadErrorReason::kSignIn:
+      return Reason::SIGN_IN;
+    case ClientLoadErrorReason::kCookieSyncFailed:
+      return Reason::COOKIE_SYNC_FAILED;
+    case ClientLoadErrorReason::kGuestLoadFailed:
+      return Reason::GUEST_LOAD_FAILED;
+    case ClientLoadErrorReason::kGuestProcessGone:
+      return Reason::GUEST_PROCESS_GONE;
+    case ClientLoadErrorReason::kClientError:
+      return Reason::CLIENT_ERROR;
+    case ClientLoadErrorReason::kClientLoadTimeout:
+      return Reason::CLIENT_LOAD_TIMEOUT;
+    case ClientLoadErrorReason::kWarmedTimeout:
+      return Reason::WARMED_TIMEOUT;
+    case ClientLoadErrorReason::kGuestOriginBlocked:
+      return Reason::GUEST_ORIGIN_BLOCKED;
+    case ClientLoadErrorReason::kGuestApiNotAllowed:
+      return Reason::GUEST_API_NOT_ALLOWED;
+    case ClientLoadErrorReason::kPendingProviderChange:
+      return Reason::PENDING_PROVIDER_CHANGE;
+  }
+}
+// LINT.ThenChange(//chrome/browser/glic/glic_enums.h:ClientLoadErrorReason)
+#endif
+
+std::string_view GetTurnModeSuffix(bool is_actor) {
+  return is_actor ? ".Actor" : ".Default";
 }
 
 }  // namespace
@@ -148,13 +211,16 @@ GlicInstanceMetrics::GlicInstanceMetrics(
     const metrics::ProfileMetricsService* profile_metrics_service,
     Profile* profile)
     : creation_time_(base::TimeTicks::Now()),
-      session_manager_(this),
+      metric_reporter_(profile),
+      session_manager_(this, metric_reporter_),
       profile_metrics_service_(CHECK_DEREF(profile_metrics_service)),
       saas_usage_reporting_controller_(nullptr),
       profile_(profile),
       pref_service_(profile ? profile->GetPrefs() : nullptr) {
+  CHECK(profile);
   // Used in the unit tests.
   base::RecordAction(base::UserMetricsAction("Glic.Instance.Created"));
+  // Not split: recorded by GlicStateTracker, not this class.
   activity_tracker_ = std::make_unique<GlicStateTracker>(
       false, "Glic.Instance.UninterruptedActiveDuration");
   visibility_tracker_ = std::make_unique<GlicStateTracker>(
@@ -169,7 +235,8 @@ GlicInstanceMetrics::GlicInstanceMetrics(
         saas_usage_reporting_controller,
     Profile* profile)
     : creation_time_(base::TimeTicks::Now()),
-      session_manager_(this),
+      metric_reporter_(profile),
+      session_manager_(this, metric_reporter_),
       pinned_tabs_changed_subscription_(
           sharing_manager->AddPinnedTabsChangedCallback(
               base::BindRepeating(&GlicInstanceMetrics::OnPinnedTabsChanged,
@@ -183,7 +250,9 @@ GlicInstanceMetrics::GlicInstanceMetrics(
       saas_usage_reporting_controller_(saas_usage_reporting_controller),
       profile_(profile),
       pref_service_(profile ? profile->GetPrefs() : nullptr) {
+  CHECK(profile);
   base::RecordAction(base::UserMetricsAction("Glic.Instance.Created"));
+  // Not split: recorded by GlicStateTracker, not this class.
   activity_tracker_ = std::make_unique<GlicStateTracker>(
       false, "Glic.Instance.UninterruptedActiveDuration");
   visibility_tracker_ = std::make_unique<GlicStateTracker>(
@@ -195,8 +264,21 @@ GlicInstanceMetrics::~GlicInstanceMetrics() {
   OnInstanceDestroyed();
 }
 
+bool GlicInstanceMetrics::CanRecordOptInImpression() const {
+  return native_fre_state_ == NativeFreState::kNone &&
+         !opt_in_impression_recorded_for_current_open_ &&
+         !GlicEnabling::HasConsentedForProfile(profile_) &&
+         base::FeatureList::IsEnabled(features::kGlicOptInImpressionMetrics);
+}
+
 void GlicInstanceMetrics::OnOptinImpression() {
-  if (!base::FeatureList::IsEnabled(features::kGlicOptInImpressionMetrics)) {
+  // TODO(b/587079823): This misses impressions after a peek-expand, which
+  // resets `native_fre_state_`.
+  if (native_fre_state_ == NativeFreState::kWaitingForAccept &&
+      !GlicEnabling::HasConsentedForProfile(profile_)) {
+    base::RecordAction(base::UserMetricsAction("Glic.Fre.UnexpectedWebFre"));
+  }
+  if (!CanRecordOptInImpression()) {
     return;
   }
   is_opt_in_pending_ = true;
@@ -204,13 +286,17 @@ void GlicInstanceMetrics::OnOptinImpression() {
 }
 
 void GlicInstanceMetrics::MaybeRecordOptInImpression() {
-  if (!is_opt_in_pending_ ||
-      !base::FeatureList::IsEnabled(features::kGlicOptInImpressionMetrics) ||
-      !is_client_ready_ || !visibility_tracker_->state()) {
+  if (!CanRecordOptInImpression() || !is_opt_in_pending_ || !is_client_ready_ ||
+      !visibility_tracker_->state()) {
     return;
   }
+  RecordOptInImpression();
+}
+
+void GlicInstanceMetrics::RecordOptInImpression() {
   base::RecordAction(
       base::UserMetricsAction("Glic.Onboarding.OptInImpression"));
+  // Not split: consumer FRE/opt-in only; GEiC FRE tracked in b/571507463.
   base::UmaHistogramEnumeration("Glic.Onboarding.OptInImpression.FlowSource",
                                 OptInFlow::kGlicFre);
   if (opt_in_shown_callback_) {
@@ -220,6 +306,48 @@ void GlicInstanceMetrics::MaybeRecordOptInImpression() {
     opt_in_shown_callback_.Run(GetUkmSourceIdForTab(tab));
   }
   is_opt_in_pending_ = false;
+  opt_in_impression_recorded_for_current_open_ = true;
+  LogEvent(GlicInstanceEvent::kOptInImpression);
+}
+
+void GlicInstanceMetrics::OnTooltipImpression(
+    mojom::TooltipImpressionType impression) {
+  if (impression == mojom::TooltipImpressionType::kUnknown) {
+    return;
+  }
+  tooltip_shown_in_session_ = true;
+  tooltip_currently_visible_ = true;
+  last_tooltip_impression_time_ = base::TimeTicks::Now();
+  metric_reporter_.RecordEnumeration("Tooltip.MultiTab.Impression", impression);
+}
+
+void GlicInstanceMetrics::OnTooltipHidden() {
+  tooltip_currently_visible_ = false;
+}
+
+void GlicInstanceMetrics::OnTooltipMultiTabPromptSubmitted() {
+  tooltip_shown_in_session_ = false;
+  metric_reporter_.RecordBoolean("Tooltip.MultiTab.MultiTabPromptSubmitted",
+                                 true);
+}
+
+void GlicInstanceMetrics::RecordTooltipClosedMetrics() {
+  tooltip_shown_in_session_ = false;
+  if (last_tooltip_impression_time_.is_null()) {
+    return;
+  }
+
+  const bool closed_while_shown = tooltip_currently_visible_;
+  tooltip_currently_visible_ = false;
+  metric_reporter_.RecordBoolean("Tooltip.MultiTab.ClosedWhileShown",
+                                 closed_while_shown);
+
+  const bool within_10s =
+      base::TimeTicks::Now() - last_tooltip_impression_time_ <=
+      base::Seconds(10);
+  last_tooltip_impression_time_ = base::TimeTicks();
+  metric_reporter_.RecordBoolean("Tooltip.MultiTab.PanelCloseWithin10s",
+                                 within_10s);
 }
 
 void GlicInstanceMetrics::OnGlicScrollAttempt() {
@@ -235,8 +363,8 @@ void GlicInstanceMetrics::OnGlicScrollComplete(bool success) {
       base::TimeDelta time_to_scroll =
           base::TimeTicks::Now() - turn_info.input_submitted_time_;
       std::string_view mode_string = GetInputModeString(turn_info.input_mode_);
-      base::UmaHistogramMediumTimes(
-          base::StrCat({"Glic.ScrollTo.UserPromptToScrollTime.", mode_string}),
+      metric_reporter_.RecordMediumTimes(
+          base::StrCat({"ScrollTo.UserPromptToScrollTime.", mode_string}),
           time_to_scroll);
     }
     turn_info.pending_scroll_complete_ = false;
@@ -250,7 +378,7 @@ void GlicInstanceMetrics::OnGlicScrollComplete(bool success) {
 }
 
 void GlicInstanceMetrics::OnPinnedTabsChanged(
-    const std::vector<tabs::TabInterface*>& pinned_tabs) {
+    const std::vector<raw_ptr<tabs::TabInterface>>& pinned_tabs) {
   pinned_tab_count_ = pinned_tabs.size();
   session_manager_.SetPinnedTabCount(pinned_tab_count_);
 }
@@ -259,16 +387,22 @@ void GlicInstanceMetrics::RecordTabPinningStatusEvent(
     tabs::TabInterface* tab,
     GlicPinningStatusEvent event) {
   if (const auto* pin_event = std::get_if<GlicPinEvent>(&event)) {
-    base::UmaHistogramEnumeration("Glic.Instance.TabPinTrigger",
-                                  pin_event->trigger);
+    metric_reporter_.RecordEnumeration("Instance.TabPinTrigger",
+                                       pin_event->trigger);
   } else if (const auto* unpin_event = std::get_if<GlicUnpinEvent>(&event)) {
-    base::UmaHistogramEnumeration("Glic.Instance.TabUnpinTrigger",
-                                  unpin_event->trigger);
+    metric_reporter_.RecordEnumeration("Instance.TabUnpinTrigger",
+                                       unpin_event->trigger);
   }
 }
 
 void GlicInstanceMetrics::OnInstanceDestroyed() {
+  FinalizePendingResponse(base::TimeTicks::Now());
+
   session_manager_.OnOwnerDestroyed();
+
+  if (visibility_tracker_ && visibility_tracker_->state()) {
+    RecordTooltipClosedMetrics();
+  }
 
   base::RecordAction(base::UserMetricsAction("Glic.Instance.Destroyed"));
 
@@ -284,32 +418,28 @@ void GlicInstanceMetrics::OnInstanceDestroyed() {
   const base::TimeDelta background_time = lifetime - total_active_time;
   const base::TimeDelta hidden_time = lifetime - total_visible_time;
 
-  base::UmaHistogramCustomTimes("Glic.Instance.TotalActiveDuration",
-                                total_active_time, base::Milliseconds(1),
-                                base::Hours(24), 50);
-  base::UmaHistogramCustomTimes("Glic.Instance.TotalBackgroundDuration",
-                                background_time, base::Milliseconds(1),
-                                base::Hours(24), 50);
-  base::UmaHistogramCustomTimes("Glic.Instance.TotalVisibleDuration",
-                                total_visible_time, base::Milliseconds(1),
-                                base::Hours(24), 50);
-  base::UmaHistogramCustomTimes("Glic.Instance.TotalHiddenDuration",
-                                hidden_time, base::Milliseconds(1),
-                                base::Hours(24), 50);
+  metric_reporter_.RecordCustomTimes("Instance.TotalActiveDuration",
+                                     total_active_time, base::Milliseconds(1),
+                                     base::Hours(24), 50);
+  metric_reporter_.RecordCustomTimes("Instance.TotalBackgroundDuration",
+                                     background_time, base::Milliseconds(1),
+                                     base::Hours(24), 50);
+  metric_reporter_.RecordCustomTimes("Instance.TotalVisibleDuration",
+                                     total_visible_time, base::Milliseconds(1),
+                                     base::Hours(24), 50);
+  metric_reporter_.RecordCustomTimes("Instance.TotalHiddenDuration",
+                                     hidden_time, base::Milliseconds(1),
+                                     base::Hours(24), 50);
 
-  base::UmaHistogramCustomTimes("Glic.Instance.LifetimeDuration", lifetime,
-                                base::Milliseconds(1), base::Hours(24), 50);
-  base::UmaHistogramCustomTimes("Glic.Instance.LifetimeDuration.Max21Days",
-                                lifetime, base::Milliseconds(1), base::Days(21),
-                                50);
-  base::UmaHistogramCounts100("Glic.Instance.TotalTabsBoundInLifetime",
-                              GetEventCount(GlicInstanceEvent::kTabBound));
-  base::UmaHistogramCounts100("Glic.Instance.MaxConcurrentlyBoundTabs",
-                              max_concurrently_bound_tabs_);
+  metric_reporter_.RecordCounts100("Instance.TotalTabsBoundInLifetime",
+                                   GetEventCount(GlicInstanceEvent::kTabBound));
+  metric_reporter_.RecordCounts100("Instance.MaxConcurrentlyBoundTabs",
+                                   max_concurrently_bound_tabs_);
+  // Not split: ProfileMetricsService adds its own {Profile} token.
   profile_metrics_service_->UmaHistogramCounts100(
       "Glic.Instance.TurnCount",
       GetEventCount(GlicInstanceEvent::kTurnCompleted));
-  base::UmaHistogramCounts100("Glic.Instance.SessionCount", session_count_);
+  metric_reporter_.RecordCounts100("Instance.SessionCount", session_count_);
 
   InputModesUsed modes_used = InputModesUsed::kNone;
   bool has_audio = inputs_modes_used_.Has(mojom::WebClientMode::kAudio);
@@ -321,10 +451,10 @@ void GlicInstanceMetrics::OnInstanceDestroyed() {
   } else if (has_text) {
     modes_used = InputModesUsed::kOnlyText;
   }
-  base::UmaHistogramEnumeration("Glic.Instance.InputModesUsed", modes_used);
+  metric_reporter_.RecordEnumeration("Instance.InputModesUsed", modes_used);
 
-  base::UmaHistogramCounts100("Glic.Instance.ZoomChangeCount",
-                              zoom_change_count_);
+  metric_reporter_.RecordCounts100("Instance.ZoomChangeCount",
+                                   zoom_change_count_);
   zoom_change_count_ = 0;
 }
 
@@ -335,18 +465,19 @@ void GlicInstanceMetrics::OnActivationChanged(bool is_active) {
   is_active_ = is_active;
 
   if (is_active) {
+    MaybeResolvePendingResponse();
     // If this is not the first activation, log the time since the last one.
     if (!last_active_time_.is_null()) {
       base::TimeDelta time_since_last_active =
           base::TimeTicks::Now() - last_active_time_;
-      base::UmaHistogramLongTimes("Glic.Instance.TimeSinceLastActive",
-                                  time_since_last_active);
-      base::UmaHistogramCustomTimes("Glic.Instance.TimeSinceLastActive.24H",
-                                    time_since_last_active, base::Seconds(1),
-                                    base::Hours(24), 50);
-      base::UmaHistogramCustomTimes("Glic.Instance.TimeSinceLastActive.7D",
-                                    time_since_last_active, base::Seconds(1),
-                                    base::Days(7), 50);
+      metric_reporter_.RecordLongTimes("Instance.TimeSinceLastActive",
+                                       time_since_last_active);
+      metric_reporter_.RecordCustomTimes("Instance.TimeSinceLastActive.24H",
+                                         time_since_last_active,
+                                         base::Seconds(1), base::Hours(24), 50);
+      metric_reporter_.RecordCustomTimes("Instance.TimeSinceLastActive.7D",
+                                         time_since_last_active,
+                                         base::Seconds(1), base::Days(7), 50);
     }
   }
 
@@ -357,10 +488,21 @@ void GlicInstanceMetrics::OnActivationChanged(bool is_active) {
 
 void GlicInstanceMetrics::OnVisibilityChanged(bool is_visible) {
   session_manager_.OnVisibilityChanged(is_visible);
-  if (visibility_tracker_->state() && !is_visible) {
+  const bool was_visible = visibility_tracker_->state();
+  visibility_tracker_->OnStateChanged(is_visible);
+  if (was_visible && !is_visible) {
     OnInstanceHidden();
   }
-  visibility_tracker_->OnStateChanged(is_visible);
+  if (!was_visible && is_visible) {
+    MaybeResolvePendingResponse();
+    if (guest_actionable_.frame_submitted_while_hidden &&
+        !actionable_invocation_state_.start_time.is_null()) {
+      // The guest's frame was ready while the panel was briefly hidden; it's on
+      // screen as soon as the panel is shown again.
+      guest_actionable_.frame_submitted_while_hidden = false;
+      RecordTimeToActionable(base::TimeTicks::Now());
+    }
+  }
   MaybeRecordOptInImpression();
 }
 
@@ -435,15 +577,13 @@ void GlicInstanceMetrics::OnShowInSidePanel(tabs::TabInterface* tab) {
   if (!tab) {
     return;
   }
-  if (!initial_invocation_source_.has_value()) {
-    // If a side panel is opened outside of the ToggleFlow (e.g. for daisy
-    // chaining on new tab) we would log the default value "Unsupported".
-    initial_invocation_source_ = last_invocation_source_;
-  }
+  // Invocation source should always already be set by the time this is
+  // called. Left as defensive measure.
+  MaybeSetInitialInvocationSource(last_invocation_source_);
 
   if (side_panel_open_times_.contains(tab->GetHandle())) {
-    base::UmaHistogramEnumeration(
-        "Glic.Instance.Metrics.Error",
+    metric_reporter_.RecordEnumeration(
+        "Instance.Metrics.Error",
         GlicInstanceMetricsError::kSidePanelOpenedWhileAlreadyOpen);
     return;
   }
@@ -476,17 +616,34 @@ void GlicInstanceMetrics::OnShowInSidePanel(tabs::TabInterface* tab) {
   }
 }
 
-void GlicInstanceMetrics::OnShowInactiveSidePanel(
-    mojom::InvocationSource invocation_source) {
-  if (!initial_invocation_source_.has_value()) {
-    initial_invocation_source_ = invocation_source;
+void GlicInstanceMetrics::MaybeSetInitialInvocationSource(
+    mojom::InvocationSource source) {
+  if (initial_invocation_source_.has_value()) {
+    return;
+  }
+  initial_invocation_source_ = source;
+
+  // Backfill events that happened before the initial invocation source was set.
+  const std::string source_str = GetInvocationSourceString(source);
+  const std::string event_counts_histogram =
+      base::StrCat({"InvocationSource.", source_str, ".EventCounts"});
+  const std::string had_event_histogram =
+      base::StrCat({"InvocationSource.", source_str, ".HadEvent"});
+  for (const auto& [event, count] : event_counts_) {
+    if (count <= 0) {
+      continue;
+    }
+    metric_reporter_.RecordEnumeration(had_event_histogram, event);
+    for (int i = 0; i < count; ++i) {
+      metric_reporter_.RecordEnumeration(event_counts_histogram, event);
+    }
   }
 }
 
 void GlicInstanceMetrics::OnShowInFloaty(const ShowOptions& options) {
   if (!floaty_open_time_.is_null()) {
-    base::UmaHistogramEnumeration(
-        "Glic.Instance.Metrics.Error",
+    metric_reporter_.RecordEnumeration(
+        "Instance.Metrics.Error",
         GlicInstanceMetricsError::kFloatyOpenedWhileAlreadyOpen);
     return;
   }
@@ -498,8 +655,8 @@ void GlicInstanceMetrics::OnShowInFloaty(const ShowOptions& options) {
   if (const auto* floaty_options =
           std::get_if<FloatingShowOptions>(&options.embedder_options)) {
     if (floaty_options->initial_mode != mojom::WebClientMode::kUnknown) {
-      base::UmaHistogramEnumeration("Glic.Instance.Floaty.InitialMode",
-                                    floaty_options->initial_mode);
+      metric_reporter_.RecordEnumeration("Instance.Floaty.InitialMode",
+                                         floaty_options->initial_mode);
     }
   }
   LogEvent(GlicInstanceEvent::kShown);
@@ -507,21 +664,21 @@ void GlicInstanceMetrics::OnShowInFloaty(const ShowOptions& options) {
 
 void GlicInstanceMetrics::OnFloatyClosed() {
   if (floaty_open_time_.is_null()) {
-    base::UmaHistogramEnumeration(
-        "Glic.Instance.Metrics.Error",
+    metric_reporter_.RecordEnumeration(
+        "Instance.Metrics.Error",
         GlicInstanceMetricsError::kFloatyClosedWithoutOpen);
     return;
   }
+  RecordTooltipClosedMetrics();
   base::TimeDelta duration = base::TimeTicks::Now() - floaty_open_time_;
-  base::UmaHistogramCustomTimes("Glic.Instance.Floaty.OpenDuration", duration,
-                                base::Milliseconds(1), base::Hours(1), 50);
+  metric_reporter_.RecordCustomTimes("Instance.Floaty.OpenDuration", duration,
+                                     base::Milliseconds(1), base::Hours(1), 50);
   if (!first_floaty_close_recorded_) {
     first_floaty_close_recorded_ = true;
     mojom::InvocationSource source = initial_invocation_source_.value_or(
         mojom::InvocationSource::kUnsupported);
-    base::UmaHistogramCustomTimes(
-        base::StrCat({"Glic.InvocationSource.",
-                      GetInvocationSourceString(source),
+    metric_reporter_.RecordCustomTimes(
+        base::StrCat({"InvocationSource.", GetInvocationSourceString(source),
                       ".FloatyFirstOpenDuration"}),
         duration, base::Milliseconds(1), base::Hours(1), 50);
   }
@@ -546,20 +703,21 @@ void GlicInstanceMetrics::OnSidePanelClosed(
   tabs::TabHandle tab_handle = tab->GetHandle();
   auto it = side_panel_open_times_.find(tab_handle);
   if (it == side_panel_open_times_.end()) {
-    base::UmaHistogramEnumeration(
-        "Glic.Instance.Metrics.Error",
+    metric_reporter_.RecordEnumeration(
+        "Instance.Metrics.Error",
         GlicInstanceMetricsError::kSidePanelClosedWithoutOpen);
     return;
   }
 
   base::TimeDelta duration = base::TimeTicks::Now() - it->second;
-  base::UmaHistogramCustomTimes("Glic.Instance.SidePanel.OpenDuration",
-                                duration, base::Milliseconds(1), base::Hours(1),
-                                50);
+  metric_reporter_.RecordCustomTimes("Instance.SidePanel.OpenDuration",
+                                     duration, base::Milliseconds(1),
+                                     base::Hours(1), 50);
 
   MaybeRecordFirstSidePanelOpenMetrics(duration);
 
   if (reason != CloseReason::kTabSwitched) {
+    RecordTooltipClosedMetrics();
     std::erase(tabs_with_side_panel_, tab->GetHandle());
     if (tabs_with_side_panel_.empty() &&
         initial_invocation_source_ ==
@@ -580,21 +738,21 @@ void GlicInstanceMetrics::MaybeRecordFirstSidePanelOpenMetrics(
       mojom::InvocationSource::kUnsupported);
   const std::string source_str = GetInvocationSourceString(source);
 
-  base::UmaHistogramCustomTimes(
-      base::StrCat({"Glic.InvocationSource.", source_str,
-                    ".SidePanelFirstOpenDuration"}),
+  metric_reporter_.RecordCustomTimes(
+      base::StrCat(
+          {"InvocationSource.", source_str, ".SidePanelFirstOpenDuration"}),
       duration, base::Milliseconds(1), base::Hours(1), 50);
 
   const char* variant =
       (side_panel_prompt_count_ >= 1) ? "WithPrompts" : "NoPrompts";
-  base::UmaHistogramCustomTimes(
-      base::StrCat({"Glic.InvocationSource.", source_str,
+  metric_reporter_.RecordCustomTimes(
+      base::StrCat({"InvocationSource.", source_str,
                     ".SidePanelFirstOpenDuration.", variant}),
       duration, base::Milliseconds(1), base::Hours(1), 50);
 
-  base::UmaHistogramCounts100(
-      base::StrCat({"Glic.InvocationSource.", source_str,
-                    ".SidePanelFirstOpenPromptCount"}),
+  metric_reporter_.RecordCounts100(
+      base::StrCat(
+          {"InvocationSource.", source_str, ".SidePanelFirstOpenPromptCount"}),
       side_panel_prompt_count_);
 }
 
@@ -615,15 +773,16 @@ void GlicInstanceMetrics::OnUnbindEmbedder(EmbedderKey key) {
     tabs::TabHandle tab_handle = tab.GetHandle();
     auto it = side_panel_open_times_.find(tab_handle);
     if (it != side_panel_open_times_.end()) {
+      RecordTooltipClosedMetrics();
       base::TimeDelta duration = base::TimeTicks::Now() - it->second;
-      base::UmaHistogramCustomTimes("Glic.Instance.SidePanel.OpenDuration",
-                                    duration, base::Milliseconds(1),
-                                    base::Hours(1), 50);
+      metric_reporter_.RecordCustomTimes("Instance.SidePanel.OpenDuration",
+                                         duration, base::Milliseconds(1),
+                                         base::Hours(1), 50);
       MaybeRecordFirstSidePanelOpenMetrics(duration);
       side_panel_open_times_.erase(it);
     } else {
-      base::UmaHistogramEnumeration(
-          "Glic.Instance.Metrics.Error",
+      metric_reporter_.RecordEnumeration(
+          "Instance.Metrics.Error",
           GlicInstanceMetricsError::kTabUnbindWithoutOpen);
     }
     tab_depths_.erase(tab_handle);
@@ -632,16 +791,17 @@ void GlicInstanceMetrics::OnUnbindEmbedder(EmbedderKey key) {
     }
   } else {
     if (!floaty_open_time_.is_null()) {
+      RecordTooltipClosedMetrics();
       base::TimeDelta duration = base::TimeTicks::Now() - floaty_open_time_;
-      base::UmaHistogramCustomTimes("Glic.Instance.Floaty.OpenDuration",
-                                    duration, base::Milliseconds(1),
-                                    base::Hours(1), 50);
+      metric_reporter_.RecordCustomTimes("Instance.Floaty.OpenDuration",
+                                         duration, base::Milliseconds(1),
+                                         base::Hours(1), 50);
       if (!first_floaty_close_recorded_) {
         first_floaty_close_recorded_ = true;
         mojom::InvocationSource source = initial_invocation_source_.value_or(
             mojom::InvocationSource::kUnsupported);
-        base::UmaHistogramCustomTimes(
-            base::StrCat({"Glic.InvocationSource.",
+        metric_reporter_.RecordCustomTimes(
+            base::StrCat({"InvocationSource.",
                           GetInvocationSourceString(source),
                           ".FloatyFirstOpenDuration"}),
             duration, base::Milliseconds(1), base::Hours(1), 50);
@@ -676,7 +836,7 @@ void GlicInstanceMetrics::OnDaisyChain(DaisyChainSource source,
       }
       tab_depths_[new_tab->GetHandle()] = depth;
       if (source == DaisyChainSource::kTabContents) {
-        base::UmaHistogramExactLinear("Glic.Tab.DaisyChainDepth", depth, 50);
+        metric_reporter_.RecordExactLinear("Tab.DaisyChainDepth", depth, 50);
       }
 
       if (auto* new_helper = GlicInstanceHelper::From(new_tab)) {
@@ -715,9 +875,9 @@ void GlicInstanceMetrics::MaybeRecordTimeToDismissWhileLoading() {
   base::TimeDelta wait_time =
       base::TimeTicks::Now() - invocation_load_state_.start_time;
   if (invocation_load_state_.embedder_type != EmbedderType::kUnknown) {
-    base::UmaHistogramCustomTimes(
+    metric_reporter_.RecordCustomTimes(
         base::StrCat(
-            {"Glic.Instance.TimeToDismissWhileLoading.",
+            {"Instance.TimeToDismissWhileLoading.",
              GetEmbedderTypeString(invocation_load_state_.embedder_type)}),
         wait_time, base::Milliseconds(1), base::Seconds(60), 50);
   }
@@ -728,19 +888,29 @@ void GlicInstanceMetrics::OnInstanceHidden() {
   base::RecordAction(base::UserMetricsAction("Glic.Instance.Hide"));
   LogEvent(GlicInstanceEvent::kInstanceHidden);
   MaybeRecordTimeToDismissWhileLoading();
+  fre_accept_to_actionable_start_time_ = base::TimeTicks();
+  opt_in_impression_recorded_for_current_open_ = false;
+  open_start_time_ = base::TimeTicks();
 }
 
 void GlicInstanceMetrics::OnClose() {
   base::RecordAction(base::UserMetricsAction("Glic.Instance.Close"));
   LogEvent(GlicInstanceEvent::kClose);
-  base::UmaHistogramEnumeration("Glic.PanelWebUiState.FinishState3",
-                                last_web_ui_state_);
+  metric_reporter_.RecordEnumeration("PanelWebUiState.FinishState3",
+                                     last_web_ui_state_);
   if (!GlicEnabling::HasConsentedForProfile(profile_)) {
+    // Not split: consumer FRE/opt-in only; GEiC FRE tracked in b/571507463.
     base::UmaHistogramEnumeration("Glic.Fre.PanelWebUiState.FinishState",
                                   last_web_ui_state_);
   }
   MaybeRecordTimeToDismissWhileLoading();
+  CancelNativeFreWait();
   invocation_load_state_ = {};
+  actionable_invocation_state_ = {};
+  // A frame submitted during this invocation is stale for the next one.
+  guest_actionable_.frame_submitted_while_hidden = false;
+  opt_in_impression_recorded_for_current_open_ = false;
+  open_start_time_ = base::TimeTicks();
 }
 
 bool GlicInstanceMetrics::MarkShownAndCheckIfFirstTime(EmbedderKey key) {
@@ -749,34 +919,188 @@ bool GlicInstanceMetrics::MarkShownAndCheckIfFirstTime(EmbedderKey key) {
   return seen_embedders_.insert(ToSafeKey(key)).second;
 }
 
-void GlicInstanceMetrics::ResetShownState(EmbedderKey key) {
-  seen_embedders_.erase(ToSafeKey(key));
+bool GlicInstanceMetrics::ResetShownState(EmbedderKey key) {
+  return seen_embedders_.erase(ToSafeKey(key)) > 0;
+}
+
+bool GlicInstanceMetrics::IsVisible() const {
+  return visibility_tracker_ ? visibility_tracker_->state() : false;
+}
+
+void GlicInstanceMetrics::RecordTurnShowingOutcome(
+    bool is_actor,
+    GlicTurnShowingOutcome outcome) {
+  metric_reporter_.RecordEnumeration("Turn.ShowingOutcome", outcome);
+  metric_reporter_.RecordEnumeration(
+      base::StrCat({"Turn.ShowingOutcome", GetTurnModeSuffix(is_actor)}),
+      outcome);
+}
+
+void GlicInstanceMetrics::RecordCompletedWhileHiddenShown(
+    bool is_actor,
+    mojom::InvocationSource return_source,
+    base::TimeDelta time_to_show) {
+  std::string_view suffix = GetTurnModeSuffix(is_actor);
+  metric_reporter_.RecordEnumeration("Turn.CompletedWhileHidden.ReturnSource",
+                                     return_source);
+  metric_reporter_.RecordEnumeration(
+      base::StrCat({"Turn.CompletedWhileHidden.ReturnSource", suffix}),
+      return_source);
+  metric_reporter_.RecordCustomTimes("Turn.CompletedWhileHidden.TimeToShow",
+                                     time_to_show, base::Milliseconds(100),
+                                     base::Hours(24), 50);
+  metric_reporter_.RecordCustomTimes(
+      base::StrCat({"Turn.CompletedWhileHidden.TimeToShow", suffix}),
+      time_to_show, base::Milliseconds(100), base::Hours(24), 50);
+}
+
+void GlicInstanceMetrics::RecordCompletedWhileHiddenDestroyed(
+    bool is_actor,
+    base::TimeDelta time_until_destroyed) {
+  std::string_view suffix = GetTurnModeSuffix(is_actor);
+  metric_reporter_.RecordCustomTimes(
+      "Turn.CompletedWhileHidden.TimeUntilDestroyed", time_until_destroyed,
+      base::Milliseconds(100), base::Hours(24), 50);
+  metric_reporter_.RecordCustomTimes(
+      base::StrCat({"Turn.CompletedWhileHidden.TimeUntilDestroyed", suffix}),
+      time_until_destroyed, base::Milliseconds(100), base::Hours(24), 50);
+}
+
+void GlicInstanceMetrics::MaybeResolvePendingResponse() {
+  if (!pending_completed_response_) {
+    return;
+  }
+  if (!pending_completed_response_->was_showing && IsVisible()) {
+    PendingCompletedResponse pending =
+        *std::exchange(pending_completed_response_, std::nullopt);
+    mojom::InvocationSource return_source =
+        pending.return_source.value_or(last_invocation_source_);
+    RecordTurnShowingOutcome(pending.is_actor,
+                             GlicTurnShowingOutcome::kHiddenThenShowing);
+    RecordCompletedWhileHiddenShown(
+        pending.is_actor, return_source,
+        base::TimeTicks::Now() - pending.completion_time);
+  } else if (pending_completed_response_->was_showing && IsVisible() &&
+             is_active_) {
+    PendingCompletedResponse pending =
+        *std::exchange(pending_completed_response_, std::nullopt);
+    RecordTurnShowingOutcome(
+        pending.is_actor, GlicTurnShowingOutcome::kShowingInactiveThenActive);
+  }
+}
+
+void GlicInstanceMetrics::FinalizePendingResponse(base::TimeTicks now) {
+  std::optional<PendingCompletedResponse> pending =
+      std::exchange(pending_completed_response_, std::nullopt);
+  if (!pending) {
+    return;
+  }
+  if (pending->was_showing) {
+    RecordTurnShowingOutcome(
+        pending->is_actor, GlicTurnShowingOutcome::kShowingInactiveNeverActive);
+  } else {
+    RecordTurnShowingOutcome(pending->is_actor,
+                             GlicTurnShowingOutcome::kHiddenNeverShowing);
+    RecordCompletedWhileHiddenDestroyed(pending->is_actor,
+                                        now - pending->completion_time);
+  }
+}
+
+void GlicInstanceMetrics::UpdateNativeFreStateForShow(
+    const ShowOptions& options) {
+  if (GlicEnabling::HasConsentedForProfile(profile_)) {
+    if (native_fre_state_ == NativeFreState::kWaitingForAccept) {
+      native_fre_state_ = NativeFreState::kNone;
+    }
+  } else if (options.fre_override == mojom::FreOverride::kNativeFre) {
+    native_fre_state_ = NativeFreState::kWaitingForAccept;
+  } else if (options.invocation_source !=
+             mojom::InvocationSource::kReshowInactive) {
+    native_fre_state_ = NativeFreState::kNone;
+  }
+}
+
+void GlicInstanceMetrics::OnWillShow(const ShowOptions& options,
+                                     bool has_conversation_id) {
+  const glic::mojom::InvocationSource source = options.invocation_source;
+  UpdateNativeFreStateForShow(options);
+  if (!IsVisible() && pending_completed_response_ &&
+      !pending_completed_response_->was_showing) {
+    pending_completed_response_->return_source = source;
+  }
+
+  // Record when a hidden conversation becomes visible again, or when the user
+  // selects an existing conversation from the web client's Recent Chats menu
+  // (which may reuse an already-visible blank instance in-place in
+  // `GlicInstanceCoordinatorImpl::SwitchConversation()`).
+  bool is_resumption =
+      has_conversation_id &&
+      (!IsVisible() || source == mojom::InvocationSource::kConversationSwitch);
+
+  if (is_resumption) {
+    metric_reporter_.RecordEnumeration("Instance.ReturnSource", source);
+  }
 }
 
 void GlicInstanceMetrics::OnOpen(glic::mojom::InvocationSource source,
                                  const ShowOptions& options) {
+  const base::TimeTicks now = base::TimeTicks::Now();
+  const EmbedderType embedder_type = GetEmbedderTypeFromShowOptions(options);
+  open_start_time_ = now;
+  was_client_ready_on_open_ = is_client_ready_;
+  input_focused_for_current_open_ = false;
+  fre_accept_to_actionable_start_time_ = base::TimeTicks();
+  UpdateNativeFreStateForShow(options);
   if (!is_client_ready_) {
-    invocation_load_state_ = {
-        .start_time = base::TimeTicks::Now(),
-        .embedder_type = GetEmbedderTypeFromShowOptions(options),
-        .has_logged_dismiss_while_loading = false,
-    };
+    if (invocation_load_state_.start_time.is_null()) {
+      invocation_load_state_.start_time = now;
+      invocation_load_state_.has_logged_dismiss_while_loading = false;
+    }
+    invocation_load_state_.embedder_type = embedder_type;
+  }
+  if (!guest_actionable_.recorded) {
+    if (actionable_invocation_state_.start_time.is_null()) {
+      actionable_invocation_state_.start_time = now;
+    }
+    actionable_invocation_state_.embedder_type = embedder_type;
   }
   last_invocation_source_ = source;
 
-  // 1. Log Events
-  LogEvent(GlicInstanceEvent::kOpen);
-
-  // 2. Log Initial Invocation Source
+  // 1. Log Initial Invocation Source
   if (!did_open_) {
     did_open_ = true;
     // Don't overwrite initial invocation source if it was set due to being
     // invoked in the background.
-    if (!initial_invocation_source_.has_value()) {
-      initial_invocation_source_ = source;
+    MaybeSetInitialInvocationSource(source);
+    metric_reporter_.RecordEnumeration("Instance.InitialInvocationSource",
+                                       *initial_invocation_source_);
+    if (!GlicEnabling::HasConsentedForProfile(profile_)) {
+      // Not split: consumer FRE/opt-in only; GEiC FRE tracked in b/571507463.
+      base::UmaHistogramEnumeration("Glic.Fre.Invoked.InvocationSource",
+                                    *initial_invocation_source_);
+      base::RecordAction(base::UserMetricsAction("Glic.Fre.Invoked"));
     }
-    base::UmaHistogramEnumeration("Glic.Instance.InitialInvocationSource",
-                                  *initial_invocation_source_);
+  }
+
+  // 2. Log Events
+  LogEvent(GlicInstanceEvent::kOpen);
+  if (!GlicEnabling::HasConsentedForProfile(profile_)) {
+    auto fre_tracker = std::make_unique<GlicFreImpressionCuiTracker>();
+    if (opt_in_impression_recorded_for_current_open_) {
+      fre_tracker->OnEvent(GlicInstanceEvent::kOptInImpression);
+    } else {
+      cui_trackers_.push_back(std::move(fre_tracker));
+    }
+    if (native_fre_state_ == NativeFreState::kWaitingForAccept) {
+      base::RecordAction(
+          base::UserMetricsAction("Glic.Fre.NativeFreTriggered"));
+      if (base::FeatureList::IsEnabled(features::kGlicOptInImpressionMetrics) &&
+          !opt_in_impression_recorded_for_current_open_) {
+        RecordOptInImpression();
+      }
+      RecordPanelPresentationTime(now);
+      RecordTimeToActionable(now);
+    }
   }
 
   // 3. Record Actions
@@ -785,15 +1109,14 @@ void GlicInstanceMetrics::OnOpen(glic::mojom::InvocationSource source,
   // 4. Log Open Source
   bool is_floaty =
       std::holds_alternative<FloatingShowOptions>(options.embedder_options);
-  std::string open_source_base = is_floaty
-                                     ? "Glic.Instance.Floaty.OpenSource"
-                                     : "Glic.Instance.SidePanel.OpenSource";
-  base::UmaHistogramEnumeration(open_source_base, source);
+  std::string open_source_base = is_floaty ? "Instance.Floaty.OpenSource"
+                                           : "Instance.SidePanel.OpenSource";
+  metric_reporter_.RecordEnumeration(open_source_base, source);
 
   // 5. Log Zoom Level
   if (pref_service_) {
     int zoom_level = pref_service_->GetInteger(prefs::kGlicZoomLevel);
-    base::UmaHistogramSparse("Glic.ZoomLevel.OnOpen", zoom_level);
+    metric_reporter_.RecordSparse("ZoomLevel.OnOpen", zoom_level);
   }
 
   // 6. SaaS Usage
@@ -803,25 +1126,24 @@ void GlicInstanceMetrics::OnOpen(glic::mojom::InvocationSource source,
   }
 }
 
-void GlicInstanceMetrics::OnToggle(
-    glic::mojom::InvocationSource source,
-    const EmbedderKey& embedder_key,
-    bool is_showing,
-    std::unique_ptr<GlicWindowInvocationTracker> invocation_tracker) {
-  if (invocation_tracker) {
-    cui_trackers_.push_back(std::move(invocation_tracker));
-  }
+void GlicInstanceMetrics::OnToggle(glic::mojom::InvocationSource source,
+                                   const EmbedderKey& embedder_key,
+                                   bool is_showing) {
   base::RecordAction(base::UserMetricsAction("Glic.Instance.Toggle"));
   if (std::holds_alternative<FloatingEmbedderKey>(embedder_key)) {
-    base::UmaHistogramEnumeration("Glic.Instance.Floaty.ToggleSource", source);
+    metric_reporter_.RecordEnumeration("Instance.Floaty.ToggleSource", source);
   } else {
-    base::UmaHistogramEnumeration("Glic.Instance.SidePanel.ToggleSource",
-                                  source);
+    metric_reporter_.RecordEnumeration("Instance.SidePanel.ToggleSource",
+                                       source);
   }
   LogEvent(GlicInstanceEvent::kToggle);
 }
 
-void GlicInstanceMetrics::OnBoundTabDestroyed() {
+void GlicInstanceMetrics::OnBoundTabDestroyed(tabs::TabInterface* tab,
+                                              bool is_active_embedder) {
+  if (is_active_embedder && side_panel_open_times_.contains(tab->GetHandle())) {
+    RecordTooltipClosedMetrics();
+  }
   base::RecordAction(
       base::UserMetricsAction("Glic.Instance.BoundTabDestroyed"));
   LogEvent(GlicInstanceEvent::kBoundTabDestroyed);
@@ -867,6 +1189,28 @@ void GlicInstanceMetrics::UninterruptActorTask() {
   base::RecordAction(
       base::UserMetricsAction("Glic.Instance.UninterruptActorTask"));
   LogEvent(GlicInstanceEvent::kUninterruptActorTask);
+}
+
+void GlicInstanceMetrics::SetActiveInvocationId(
+    std::optional<uint64_t> invocation_id) {
+  active_invocation_id_ = invocation_id;
+  active_invocation_start_time_ =
+      invocation_id ? base::TimeTicks::Now() : base::TimeTicks();
+  input_focused_for_current_invocation_ = false;
+}
+
+void GlicInstanceMetrics::OnClientLoadError(ClientLoadErrorReason reason) {
+  CancelNativeFreWait();
+#if BUILDFLAG(STRUCTURED_METRICS_ENABLED)
+  metrics::structured::events::v2::glic::ClientLoadError event;
+  event.SetReason(ToStructuredReason(reason));
+  if (active_invocation_id_.has_value()) {
+    event.SetInvocationId(*active_invocation_id_);
+    event.SetElapsedMs((base::TimeTicks::Now() - active_invocation_start_time_)
+                           .InMilliseconds());
+  }
+  metrics::structured::StructuredMetricsClient::Record(std::move(event));
+#endif
 }
 
 void GlicInstanceMetrics::OnWebUiStateChanged(mojom::WebUiState state) {
@@ -938,13 +1282,15 @@ void GlicInstanceMetrics::OnWebUiStateChanged(mojom::WebUiState state) {
             (visibility_tracker_ && visibility_tracker_->state())
                 ? ".Visible"
                 : ".Nonvisible";
-        base::UmaHistogramCustomTimes(
-            base::StrCat({"Glic.Instance.WebUiLoadTime", visibility_suffix}),
+        metric_reporter_.RecordCustomTimes(
+            base::StrCat({"Instance.WebUiLoadTime", visibility_suffix}),
             load_time, base::Milliseconds(1), base::Seconds(60), 50);
 
         if (profile_ && !has_consented_) {
           has_consented_ = GlicEnabling::HasConsentedForProfile(profile_);
           if (!has_consented_) {
+            // Not split: consumer FRE/opt-in only; GEiC FRE tracked in
+            // b/571507463.
             base::UmaHistogramCustomTimes(
                 base::StrCat(
                     {"Glic.Onboarding.WebUiLoadTime", visibility_suffix}),
@@ -953,8 +1299,8 @@ void GlicInstanceMetrics::OnWebUiStateChanged(mojom::WebUiState state) {
         }
 
         if (initial_invocation_source_.has_value()) {
-          base::UmaHistogramCustomTimes(
-              base::StrCat({"Glic.InvocationSource.",
+          metric_reporter_.RecordCustomTimes(
+              base::StrCat({"InvocationSource.",
                             GetInvocationSourceString(
                                 initial_invocation_source_.value()),
                             ".WebUiLoadTime", visibility_suffix}),
@@ -994,30 +1340,171 @@ void GlicInstanceMetrics::OnWebUiStateChanged(mojom::WebUiState state) {
           "Glic.Instance.WebUiStateChanged.LocationMismatch"));
       LogEvent(GlicInstanceEvent::kWebUiStateLocationMismatch);
       break;
+    case mojom::WebUiState::kGuestLoaded:
+      base::RecordAction(base::UserMetricsAction(
+          "Glic.Instance.WebUiStateChanged.GuestLoaded"));
+      LogEvent(GlicInstanceEvent::kWebUiStateGuestLoaded);
+      break;
+    case mojom::WebUiState::kPendingProviderChangeGeminiToGeic:
+      base::RecordAction(base::UserMetricsAction(
+          "Glic.Instance.WebUiStateChanged.PendingProviderChangeGeminiToGeic"));
+      LogEvent(GlicInstanceEvent::kWebUiStatePendingProviderChangeGeminiToGeic);
+      break;
   }
 }
 
 void GlicInstanceMetrics::OnClientReady() {
   is_client_ready_ = true;
+  client_ready_time_ = base::TimeTicks::Now();
+  input_focused_after_client_ready_ = false;
   MaybeRecordOptInImpression();
   LogEvent(GlicInstanceEvent::kClientReady);
+  RecordPanelPresentationTime(client_ready_time_);
+}
 
+void GlicInstanceMetrics::RecordPanelPresentationTime(
+    base::TimeTicks end_time) {
   if (invocation_load_state_.start_time.is_null()) {
     return;
   }
   base::TimeDelta presentation_time =
-      base::TimeTicks::Now() - invocation_load_state_.start_time;
+      end_time - invocation_load_state_.start_time;
   if (invocation_load_state_.embedder_type != EmbedderType::kUnknown) {
     bool is_visible =
         visibility_tracker_ ? visibility_tracker_->state() : false;
     std::string_view inactive_str = is_visible ? "" : "Inactive.";
     std::string histogram_name = base::StrCat(
-        {"Glic.Instance.PanelPresentationTime.", inactive_str,
+        {"Instance.PanelPresentationTime.", inactive_str,
          GetEmbedderTypeString(invocation_load_state_.embedder_type)});
-    base::UmaHistogramCustomTimes(histogram_name, presentation_time,
-                                  base::Milliseconds(1), base::Seconds(60), 50);
+    metric_reporter_.RecordCustomTimes(histogram_name, presentation_time,
+                                       base::Milliseconds(1), base::Seconds(60),
+                                       50);
   }
   invocation_load_state_ = {};
+}
+
+void GlicInstanceMetrics::OnWebClientCleared() {
+  tooltip_currently_visible_ = false;
+  last_tooltip_impression_time_ = base::TimeTicks();
+  tooltip_shown_in_session_ = false;
+}
+
+void GlicInstanceMetrics::OnNativeFreAccepted() {
+  if (native_fre_state_ == NativeFreState::kAccepted) {
+    return;
+  }
+  is_opt_in_pending_ = false;
+  native_fre_state_ = NativeFreState::kAccepted;
+  if (IsVisible() && !GlicEnabling::HasConsentedForProfile(profile_) &&
+      GetGlicProviderSpec(profile_).RequiresGeminiAccountEligibility()) {
+    fre_accept_to_actionable_start_time_ = base::TimeTicks::Now();
+  }
+  if (guest_actionable_.guest_frame_submitted) {
+    MaybeRecordAcceptToChatActionable(base::TimeTicks::Now());
+  }
+}
+
+void GlicInstanceMetrics::OnWebFreAccepted() {
+  if (native_fre_state_ != NativeFreState::kNone ||
+      guest_actionable_.recorded || guest_actionable_.guest_frame_submitted ||
+      !fre_accept_to_actionable_start_time_.is_null() || !IsVisible() ||
+      GlicEnabling::HasConsentedForProfile(profile_) ||
+      !GetGlicProviderSpec(profile_).RequiresGeminiAccountEligibility()) {
+    return;
+  }
+  fre_accept_to_actionable_start_time_ = base::TimeTicks::Now();
+}
+
+void GlicInstanceMetrics::CancelNativeFreWait() {
+  native_fre_state_ = NativeFreState::kNone;
+  fre_accept_to_actionable_start_time_ = base::TimeTicks();
+}
+
+void GlicInstanceMetrics::OnGuestActionableMarkObserved(
+    base::TimeTicks mark_time) {
+  if (guest_actionable_.actionable_mark_time.has_value()) {
+    return;
+  }
+  guest_actionable_.actionable_mark_time = mark_time;
+  const bool is_visible =
+      visibility_tracker_ ? visibility_tracker_->state() : false;
+  // When the panel is visible, active TimeToActionable waits for
+  // OnGuestFrameSubmitted() so it includes the compositor frame that renders
+  // the actionable state. When the panel was hidden before the mark arrived
+  // (but not yet closed), no visible frame will be produced, so record the
+  // Inactive variant immediately using the mark's timestamp.
+  if (!is_visible && !actionable_invocation_state_.start_time.is_null() &&
+      mark_time >= actionable_invocation_state_.start_time) {
+    RecordTimeToActionable(mark_time);
+  }
+}
+
+void GlicInstanceMetrics::OnGuestFrameSubmitted() {
+  guest_actionable_.guest_frame_submitted = true;
+  if (IsVisible()) {
+    MaybeRecordAcceptToChatActionable(base::TimeTicks::Now());
+    RecordTimeToActionable(base::TimeTicks::Now());
+  } else if (!actionable_invocation_state_.start_time.is_null()) {
+    // `InsertVisualStateCallback` is requested while the guest is mounted and
+    // visible, but the renderer's compositor frame can arrive after the panel
+    // was hidden (during the 500ms hide-to-close debounce, while the guest is
+    // still mounted). Remember it so if the user shows the panel again before
+    // OnClose(), we still record when it appears on screen.
+    guest_actionable_.frame_submitted_while_hidden = true;
+  }
+}
+
+void GlicInstanceMetrics::OnGuestReset() {
+  const bool keep_recorded =
+      guest_actionable_.recorded &&
+      native_fre_state_ == NativeFreState::kWaitingForAccept;
+  guest_actionable_ = {};
+  guest_actionable_.recorded = keep_recorded;
+}
+
+bool GlicInstanceMetrics::IsWaitingForActionable() const {
+  return !guest_actionable_.recorded ||
+         (!guest_actionable_.guest_frame_submitted &&
+          (native_fre_state_ == NativeFreState::kWaitingForAccept ||
+           !fre_accept_to_actionable_start_time_.is_null()));
+}
+
+void GlicInstanceMetrics::RecordTimeToActionable(base::TimeTicks end_time) {
+  if (guest_actionable_.recorded) {
+    return;
+  }
+  guest_actionable_.recorded = true;
+  if (actionable_invocation_state_.start_time.is_null()) {
+    return;
+  }
+
+  base::TimeDelta actionable_time =
+      end_time - actionable_invocation_state_.start_time;
+  if (actionable_invocation_state_.embedder_type != EmbedderType::kUnknown) {
+    bool is_visible =
+        visibility_tracker_ ? visibility_tracker_->state() : false;
+    std::string_view inactive_str = is_visible ? "" : "Inactive.";
+    std::string histogram_name = base::StrCat(
+        {"Instance.TimeToActionable.", inactive_str,
+         GetEmbedderTypeString(actionable_invocation_state_.embedder_type)});
+    metric_reporter_.RecordCustomTimes(histogram_name, actionable_time,
+                                       base::Milliseconds(1), base::Seconds(60),
+                                       50);
+  }
+  actionable_invocation_state_ = {};
+}
+
+void GlicInstanceMetrics::MaybeRecordAcceptToChatActionable(
+    base::TimeTicks now) {
+  if (!fre_accept_to_actionable_start_time_.is_null() &&
+      native_fre_state_ != NativeFreState::kWaitingForAccept && IsVisible()) {
+    // Justification: Cross-arm post-FRE metric; provider has not been selected
+    // yet.
+    base::UmaHistogramCustomTimes("Glic.Fre.AcceptToChatActionable",
+                                  now - fre_accept_to_actionable_start_time_,
+                                  base::Milliseconds(1), base::Seconds(60), 50);
+    fre_accept_to_actionable_start_time_ = base::TimeTicks();
+  }
 }
 
 void GlicInstanceMetrics::LogEvent(GlicInstanceEvent event) {
@@ -1028,11 +1515,11 @@ void GlicInstanceMetrics::LogEvent(GlicInstanceEvent event) {
       ++it;
     }
   }
-  base::UmaHistogramEnumeration("Glic.Instance.EventCounts", event);
+  metric_reporter_.RecordEnumeration("Instance.EventCounts", event);
   if (initial_invocation_source_.has_value()) {
-    base::UmaHistogramEnumeration(
+    metric_reporter_.RecordEnumeration(
         base::StrCat(
-            {"Glic.InvocationSource.",
+            {"InvocationSource.",
              GetInvocationSourceString(initial_invocation_source_.value()),
              ".EventCounts"}),
         event);
@@ -1040,11 +1527,11 @@ void GlicInstanceMetrics::LogEvent(GlicInstanceEvent event) {
   if (event_counts_[event] == 0) {
     // This is recorded only the first time an event occurs within this sessions
     // lifetime.
-    base::UmaHistogramEnumeration("Glic.Instance.HadEvent", event);
+    metric_reporter_.RecordEnumeration("Instance.HadEvent", event);
     if (initial_invocation_source_.has_value()) {
-      base::UmaHistogramEnumeration(
+      metric_reporter_.RecordEnumeration(
           base::StrCat(
-              {"Glic.InvocationSource.",
+              {"InvocationSource.",
                GetInvocationSourceString(initial_invocation_source_.value()),
                ".HadEvent"}),
           event);
@@ -1077,26 +1564,34 @@ void GlicInstanceMetrics::OnUserInputSubmitted(mojom::WebClientMode mode,
   }
 
   if (turn_.response_started_) {
-    base::UmaHistogramEnumeration(
-        "Glic.Instance.Metrics.Error",
+    metric_reporter_.RecordEnumeration(
+        "Instance.Metrics.Error",
         GlicInstanceMetricsError::kInputSubmittedWhileResponseInProgress);
     return;
   }
   if (!visibility_tracker_->state()) {
-    base::UmaHistogramEnumeration(
-        "Glic.Instance.Metrics.Error",
+    metric_reporter_.RecordEnumeration(
+        "Instance.Metrics.Error",
         GlicInstanceMetricsError::kInputSubmittedWhileHidden);
     return;
   }
   session_manager_.OnUserInputSubmitted(mode);
   LogEvent(GlicInstanceEvent::kUserInputSubmitted);
   cui_trackers_.push_back(std::make_unique<GlicSubmitQueryCuiTracker>());
+  cui_trackers_.push_back(std::make_unique<GlicResponseCompletionCuiTracker>());
 
   base::RecordAction(base::UserMetricsAction("GlicResponseInputSubmit"));
-  base::UmaHistogramEnumeration("Glic.Turn.PromptType", prompt_type);
+  metric_reporter_.RecordEnumeration("Turn.PromptType", prompt_type);
 
   if (sharing_manager_) {
-    RecordSelectionOverlayMetrics(sharing_manager_->GetPinnedTabs());
+    const std::vector<raw_ptr<tabs::TabInterface>> pinned_tabs =
+        sharing_manager_->GetPinnedTabs();
+    RecordSelectionOverlayMetrics(GetGlicProviderSpec(profile_).SupportsFeature(
+                                      GlicFeature::kCaptureRegion),
+                                  pinned_tabs, metric_reporter_);
+    if (tooltip_shown_in_session_ && pinned_tabs.size() >= 2) {
+      OnTooltipMultiTabPromptSubmitted();
+    }
   }
 
   // Reset turn data and start populating it for the new turn being started.
@@ -1115,8 +1610,13 @@ void GlicInstanceMetrics::OnUserInputSubmitted(mojom::WebClientMode mode,
   inputs_modes_used_.Put(mode);
 }
 
-void GlicInstanceMetrics::DidRequestContextFromTab(tabs::TabInterface& tab) {
-  LogEvent(GlicInstanceEvent::kContextRequested);
+void GlicInstanceMetrics::DidRequestContextFromFocusedTab() {
+  LogEvent(GlicInstanceEvent::kFocusedTabContextRequested);
+  DidRequestContextFromTab();
+}
+
+void GlicInstanceMetrics::DidRequestContextFromTab() {
+  LogEvent(GlicInstanceEvent::kTabContextRequested);
   turn_.did_request_context_ = true;
 }
 
@@ -1128,23 +1628,23 @@ void GlicInstanceMetrics::OnResponseStarted() {
   bool is_response_for_actuation =
       !turn_.action_result_submitted_time_.is_null();
   if (is_response_for_actuation) {
-    base::UmaHistogramMediumTimes(
-        "Glic.Turn.Actuation.ResponseStartTime",
+    metric_reporter_.RecordMediumTimes(
+        "Turn.Actuation.ResponseStartTime",
         base::TimeTicks::Now() - turn_.action_result_submitted_time_);
   }
 
   // It doesn't make sense to record response start without input submission,
   // unless we just submitted an actuation result.
   if (turn_.input_submitted_time_.is_null() && !is_response_for_actuation) {
-    base::UmaHistogramEnumeration(
-        "Glic.Instance.Metrics.Error",
+    metric_reporter_.RecordEnumeration(
+        "Instance.Metrics.Error",
         GlicInstanceMetricsError::kResponseStartWithoutInput);
     return;
   }
 
-  if (!visibility_tracker_->state()) {
-    base::UmaHistogramEnumeration(
-        "Glic.Instance.Metrics.Error",
+  if (!IsVisible() && !is_response_for_actuation) {
+    metric_reporter_.RecordEnumeration(
+        "Instance.Metrics.Error",
         GlicInstanceMetricsError::kResponseStartWhileHidingOrHidden);
     return;
   }
@@ -1154,23 +1654,23 @@ void GlicInstanceMetrics::OnResponseStarted() {
   if (!turn_.input_submitted_time_.is_null()) {
     base::TimeDelta start_time =
         base::TimeTicks::Now() - turn_.input_submitted_time_;
-    base::UmaHistogramMediumTimes("Glic.Turn.ResponseStartTime", start_time);
+    metric_reporter_.RecordMediumTimes("Turn.ResponseStartTime", start_time);
     std::string_view mode_string = GetInputModeString(input_mode_);
-    base::UmaHistogramMediumTimes(
-        base::StrCat({"Glic.Turn.ResponseStartTime.InputMode.", mode_string}),
+    metric_reporter_.RecordMediumTimes(
+        base::StrCat({"Turn.ResponseStartTime.InputMode.", mode_string}),
         start_time);
 
     if (turn_.did_request_context_) {
-      base::UmaHistogramMediumTimes("Glic.Turn.ResponseStartTime.WithContext",
-                                    start_time);
+      metric_reporter_.RecordMediumTimes("Turn.ResponseStartTime.WithContext",
+                                         start_time);
     } else {
-      base::UmaHistogramMediumTimes(
-          "Glic.Turn.ResponseStartTime.WithoutContext", start_time);
+      metric_reporter_.RecordMediumTimes(
+          "Turn.ResponseStartTime.WithoutContext", start_time);
     }
   }
 
-  base::UmaHistogramEnumeration(
-      "Glic.Response.Segmentation",
+  metric_reporter_.RecordEnumeration(
+      "Response.Segmentation",
       GetResponseSegmentation(turn_.ui_mode_ == EmbedderType::kSidePanel,
                               turn_.input_mode_, last_invocation_source_));
 
@@ -1182,8 +1682,6 @@ void GlicInstanceMetrics::OnResponseStarted() {
 }
 
 void GlicInstanceMetrics::OnResponseStopped(mojom::ResponseStopCause cause) {
-  LogEvent(GlicInstanceEvent::kResponseStopped);
-
   bool has_input = !turn_.input_submitted_time_.is_null();
   bool has_action_result = !turn_.action_result_submitted_time_.is_null();
 
@@ -1199,42 +1697,63 @@ void GlicInstanceMetrics::OnResponseStopped(mojom::ResponseStopCause cause) {
     case mojom::ResponseStopCause::kUser:
       cause_suffix = ".ByUser";
       base::RecordAction(base::UserMetricsAction("GlicResponseStopByUser"));
+      LogEvent(GlicInstanceEvent::kResponseStoppedByUser);
       break;
     case mojom::ResponseStopCause::kOther:
       cause_suffix = ".Other";
       base::RecordAction(base::UserMetricsAction("GlicResponseStopOther"));
+      LogEvent(GlicInstanceEvent::kResponseStoppedOther);
       break;
     case mojom::ResponseStopCause::kUnknown:
+      // `kUnknown` represents an omitted stop cause (`cause === undefined`)
+      // from the web client, indicating normal, successful completion.
       cause_suffix = ".UnknownCause";
       base::RecordAction(
           base::UserMetricsAction("GlicResponseStopUnknownCause"));
+      LogEvent(GlicInstanceEvent::kResponseStoppedSuccess);
       break;
   }
 
   if (!has_input && !has_action_result) {
-    base::UmaHistogramEnumeration(
-        "Glic.Instance.Metrics.Error",
+    metric_reporter_.RecordEnumeration(
+        "Instance.Metrics.Error",
         GlicInstanceMetricsError::kResponseStopWithoutInput);
-    base::UmaHistogramEnumeration(
-        base::StrCat({"Glic.Instance.Metrics.Error", cause_suffix}),
+    metric_reporter_.RecordEnumeration(
+        base::StrCat({"Instance.Metrics.Error", cause_suffix}),
         GlicInstanceMetricsError::kResponseStopWithoutInput);
   } else {
     base::TimeTicks now = base::TimeTicks::Now();
     base::TimeDelta latency;
     if (has_input) {
       latency = now - turn_.input_submitted_time_;
-      base::UmaHistogramMediumTimes("Glic.Turn.ResponseStopTime", latency);
-      base::UmaHistogramMediumTimes(
-          base::StrCat({"Glic.Turn.ResponseStopTime", cause_suffix}), latency);
+      metric_reporter_.RecordMediumTimes("Turn.ResponseStopTime", latency);
+      metric_reporter_.RecordMediumTimes(
+          base::StrCat({"Turn.ResponseStopTime", cause_suffix}), latency);
     } else if (has_action_result) {
       latency = now - turn_.action_result_submitted_time_;
-      base::UmaHistogramMediumTimes("Glic.Turn.Actuation.ResponseStopTime",
-                                    latency);
-      base::UmaHistogramMediumTimes(
-          base::StrCat({"Glic.Turn.Actuation.ResponseStopTime", cause_suffix}),
+      metric_reporter_.RecordMediumTimes("Turn.Actuation.ResponseStopTime",
+                                         latency);
+      metric_reporter_.RecordMediumTimes(
+          base::StrCat({"Turn.Actuation.ResponseStopTime", cause_suffix}),
           latency);
     }
     RecordResponseLatencyByAttachedTabCount(latency);
+
+    if (cause == mojom::ResponseStopCause::kUnknown) {
+      FinalizePendingResponse(now);
+      const bool is_actor = !turn_.action_result_submitted_time_.is_null();
+      const bool is_showing = IsVisible();
+      if (is_showing && is_active_) {
+        RecordTurnShowingOutcome(is_actor,
+                                 GlicTurnShowingOutcome::kShowingAndActive);
+      } else {
+        pending_completed_response_ = PendingCompletedResponse{
+            .completion_time = now,
+            .is_actor = is_actor,
+            .was_showing = is_showing,
+        };
+      }
+    }
   }
 
   GlicTurnSource turn_source;
@@ -1282,9 +1801,9 @@ void GlicInstanceMetrics::OnResponseStopped(mojom::ResponseStopCause cause) {
       turn_source = GlicTurnSource::kUnknown;
       break;
   }
-  base::UmaHistogramEnumeration("Glic.Turn.Source", turn_source);
-  base::UmaHistogramEnumeration("Glic.Turn.InvocationSource",
-                                last_invocation_source_);
+  metric_reporter_.RecordEnumeration("Turn.Source", turn_source);
+  metric_reporter_.RecordEnumeration("Turn.InvocationSource",
+                                     last_invocation_source_);
   // Reset the turn.
   last_turn_ = turn_;
   turn_ = {};
@@ -1293,28 +1812,28 @@ void GlicInstanceMetrics::OnResponseStopped(mojom::ResponseStopCause cause) {
 void GlicInstanceMetrics::OnTurnCompleted(mojom::WebClientModel model,
                                           base::TimeDelta duration) {
   LogEvent(GlicInstanceEvent::kTurnCompleted);
-  base::UmaHistogramMediumTimes(model == mojom::WebClientModel::kActor
-                                    ? "Glic.Turn.Duration.Actor"
-                                    : "Glic.Turn.Duration.Default",
-                                duration);
+  metric_reporter_.RecordMediumTimes(model == mojom::WebClientModel::kActor
+                                         ? "Turn.Duration.Actor"
+                                         : "Turn.Duration.Default",
+                                     duration);
 }
 
 void GlicInstanceMetrics::OnUserResizeStarted(const gfx::Size& start_size) {
   base::RecordAction(
       base::UserMetricsAction("Glic.Instance.Floaty.UserResizeStarted"));
-  base::UmaHistogramCounts10000("Glic.Instance.Floaty.UserResizeStarted.Width",
-                                start_size.width());
-  base::UmaHistogramCounts10000("Glic.Instance.Floaty.UserResizeStarted.Height",
-                                start_size.height());
+  metric_reporter_.RecordCounts10000("Instance.Floaty.UserResizeStarted.Width",
+                                     start_size.width());
+  metric_reporter_.RecordCounts10000("Instance.Floaty.UserResizeStarted.Height",
+                                     start_size.height());
 }
 
 void GlicInstanceMetrics::OnUserResizeEnded(const gfx::Size& end_size) {
   base::RecordAction(
       base::UserMetricsAction("Glic.Instance.Floaty.UserResizeEnded"));
-  base::UmaHistogramCounts10000("Glic.Instance.Floaty.UserResizeEnded.Width",
-                                end_size.width());
-  base::UmaHistogramCounts10000("Glic.Instance.Floaty.UserResizeEnded.Height",
-                                end_size.height());
+  metric_reporter_.RecordCounts10000("Instance.Floaty.UserResizeEnded.Width",
+                                     end_size.width());
+  metric_reporter_.RecordCounts10000("Instance.Floaty.UserResizeEnded.Height",
+                                     end_size.height());
 }
 
 void GlicInstanceMetrics::OnReaction(
@@ -1334,9 +1853,49 @@ void GlicInstanceMetrics::OnReaction(
   }
 }
 
+void GlicInstanceMetrics::OnInputFocused() {
+  base::RecordAction(base::UserMetricsAction("Glic.Instance.InputFocused"));
+  LogEvent(GlicInstanceEvent::kInputFocused);
+  const base::TimeTicks now = base::TimeTicks::Now();
+  const bool is_non_onboarded = !GlicEnabling::HasConsentedForProfile(profile_);
+  auto record_latency = [&](std::string_view name, base::TimeDelta duration) {
+    metric_reporter_.RecordMediumTimes(name, duration);
+    if (is_non_onboarded) {
+      metric_reporter_.RecordMediumTimes(base::StrCat({name, ".NonOnboarded"}),
+                                         duration);
+    }
+  };
+
+  if (!open_start_time_.is_null() && !input_focused_for_current_open_) {
+    input_focused_for_current_open_ = true;
+    input_focused_for_current_invocation_ = true;
+    const base::TimeDelta duration = now - open_start_time_;
+    record_latency("Instance.TimeToInputFocus", duration);
+    record_latency(was_client_ready_on_open_ ? "Instance.TimeToInputFocus.Warm"
+                                             : "Instance.TimeToInputFocus.Cold",
+                   duration);
+  } else if (!active_invocation_start_time_.is_null() &&
+             !input_focused_for_current_invocation_) {
+    input_focused_for_current_invocation_ = true;
+    const base::TimeDelta duration = now - active_invocation_start_time_;
+    record_latency("Instance.TimeToInputFocus", duration);
+    record_latency(is_client_ready_ ? "Instance.TimeToInputFocus.Warm"
+                                    : "Instance.TimeToInputFocus.Cold",
+                   duration);
+  }
+  if (!client_ready_time_.is_null() && !input_focused_after_client_ready_) {
+    input_focused_after_client_ready_ = true;
+    record_latency("Instance.ClientReadyToInputFocus",
+                   now - client_ready_time_);
+  }
+}
+
 void GlicInstanceMetrics::OnActionSubmitted(bool is_retry) {
   turn_.action_result_submitted_time_ = base::TimeTicks::Now();
-  base::UmaHistogramBoolean("Glic.Turn.Actuation.IsRetry", is_retry);
+  // In a multi-step actor loop, submitting an action result means the previous
+  // response was an intermediate step rather than a final unshown response.
+  pending_completed_response_.reset();
+  metric_reporter_.RecordBoolean("Turn.Actuation.IsRetry", is_retry);
 }
 
 void GlicInstanceMetrics::OnSessionStarted() {
@@ -1347,19 +1906,20 @@ void GlicInstanceMetrics::OnSessionStarted() {
   if (!last_session_end_time_.is_null()) {
     const base::TimeDelta time_between_sessions =
         base::TimeTicks::Now() - last_session_end_time_;
-    base::UmaHistogramCustomTimes("Glic.Instance.TimeBetweenSessions.7D",
-                                  time_between_sessions, base::Seconds(1),
-                                  base::Days(7), 50);
-    base::UmaHistogramCustomTimes("Glic.Instance.TimeBetweenSessions.24H",
-                                  time_between_sessions, base::Seconds(1),
-                                  base::Hours(24), 50);
+    metric_reporter_.RecordCustomTimes("Instance.TimeBetweenSessions.7D",
+                                       time_between_sessions, base::Seconds(1),
+                                       base::Days(7), 50);
+    metric_reporter_.RecordCustomTimes("Instance.TimeBetweenSessions.24H",
+                                       time_between_sessions, base::Seconds(1),
+                                       base::Hours(24), 50);
   }
 }
 
 void GlicInstanceMetrics::OnSessionFinished() {
+  tooltip_shown_in_session_ = false;
   if (base::FeatureList::IsEnabled(features::kGlicScrollTo)) {
-    base::UmaHistogramCounts100("Glic.ScrollTo.SessionCount",
-                                scroll_attempt_count_);
+    metric_reporter_.RecordCounts100("ScrollTo.SessionCount",
+                                     scroll_attempt_count_);
     scroll_attempt_count_ = 0;
   }
   last_session_end_time_ = base::TimeTicks::Now();
@@ -1370,8 +1930,8 @@ void GlicInstanceMetrics::OnZoomLevelChange() {
 }
 
 void GlicInstanceMetrics::RecordAttachedContextTabCount(int tab_count) {
-  base::UmaHistogramExactLinear("Glic.Response.AttachedContextCount", tab_count,
-                                51);
+  metric_reporter_.RecordExactLinear("Response.AttachedContextCount", tab_count,
+                                     51);
 }
 
 void GlicInstanceMetrics::RecordResponseLatencyByAttachedTabCount(
@@ -1383,8 +1943,8 @@ void GlicInstanceMetrics::RecordResponseLatencyByAttachedTabCount(
     tab_count_suffix = base::NumberToString(pinned_tab_count_);
   }
 
-  base::UmaHistogramMediumTimes(
-      base::StrCat({"Glic.Turn.LatencyByAttachedTabCount.", tab_count_suffix}),
+  metric_reporter_.RecordMediumTimes(
+      base::StrCat({"Turn.LatencyByAttachedTabCount.", tab_count_suffix}),
       latency);
 }
 
@@ -1402,31 +1962,31 @@ void GlicInstanceMetrics::RecordSkillsWebClientEvent(
   // acting as the entry point into the funnel.
   if (event != kSkillBuilderPromptGenerated &&
       event != kSkillBuilderClickedSaveAsSkill) {
-    base::UmaHistogramEnumeration("Glic.Skills.WebClient.Event", event);
+    metric_reporter_.RecordEnumeration("Skills.WebClient.Event", event);
   }
 
   switch (event) {
     case kOpenedMenu:
-      base::UmaHistogramEnumeration("Glic.Skills.Invoke.Funnel",
-                                    SkillsInvokeFunnel::kOpenedMenu);
+      metric_reporter_.RecordEnumeration("Skills.Invoke.Funnel",
+                                         SkillsInvokeFunnel::kOpenedMenu);
       break;
     // --- Skill Invocation Metrics ---
     case kUsedFirstPartySkill:
       skills::RecordSkillsInvokeAction(skills::SkillsInvokeAction::kFirstParty);
-      base::UmaHistogramEnumeration("Glic.Skills.Invoke.Funnel",
-                                    SkillsInvokeFunnel::kInvokedSkill);
+      metric_reporter_.RecordEnumeration("Skills.Invoke.Funnel",
+                                         SkillsInvokeFunnel::kInvokedSkill);
       break;
     case kUsedUserCreatedSkill:
       skills::RecordSkillsInvokeAction(
           skills::SkillsInvokeAction::kUserCreated);
-      base::UmaHistogramEnumeration("Glic.Skills.Invoke.Funnel",
-                                    SkillsInvokeFunnel::kInvokedSkill);
+      metric_reporter_.RecordEnumeration("Skills.Invoke.Funnel",
+                                         SkillsInvokeFunnel::kInvokedSkill);
       break;
     case kUsedDerivedFirstPartySkill:
       skills::RecordSkillsInvokeAction(
           skills::SkillsInvokeAction::kDerivedFromFirstParty);
-      base::UmaHistogramEnumeration("Glic.Skills.Invoke.Funnel",
-                                    SkillsInvokeFunnel::kInvokedSkill);
+      metric_reporter_.RecordEnumeration("Skills.Invoke.Funnel",
+                                         SkillsInvokeFunnel::kInvokedSkill);
       break;
     case kClickedManageFromMenu:
     case kClickedAddFromMenu:
@@ -1444,16 +2004,16 @@ void GlicInstanceMetrics::RecordSkillsWebClientEvent(
       break;
     // --- SkillBuilder Metrics ---
     case kSkillBuilderClickedPromoChip:
-      base::UmaHistogramEnumeration("Glic.Skills.SkillBuilder.Event",
-                                    SkillBuilderEvent::kClickedPromoChip);
+      metric_reporter_.RecordEnumeration("Skills.SkillBuilder.Event",
+                                         SkillBuilderEvent::kClickedPromoChip);
       break;
     case kSkillBuilderPromptGenerated:
-      base::UmaHistogramEnumeration("Glic.Skills.SkillBuilder.Event",
-                                    SkillBuilderEvent::kPromptGenerated);
+      metric_reporter_.RecordEnumeration("Skills.SkillBuilder.Event",
+                                         SkillBuilderEvent::kPromptGenerated);
       break;
     case kSkillBuilderClickedSaveAsSkill:
-      base::UmaHistogramEnumeration("Glic.Skills.SkillBuilder.Event",
-                                    SkillBuilderEvent::kClickedSaveAsSkill);
+      metric_reporter_.RecordEnumeration(
+          "Skills.SkillBuilder.Event", SkillBuilderEvent::kClickedSaveAsSkill);
       break;
     // --- No-Ops ---
     case mojom::SkillsWebClientEvent::kUnknown:

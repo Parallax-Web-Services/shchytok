@@ -6,6 +6,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -32,14 +33,14 @@
 #include "components/optimization_guide/core/delivery/model_util.h"
 #include "components/optimization_guide/core/delivery/optimization_target_model_observer.h"
 #include "components/optimization_guide/core/delivery/prediction_model_download_manager.h"
-#include "components/optimization_guide/core/delivery/prediction_model_override.h"
 #include "components/optimization_guide/core/delivery/prediction_model_fetcher.h"
 #include "components/optimization_guide/core/delivery/prediction_model_fetcher_impl.h"
+#include "components/optimization_guide/core/delivery/prediction_model_override.h"
 #include "components/optimization_guide/core/delivery/prediction_model_store.h"
+#include "components/optimization_guide/core/delivery/prefs.h"
 #include "components/optimization_guide/core/optimization_guide_features.h"
 #include "components/optimization_guide/core/optimization_guide_logger.h"
 #include "components/optimization_guide/core/optimization_guide_permissions_util.h"
-#include "components/optimization_guide/core/optimization_guide_prefs.h"
 #include "components/optimization_guide/core/optimization_guide_util.h"
 #include "components/optimization_guide/proto/hint_cache.pb.h"
 #include "components/optimization_guide/proto/models.pb.h"
@@ -51,6 +52,7 @@
 #include "services/network/test/test_network_connection_tracker.h"
 #include "services/network/test/test_url_loader_factory.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "url/gurl.h"
 
 namespace {
 
@@ -91,15 +93,14 @@ proto::PredictionModel CreatePredictionModelForGetModelsResponse(
   return prediction_model;
 }
 
-std::unique_ptr<proto::GetModelsResponse> BuildGetModelsResponse(
+proto::GetModelsResponse BuildGetModelsResponse(
     std::set<proto::OptimizationTarget> optimization_targets) {
-  std::unique_ptr<proto::GetModelsResponse> get_models_response =
-      std::make_unique<proto::GetModelsResponse>();
+  proto::GetModelsResponse get_models_response;
 
   for (const auto& optimization_target : optimization_targets) {
     proto::PredictionModel prediction_model =
         CreatePredictionModelForGetModelsResponse(optimization_target);
-    *get_models_response->add_models() = std::move(prediction_model);
+    *get_models_response.add_models() = std::move(prediction_model);
   }
 
   return get_models_response;
@@ -170,9 +171,17 @@ class FakePredictionModelDownloadManager
                      proto::OptimizationTarget optimization_target,
                      const std::optional<download::SchedulingParams>&
                          scheduling_params) override {
+    download_requested_ = true;
     last_requested_download_ = url;
     last_requested_optimization_target_ = optimization_target;
     last_requested_scheduling_params_ = scheduling_params;
+  }
+
+  bool download_requested() const { return download_requested_; }
+
+  void ResetDownloadRequested() {
+    download_requested_ = false;
+    last_requested_download_ = GURL();
   }
 
   GURL last_requested_download() const { return last_requested_download_; }
@@ -195,6 +204,7 @@ class FakePredictionModelDownloadManager
   }
 
  private:
+  bool download_requested_ = false;
   GURL last_requested_download_;
   proto::OptimizationTarget last_requested_optimization_target_;
   std::optional<download::SchedulingParams> last_requested_scheduling_params_;
@@ -206,6 +216,7 @@ enum class PredictionModelFetcherEndState {
   kFetchFailed = 0,
   kFetchSuccessWithModels = 1,
   kFetchSuccessWithEmptyResponse = 2,
+  kFetchFailedWithBadRequest = 3,
 };
 
 // A mock class implementation of PredictionModelFetcherImpl.
@@ -228,29 +239,40 @@ class TestPredictionModelFetcher : public PredictionModelFetcherImpl {
       const std::string& locale,
       ModelsFetchedCallback models_fetched_callback) override {
     if (!ValidateModelsInfoForFetch(models_request_info)) {
-      std::move(models_fetched_callback).Run(nullptr);
+      std::move(models_fetched_callback)
+          .Run(base::unexpected(PredictionModelFetchError::kRetryable));
       return false;
     }
 
-    std::unique_ptr<proto::GetModelsResponse> get_models_response;
+    base::expected<proto::GetModelsResponse, PredictionModelFetchError> result;
     locale_requested_ = locale;
     switch (fetch_state_) {
       case PredictionModelFetcherEndState::kFetchFailed:
-        get_models_response = nullptr;
+        result = base::unexpected(PredictionModelFetchError::kRetryable);
         break;
-      case PredictionModelFetcherEndState::kFetchSuccessWithModels:
+      case PredictionModelFetcherEndState::kFetchFailedWithBadRequest:
+        result = base::unexpected(PredictionModelFetchError::kNotRetryable);
+        break;
+      case PredictionModelFetcherEndState::kFetchSuccessWithModels: {
         models_fetched_ = true;
-        get_models_response =
+        proto::GetModelsResponse response =
             BuildGetModelsResponse(success_fetch_optimization_targets_);
+        if (custom_download_url_) {
+          for (auto& model : *response.mutable_models()) {
+            model.mutable_model()->set_download_url(*custom_download_url_);
+          }
+        }
+        result = std::move(response);
         break;
+      }
       case PredictionModelFetcherEndState::kFetchSuccessWithEmptyResponse:
         models_fetched_ = true;
-        get_models_response = std::make_unique<proto::GetModelsResponse>();
+        result = proto::GetModelsResponse();
         break;
     }
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE, base::BindOnce(std::move(models_fetched_callback),
-                                  std::move(get_models_response)));
+        FROM_HERE,
+        base::BindOnce(std::move(models_fetched_callback), std::move(result)));
     return true;
   }
 
@@ -318,9 +340,14 @@ class TestPredictionModelFetcher : public PredictionModelFetcherImpl {
     success_fetch_optimization_targets_.emplace(optimization_target);
   }
 
+  void SetDownloadUrl(std::optional<std::string> download_url) {
+    custom_download_url_ = std::move(download_url);
+  }
+
   void Reset() {
     models_fetched_ = false;
     success_fetch_optimization_targets_.clear();
+    custom_download_url_.reset();
   }
 
   bool models_fetched() const { return models_fetched_; }
@@ -332,6 +359,7 @@ class TestPredictionModelFetcher : public PredictionModelFetcherImpl {
   bool check_expected_version_ = false;
   std::string locale_requested_;
   PredictionModelFetcherEndState fetch_state_;
+  std::optional<std::string> custom_download_url_;
 
   // Optimization targets for which models should be returned, in case of a
   // successful fetch.
@@ -613,8 +641,7 @@ TEST_F(PredictionManagerTest, AddObserverForOptimizationTargetModel) {
       "google.internal.chrome.optimizationguide.v1.PageTopicsModelMetadata");
   prediction_model_fetcher()->SetExpectedModelMetadataForOptimizationTarget(
       proto::OPTIMIZATION_TARGET_PAINFUL_PAGE_LOAD, model_metadata);
-  histogram_tester.ExpectTotalCount(
-      "OptimizationGuide.PredictionManager.FirstModelFetchSinceServiceInit", 0);
+  EXPECT_FALSE(prediction_model_fetcher()->models_fetched());
 
   FakeOptimizationTargetModelObserver observer;
   prediction_manager()->AddObserverForOptimizationTargetModel(
@@ -633,8 +660,6 @@ TEST_F(PredictionManagerTest, AddObserverForOptimizationTargetModel) {
   // since that is too much toil for someone whenever they add a new version.
   histogram_tester.ExpectTotalCount(
       "OptimizationGuide.PredictionManager.SupportedModelEngineVersion", 1);
-  histogram_tester.ExpectTotalCount(
-      "OptimizationGuide.PredictionManager.FirstModelFetchSinceServiceInit", 1);
 
   EXPECT_TRUE(prediction_manager()->GetRegisteredOptimizationTargets().contains(
       proto::OPTIMIZATION_TARGET_PAINFUL_PAGE_LOAD));
@@ -695,8 +720,6 @@ TEST_F(PredictionManagerTest, AddObserverForOptimizationTargetModel) {
         "OptimizationGuide.PredictionModelUpdateVersion.PainfulPageLoad", 0);
     histogram_tester2.ExpectTotalCount(
         "OptimizationGuide.PredictionModelLoadedVersion.PainfulPageLoad", 0);
-    histogram_tester2.ExpectTotalCount(
-        "OptimizationGuide.PredictionModelRemoved.PainfulPageLoad", 0);
   }
 
   // Now remove and reset observer.
@@ -1031,6 +1054,7 @@ TEST_F(PredictionManagerTest, UpdateModelWithDownloadUrl) {
       "DownloadServiceAvailabilityBlockedFetch",
       false, 1);
 
+  EXPECT_TRUE(prediction_model_download_manager()->download_requested());
   EXPECT_EQ(prediction_model_download_manager()->last_requested_download(),
             GURL("https://example.com/model"));
   EXPECT_EQ(
@@ -1039,6 +1063,151 @@ TEST_F(PredictionManagerTest, UpdateModelWithDownloadUrl) {
   EXPECT_FALSE(prediction_model_download_manager()
                    ->last_requested_scheduling_params()
                    .has_value());
+}
+
+TEST_F(PredictionManagerTest, UpdateModelWithNonHttpsOrInvalidDownloadUrl) {
+  CreatePredictionManager();
+  prediction_manager()->SetPredictionModelFetcherForTesting(
+      BuildTestPredictionModelFetcher(
+          PredictionModelFetcherEndState::kFetchSuccessWithEmptyResponse));
+
+  FakeOptimizationTargetModelObserver observer;
+  prediction_manager()->AddObserverForOptimizationTargetModel(
+      proto::OPTIMIZATION_TARGET_PAINFUL_PAGE_LOAD, std::nullopt, task_runner(),
+      &observer);
+  SetStoreInitialized();
+  ASSERT_TRUE(prediction_model_fetcher()->models_fetched());
+  ASSERT_FALSE(prediction_model_download_manager()->download_requested());
+
+  const std::string kRejectedUrls[] = {
+      "file:///tmp/sample_model.crx3",
+      "http://example.com/model",
+      "data:application/octet-stream,sample_data",
+      "blob:https://example.com/model",
+      "filesystem:https://example.com/temporary/model.crx3",
+      "wss://example.com/model",
+      "https://",
+  };
+  for (const std::string& rejected_url : kRejectedUrls) {
+    SCOPED_TRACE(rejected_url);
+    base::HistogramTester histogram_tester;
+    prediction_model_download_manager()->ResetDownloadRequested();
+
+    auto fetcher = BuildTestPredictionModelFetcher(
+        PredictionModelFetcherEndState::kFetchSuccessWithModels);
+    fetcher->SetDownloadUrl(rejected_url);
+    prediction_manager()->SetPredictionModelFetcherForTesting(
+        std::move(fetcher));
+
+    MoveClockForwardBy(base::Seconds(kUpdateFetchModelAndFeaturesTimeSecs));
+    ASSERT_TRUE(prediction_model_fetcher()->models_fetched());
+
+    EXPECT_FALSE(prediction_model_download_manager()->download_requested());
+    EXPECT_TRUE(prediction_model_download_manager()
+                    ->last_requested_download()
+                    .is_empty());
+    histogram_tester.ExpectBucketCount(
+        "OptimizationGuide.PredictionManager.ModelDeliveryEvents."
+        "PainfulPageLoad",
+        ModelDeliveryEvent::kDownloadURLInvalid, 1);
+    histogram_tester.ExpectBucketCount(
+        "OptimizationGuide.PredictionManager.ModelDeliveryEvents."
+        "PainfulPageLoad",
+        ModelDeliveryEvent::kDownloadServiceRequest, 0);
+  }
+
+  // Verify that a subsequent valid HTTPS download URL is still accepted.
+  base::HistogramTester histogram_tester;
+  prediction_model_download_manager()->ResetDownloadRequested();
+  prediction_manager()->SetPredictionModelFetcherForTesting(
+      BuildTestPredictionModelFetcher(
+          PredictionModelFetcherEndState::kFetchSuccessWithModels));
+  MoveClockForwardBy(base::Seconds(kUpdateFetchModelAndFeaturesTimeSecs));
+  ASSERT_TRUE(prediction_model_fetcher()->models_fetched());
+
+  EXPECT_TRUE(prediction_model_download_manager()->download_requested());
+  EXPECT_EQ(prediction_model_download_manager()->last_requested_download(),
+            GURL("https://example.com/model"));
+  histogram_tester.ExpectBucketCount(
+      "OptimizationGuide.PredictionManager.ModelDeliveryEvents.PainfulPageLoad",
+      ModelDeliveryEvent::kDownloadServiceRequest, 1);
+  histogram_tester.ExpectBucketCount(
+      "OptimizationGuide.PredictionManager.ModelDeliveryEvents.PainfulPageLoad",
+      ModelDeliveryEvent::kDownloadURLInvalid, 0);
+}
+
+TEST_F(PredictionManagerTest,
+       ReloadFailedModelWithNonHttpsDownloadUrlRejected) {
+  CreatePredictionManager();
+  prediction_manager()->SetPredictionModelFetcherForTesting(
+      BuildTestPredictionModelFetcher(
+          PredictionModelFetcherEndState::kFetchSuccessWithEmptyResponse));
+
+  FakeOptimizationTargetModelObserver observer;
+  prediction_manager()->AddObserverForOptimizationTargetModel(
+      proto::OPTIMIZATION_TARGET_PAINFUL_PAGE_LOAD, std::nullopt, task_runner(),
+      &observer);
+  SetStoreInitialized();
+  ASSERT_TRUE(prediction_model_fetcher()->models_fetched());
+
+  const base::FilePath base_model_dir =
+      GetBaseModelDir(proto::OPTIMIZATION_TARGET_PAINFUL_PAGE_LOAD);
+  prediction_manager()->OnModelReady(
+      base_model_dir, CreatePredictionModelForModelStore(
+                          proto::OPTIMIZATION_TARGET_PAINFUL_PAGE_LOAD));
+  RunUntilIdle();
+  ASSERT_TRUE(prediction_model_store()->HasModelWithVersion(
+      proto::OPTIMIZATION_TARGET_PAINFUL_PAGE_LOAD, GetTestModelCacheKey(), 1));
+
+  // Remove the underlying model file on disk so loading from the store fails
+  // while store metadata still reports version 1 as present.
+  ASSERT_TRUE(
+      base::DeleteFile(base_model_dir.Append(GetBaseFileNameForModels())));
+
+  {
+    base::HistogramTester histogram_tester;
+    auto fetcher = BuildTestPredictionModelFetcher(
+        PredictionModelFetcherEndState::kFetchSuccessWithModels);
+    fetcher->SetDownloadUrl("file:///tmp/sample_model.crx3");
+    prediction_manager()->SetPredictionModelFetcherForTesting(
+        std::move(fetcher));
+
+    MoveClockForwardBy(base::Seconds(kUpdateFetchModelAndFeaturesTimeSecs));
+    ASSERT_TRUE(prediction_model_fetcher()->models_fetched());
+
+    EXPECT_FALSE(prediction_model_download_manager()->download_requested());
+    histogram_tester.ExpectBucketCount(
+        "OptimizationGuide.PredictionManager.ModelDeliveryEvents."
+        "PainfulPageLoad",
+        ModelDeliveryEvent::kModelLoadFailed, 1);
+    histogram_tester.ExpectBucketCount(
+        "OptimizationGuide.PredictionManager.ModelDeliveryEvents."
+        "PainfulPageLoad",
+        ModelDeliveryEvent::kDownloadURLInvalid, 1);
+    histogram_tester.ExpectBucketCount(
+        "OptimizationGuide.PredictionManager.ModelDeliveryEvents."
+        "PainfulPageLoad",
+        ModelDeliveryEvent::kDownloadServiceRequest, 0);
+  }
+
+  // Verify that a subsequent valid HTTPS download URL succeeds on redownload.
+  base::HistogramTester histogram_tester;
+  prediction_model_download_manager()->ResetDownloadRequested();
+  prediction_manager()->SetPredictionModelFetcherForTesting(
+      BuildTestPredictionModelFetcher(
+          PredictionModelFetcherEndState::kFetchSuccessWithModels));
+  MoveClockForwardBy(base::Seconds(kUpdateFetchModelAndFeaturesTimeSecs));
+  ASSERT_TRUE(prediction_model_fetcher()->models_fetched());
+
+  EXPECT_TRUE(prediction_model_download_manager()->download_requested());
+  EXPECT_EQ(prediction_model_download_manager()->last_requested_download(),
+            GURL("https://example.com/model"));
+  histogram_tester.ExpectBucketCount(
+      "OptimizationGuide.PredictionManager.ModelDeliveryEvents.PainfulPageLoad",
+      ModelDeliveryEvent::kDownloadServiceRequest, 1);
+  histogram_tester.ExpectBucketCount(
+      "OptimizationGuide.PredictionManager.ModelDeliveryEvents.PainfulPageLoad",
+      ModelDeliveryEvent::kDownloadURLInvalid, 0);
 }
 
 TEST_F(PredictionManagerTest, ModelDownloadWithCustomSchedulingParams) {
@@ -1201,6 +1370,39 @@ TEST_F(PredictionManagerTest, ModelFetcherTimerRetryDelay) {
           PredictionModelFetcherEndState::kFetchSuccessWithModels));
 
   MoveClockForwardBy(base::Seconds(kTestFetchRetryDelaySecs));
+  EXPECT_TRUE(prediction_model_fetcher()->models_fetched());
+}
+
+TEST_F(PredictionManagerTest, ModelFetcherTimerRetryDelayOnBadRequest) {
+  CreatePredictionManager();
+  prediction_manager()->SetPredictionModelFetcherForTesting(
+      BuildTestPredictionModelFetcher(
+          PredictionModelFetcherEndState::kFetchFailedWithBadRequest));
+
+  FakeOptimizationTargetModelObserver observer;
+  prediction_manager()->AddObserverForOptimizationTargetModel(
+      proto::OPTIMIZATION_TARGET_PAINFUL_PAGE_LOAD, std::nullopt, task_runner(),
+      &observer);
+
+  SetStoreInitialized();
+  EXPECT_FALSE(prediction_model_fetcher()->models_fetched());
+
+  // Fast forward by retry delay: HTTP 400 Bad Request is non-retryable, so no
+  // retry should occur after the fast retry delay.
+  MoveClockForwardBy(base::Seconds(kTestFetchRetryDelaySecs));
+  EXPECT_FALSE(prediction_model_fetcher()->models_fetched());
+
+  // Set the fetcher to succeed on the next attempt.
+  prediction_manager()->SetPredictionModelFetcherForTesting(
+      BuildTestPredictionModelFetcher(
+          PredictionModelFetcherEndState::kFetchSuccessWithModels));
+
+  // Fast forward again by the fast retry delay: still should not have fetched.
+  MoveClockForwardBy(base::Seconds(kTestFetchRetryDelaySecs));
+  EXPECT_FALSE(prediction_model_fetcher()->models_fetched());
+
+  // Fast forward by the periodic update time: fetch should now occur and succeed.
+  MoveClockForwardBy(base::Seconds(kUpdateFetchModelAndFeaturesTimeSecs));
   EXPECT_TRUE(prediction_model_fetcher()->models_fetched());
 }
 

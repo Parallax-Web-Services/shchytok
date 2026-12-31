@@ -92,7 +92,7 @@ std::string FormatVectorAsArray(const std::vector<uint8_t>& bytes) {
 std::string WritePinsetList(const std::string& name,
                             const std::vector<std::string>& pins) {
   std::string output = base::StrCat(
-      {"static constexpr SHA256HashValue const * ", name, "[] = {"});
+      {"static constexpr std::array<uint8_t, 32> const * ", name, "[] = {"});
   output.append(kNewLine);
 
   for (const auto& pin_name : pins) {
@@ -209,7 +209,7 @@ void PreloadedStateGenerator::ProcessSPKIHashes(const Pinsets& pinset,
     const std::string& name = current.first;
     const SPKIHash& hash = current.second;
 
-    base::StrAppend(&output, {"static constexpr SHA256HashValue ",
+    base::StrAppend(&output, {"static constexpr std::array<uint8_t, 32> ",
                               FormatSPKIName(name), " = {"});
     output.append(kNewLine);
 
@@ -261,7 +261,7 @@ void PreloadedStateGenerator::ProcessPinsets(const Pinsets& pinset,
 
     base::StrAppend(
         &pinsets_output,
-        {"static constexpr net::TransportSecurityStateSource::Pinset ",
+        {"static constexpr net::TransportSecurityStatePinsSource::Pinset ",
          FormatPinsetName(uppercased_name), " = {", accepted_pins_names, ", ",
          rejected_pins_names, "};", kNewLine});
   }
@@ -277,7 +277,7 @@ void PreloadedStateGenerator::ProcessPinEntries(const PinEntries& pin_entries,
                                                 std::string* tpl) {
   std::string output =
       base::StrCat({"base::MakeFixedFlatMap<std::string_view, "
-                    "net::TransportSecurityStateSource::HostPin>({",
+                    "net::TransportSecurityStatePinsSource::HostPin>({",
                     kNewLine});
 
   for (const auto& pin_entry : pin_entries) {

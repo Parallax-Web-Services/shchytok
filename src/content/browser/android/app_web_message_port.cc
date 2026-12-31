@@ -47,6 +47,12 @@ base::android::ScopedJavaLocalRef<jobjectArray> CreateJavaMessagePort(
       org_chromium_content_browser_AppWebMessagePort_clazz(env));
 }
 
+std::vector<blink::MessagePortDescriptor> ReleaseJavaMessagePort(
+    JNIEnv* env,
+    const base::android::JavaRef<jobjectArray>& jports) {
+  return AppWebMessagePort::Release(env, jports);
+}
+
 // static
 base::android::ScopedJavaLocalRef<jobject> AppWebMessagePort::Create(
     blink::MessagePortDescriptor&& descriptor) {
@@ -165,6 +171,9 @@ bool AppWebMessagePort::Accept(mojo::Message* message) {
     return false;
   }
   auto ports = std::move(transferable_message.ports);
+  // Intentionally do not forward `transferable_message.sender_origin` to Java:
+  // `CloneableMessage::sender_origin` is an untrusted, renderer-populated hint
+  // and must not be exposed to embedders as an authoritative origin.
   auto optional_payload =
       blink::DecodeToWebMessagePayload(std::move(transferable_message));
   if (!optional_payload) {

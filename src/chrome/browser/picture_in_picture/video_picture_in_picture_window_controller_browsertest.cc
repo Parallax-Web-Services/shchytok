@@ -6,10 +6,12 @@
 #include "base/feature_list.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/path_service.h"
 #include "base/scoped_observation.h"
 #include "base/strings/string_util.h"
+#include "base/strings/stringprintf.h"
 #include "base/test/bind.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
@@ -42,25 +44,29 @@
 #include "content/public/browser/overlay_window.h"
 #include "content/public/browser/picture_in_picture_window_controller.h"
 #include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_process_host.h"
 #include "content/public/browser/render_view_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/content_client.h"
 #include "content/public/common/content_switches.h"
+#include "content/public/common/result_codes.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
-#include "content/public/test/fenced_frame_test_util.h"
 #include "content/public/test/media_start_stop_observer.h"
+#include "content/public/test/no_renderer_crashes_assertion.h"
 #include "content/public/test/prerender_test_util.h"
 #include "content/public/test/test_navigation_observer.h"
 #include "media/base/media_switches.h"
 #include "net/dns/mock_host_resolver.h"
+#include "net/http/http_status_code.h"
+#include "net/test/embedded_test_server/controllable_http_response.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
 #include "services/media_session/public/cpp/features.h"
 #include "skia/ext/image_operations.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
+#include "ui/base/mojom/window_open_disposition.mojom.h"
 #include "ui/base/page_transition_types.h"
-#include "ui/base/window_open_disposition.h"
 #include "ui/compositor/compositor.h"
 #include "ui/compositor/layer.h"
 #include "ui/compositor/test/draw_waiter_for_test.h"
@@ -1284,7 +1290,7 @@ IN_PROC_BROWSER_TEST_F(VideoPictureInPictureWindowControllerBrowserTest,
   ASSERT_TRUE(ExecJs(active_web_contents, "exitPictureInPicture();"));
 
   content::TestNavigationObserver observer(active_web_contents, 1);
-  chrome::Reload(browser(), WindowOpenDisposition::CURRENT_TAB);
+  chrome::Reload(browser(), ui::mojom::WindowOpenDisposition::kCurrentTab);
   observer.Wait();
 
   active_web_contents = browser()->GetTabStripModel()->GetActiveWebContents();
@@ -1694,44 +1700,6 @@ IN_PROC_BROWSER_TEST_F(PictureInPictureWindowControllerPrerenderBrowserTest,
   // Picture-in-Picture window should be closed after navigating away.
   prerender_test_helper().NavigatePrimaryPage(prerendering_page_url);
   EXPECT_FALSE(window_controller()->GetWindowForTesting()->IsVisible());
-}
-
-class PictureInPictureWindowControllerFencedFrameBrowserTest
-    : public VideoPictureInPictureWindowControllerBrowserTest {
- public:
-  content::test::FencedFrameTestHelper& fenced_frame_test_helper() {
-    return fenced_frame_helper_;
-  }
-
- private:
-  content::test::FencedFrameTestHelper fenced_frame_helper_;
-};
-
-IN_PROC_BROWSER_TEST_F(PictureInPictureWindowControllerFencedFrameBrowserTest,
-                       FencedFrameShouldNotCloseWindow) {
-  GURL test_page_url = embedded_test_server()->GetURL(
-      "example.com", "/media/picture-in-picture/window-size.html");
-  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), test_page_url));
-
-  content::WebContents* active_web_contents =
-      browser()->GetTabStripModel()->GetActiveWebContents();
-  ASSERT_TRUE(active_web_contents);
-
-  SetUpWindowController(active_web_contents);
-  ASSERT_TRUE(window_controller() != nullptr);
-
-  // Open Picture-in-Picture window
-  ASSERT_EQ(true, EvalJs(active_web_contents, "enterPictureInPicture();"));
-  EXPECT_TRUE(window_controller()->GetWindowForTesting()->IsVisible());
-
-  // Navigation to fenced frame page should not close Picture-in-Picture window.
-  GURL fenced_frame_url =
-      embedded_test_server()->GetURL("/fenced_frames/title1.html");
-  content::RenderFrameHost* fenced_frame_host =
-      fenced_frame_test_helper().CreateFencedFrame(
-          active_web_contents->GetPrimaryMainFrame(), fenced_frame_url);
-  EXPECT_NE(nullptr, fenced_frame_host);
-  EXPECT_TRUE(window_controller()->GetWindowForTesting()->IsVisible());
 }
 
 class MediaSessionVideoPictureInPictureWindowControllerBrowserTest
@@ -2912,3 +2880,123 @@ INSTANTIATE_TEST_SUITE_P(
                     InteractionTestParam{ui::EventType::kMousePressed, false},
                     InteractionTestParam{ui::EventType::kGestureTap, false},
                     InteractionTestParam{ui::EventType::kMouseMoved, true}));
+
+class VideoPictureInPictureCrossTabUafBrowserTest
+    : public VideoPictureInPictureWindowControllerBrowserTest {
+ public:
+  void SetUpOnMainThread() override {
+    pending_subframe_response_ =
+        std::make_unique<net::test_server::ControllableHttpResponse>(
+            embedded_test_server(), "/pending-subframe");
+    VideoPictureInPictureWindowControllerBrowserTest::SetUpOnMainThread();
+  }
+
+  net::test_server::ControllableHttpResponse* pending_subframe_response() {
+    return pending_subframe_response_.get();
+  }
+
+ private:
+  std::unique_ptr<net::test_server::ControllableHttpResponse>
+      pending_subframe_response_;
+};
+
+// Regression test for crbug.com/590106548: Exiting Video PiP while the window
+// is hidden must clear `HasPictureInPictureVideo()`. Otherwise, a later exit
+// of that tab's renderer could close another tab's Document PiP window.
+IN_PROC_BROWSER_TEST_F(VideoPictureInPictureCrossTabUafBrowserTest,
+                       HiddenVideoPipRendererExitDoesNotCloseDocumentPip) {
+  content::ScopedAllowRendererCrashes allow_renderer_crashes;
+  // Cap the renderer process count to ensure cross-site `a.localhost`
+  // subframes share the `a.localhost` process across BrowsingInstances.
+  content::RenderProcessHost::SetMaxRendererProcessCount(1);
+  base::ScopedClosureRunner reset_max_renderer_process_count(base::BindOnce(
+      &content::RenderProcessHost::SetMaxRendererProcessCount, 0u));
+
+  // Enter Video Picture-in-Picture in Tab 0 (`a.localhost`).
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(),
+      embedded_test_server()->GetURL(
+          "a.localhost", "/media/picture-in-picture/window-size.html")));
+  content::WebContents* video_tab =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+  SetUpWindowController(video_tab);
+  ASSERT_EQ(true, EvalJs(video_tab, "enterPictureInPicture();"));
+  content::RenderProcessHost* process_a =
+      video_tab->GetPrimaryMainFrame()->GetProcess();
+
+  // Open Tab 1 (`127.0.0.1`) and attach an `a.localhost` subframe sharing
+  // `process_a`.
+  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
+      browser(), embedded_test_server()->GetURL("127.0.0.1", "/title1.html"),
+      ui::mojom::WindowOpenDisposition::kNewForegroundTab,
+      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
+  content::WebContents* doc_opener_tab =
+      browser()->GetTabStripModel()->GetActiveWebContents();
+
+  {
+    content::TestNavigationObserver subframe_nav_observer(doc_opener_tab);
+    ASSERT_TRUE(ExecJs(
+        doc_opener_tab,
+        content::JsReplace(
+            "const shared_process_subframe = "
+            "document.createElement('iframe'); "
+            "shared_process_subframe.src = $1; "
+            "document.body.appendChild(shared_process_subframe);",
+            embedded_test_server()->GetURL("a.localhost", "/title1.html"))));
+    subframe_nav_observer.Wait();
+  }
+  ASSERT_EQ(
+      process_a,
+      ChildFrameAt(doc_opener_tab->GetPrimaryMainFrame(), 0)->GetProcess());
+
+  // Hide the Video PiP window and terminate `process_a`.
+  GetOverlayWindow()->Hide();
+  {
+    content::RenderProcessHostWatcher crash_observer(
+        process_a, content::RenderProcessHostWatcher::WATCH_FOR_PROCESS_EXIT);
+    process_a->Shutdown(content::RESULT_CODE_KILLED);
+    crash_observer.Wait();
+  }
+  EXPECT_FALSE(video_tab->HasPictureInPictureVideo());
+
+  // Open a Document PiP window from Tab 1 and start an iframe navigation that
+  // redirects to `a.localhost/pending-subframe`, keeping a SiteInstance
+  // reference to `process_a` on the NavigationRequest.
+  ASSERT_EQ(true, EvalJs(doc_opener_tab,
+                         "documentPictureInPicture.requestWindow()"
+                         ".then(() => true)"));
+  content::WebContents* doc_pip_contents =
+      PictureInPictureWindowManager::GetInstance()->GetChildWebContents();
+  ASSERT_TRUE(WaitForLoadStop(doc_pip_contents));
+
+  const GURL pending_subframe_url =
+      embedded_test_server()->GetURL("a.localhost", "/pending-subframe");
+  ASSERT_TRUE(ExecJs(
+      doc_pip_contents,
+      content::JsReplace(
+          "const pip_subframe = document.createElement('iframe'); "
+          "pip_subframe.src = $1; document.body.appendChild(pip_subframe);",
+          embedded_test_server()->GetURL(
+              "127.0.0.1",
+              "/server-redirect?" + pending_subframe_url.spec()))));
+  pending_subframe_response()->WaitForRequest();
+
+  // Detach the opener subframe so the NavigationRequest holds the last
+  // reference to the `a.localhost` SiteInstance in Tab 1, relaunch `process_a`
+  // while `video_tab` remains non-live, and reply 204 No Content to abort the
+  // navigation in-place.
+  ASSERT_TRUE(
+      ExecJs(doc_opener_tab, "document.querySelector('iframe').remove();"));
+
+  ASSERT_TRUE(process_a->Init());
+
+  content::RenderProcessHostWatcher fast_shutdown_observer(
+      process_a, content::RenderProcessHostWatcher::WATCH_FOR_PROCESS_EXIT);
+  pending_subframe_response()->Send(net::HTTP_NO_CONTENT);
+  pending_subframe_response()->Done();
+  fast_shutdown_observer.Wait();
+
+  ASSERT_EQ(
+      doc_pip_contents,
+      PictureInPictureWindowManager::GetInstance()->GetChildWebContents());
+}

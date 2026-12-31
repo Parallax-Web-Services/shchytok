@@ -23,7 +23,7 @@
 #include "build/branding_buildflags.h"
 #include "build/build_config.h"
 #include "chrome/browser/browser_process.h"
-#include "chrome/browser/safe_browsing/test_safe_browsing_database_helper.h"
+#include "chrome/browser/safe_browsing/db/test_safe_browsing_database_helper.h"
 #include "chrome/browser/safe_browsing/test_safe_browsing_service.h"
 #include "chrome/browser/subresource_filter/subresource_filter_browser_test_harness.h"
 #include "chrome/browser/ui/browser_commands.h"
@@ -55,6 +55,7 @@
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/page_navigator.h"
 #include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/site_isolation_policy.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/content_features.h"
 #include "content/public/common/content_switches.h"
@@ -69,8 +70,8 @@
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/chrome_debug_urls.h"
+#include "ui/base/mojom/window_open_disposition.mojom.h"
 #include "ui/base/page_transition_types.h"
-#include "ui/base/window_open_disposition.h"
 #include "url/gurl.h"
 
 namespace subresource_filter {
@@ -393,11 +394,18 @@ IN_PROC_BROWSER_TEST_P(SubresourceFilterBrowserTestWithV4V5Param,
 
   content::RenderFrameHost* frame = FindFrameByName(kSubframeNames[0]);
   ASSERT_TRUE(frame);
-  // We expect the URL to be sanitized, per https://crbug.com/517156678.
+  // The failed navigation's URL is only reduced to its origin when the error
+  // page commits in the initiator's process, per https://crbug.com/517156678.
+  // With subframe error page isolation, the error page commits in a dedicated
+  // error page process instead, and the full URL is committed.
   // TODO(crbug.com/40134629): Remove the sanitization once Subframe Error Page
   // Isolation ships.
-  EXPECT_EQ(disallowed_subdocument_url.DeprecatedGetOriginAsURL(),
-            frame->GetLastCommittedURL());
+  GURL expected_url =
+      content::SiteIsolationPolicy::IsErrorPageIsolationEnabled(
+          /*in_main_frame=*/false)
+          ? disallowed_subdocument_url
+          : disallowed_subdocument_url.DeprecatedGetOriginAsURL();
+  EXPECT_EQ(expected_url, frame->GetLastCommittedURL());
   ExpectFramesIncludedInLayout(kSubframeNames, kExpectOnlySecondSubframe);
 }
 
@@ -646,11 +654,11 @@ IN_PROC_BROWSER_TEST_F(SubresourceFilterBrowserTest,
   content::RenderProcessHostWatcher crash_observer(
       browser()->tab_strip_model()->GetActiveWebContents(),
       content::RenderProcessHostWatcher::WATCH_FOR_PROCESS_EXIT);
-  browser()->OpenURL(
-      content::OpenURLParams::CreateBrowserInitiated(
-          GURL(blink::kChromeUICrashURL), WindowOpenDisposition::CURRENT_TAB,
-          ui::PAGE_TRANSITION_TYPED),
-      /*navigation_handle_callback=*/{});
+  browser()->OpenURL(content::OpenURLParams::CreateBrowserInitiated(
+                         GURL(blink::kChromeUICrashURL),
+                         ui::mojom::WindowOpenDisposition::kCurrentTab,
+                         ui::PAGE_TRANSITION_TYPED),
+                     /*navigation_handle_callback=*/{});
   crash_observer.Wait();
 }
 
@@ -1129,7 +1137,7 @@ IN_PROC_BROWSER_TEST_P(SubresourceFilterBrowserTestWithV4V5Param,
   content::TestNavigationObserver observer(
       browser()->tab_strip_model()->GetActiveWebContents(),
       content::MessageLoopRunner::QuitMode::DEFERRED);
-  chrome::Reload(browser(), WindowOpenDisposition::CURRENT_TAB);
+  chrome::Reload(browser(), ui::mojom::WindowOpenDisposition::kCurrentTab);
   observer.Wait();
   EXPECT_FALSE(
       WasParsedScriptElementLoaded(web_contents()->GetPrimaryMainFrame()));

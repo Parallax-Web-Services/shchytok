@@ -38,6 +38,10 @@ class LoginHandlerAndroid : public LoginHandler {
                      std::move(auth_required_callback)) {}
 
   ~LoginHandlerAndroid() override {
+    // Unregister and invalidate weak pointers before closing the dialog so
+    // re-entrant callbacks cannot observe this handler while it is being
+    // destroyed.
+    PrepareForDestruction();
     // LoginHandler cannot call CloseDialog because the subclass will already
     // have been destructed.
     CloseDialog();
@@ -48,7 +52,7 @@ class LoginHandlerAndroid : public LoginHandler {
   bool BuildViewImpl(const std::u16string& authority,
                      const std::u16string& explanation,
                      LoginModelData* login_model_data) override {
-    DCHECK_CURRENTLY_ON(BrowserThread::UI);
+    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M162);
 
     content::WebContents* contents =
         web_contents() ? web_contents()->GetResponsibleWebContents() : nullptr;

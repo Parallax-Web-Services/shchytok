@@ -4,7 +4,8 @@
 
 #include "third_party/blink/renderer/core/layout/inline/inline_box_state.h"
 
-#include "base/containers/adapters.h"
+#include <ranges>
+
 #include "third_party/blink/renderer/core/layout/box_fragment_builder.h"
 #include "third_party/blink/renderer/core/layout/geometry/logical_offset.h"
 #include "third_party/blink/renderer/core/layout/geometry/logical_size.h"
@@ -13,6 +14,7 @@
 #include "third_party/blink/renderer/core/layout/inline/line_info.h"
 #include "third_party/blink/renderer/core/layout/inline/line_utils.h"
 #include "third_party/blink/renderer/core/layout/inline/used_font.h"
+#include "third_party/blink/renderer/core/layout/layout_object.h"
 #include "third_party/blink/renderer/core/layout/layout_result.h"
 #include "third_party/blink/renderer/core/layout/layout_text_combine.h"
 #include "third_party/blink/renderer/core/layout/physical_box_fragment.h"
@@ -27,12 +29,44 @@
 
 namespace blink {
 
+namespace {
+
+// TODO(crbug.com/591950863): For performance, it is ideal to propagate the
+// annotation (<rt>) LayoutObject directly from LineBreaker to LogicalRubyColumn
+// so that ancestry checks are O(1) per column without scanning annotation_items
+// or walking up deeper descendants in IsDescendantOf(). We scan here to keep
+// the fix localized for mergeability.
+const LayoutObject* FindAnnotationLayoutObject(LogicalRubyColumn& column) {
+  if (column.annotation_items) {
+    for (const LogicalLineItem& child : *column.annotation_items) {
+      if (const LayoutObject* layout_object = child.GetLayoutObject()) {
+        return layout_object;
+      }
+      if (child.out_of_flow_positioned_box) {
+        return child.out_of_flow_positioned_box;
+      }
+      if (child.unpositioned_float) {
+        return child.unpositioned_float;
+      }
+    }
+  }
+  for (const auto& sub_column : column.RubyColumnList()) {
+    if (const LayoutObject* layout_object =
+            FindAnnotationLayoutObject(*sub_column)) {
+      return layout_object;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
 void LogicalRubyColumn::Trace(Visitor* visitor) const {
   visitor->Trace(annotation_items);
   visitor->Trace(state_stack);
 }
 
-InlineBoxState::InlineBoxState(const InlineBoxState&& state)
+InlineBoxState::InlineBoxState(InlineBoxState&& state)
     : fragment_start(state.fragment_start),
       item(state.item),
       style(state.style),
@@ -78,29 +112,29 @@ void InlineBoxState::ResetStyle(const ComputedStyle& style_ref,
       break;
     case EAlignmentBaseline::kBeforeEdge:
     case EAlignmentBaseline::kTextBeforeEdge:
-      alignment_type = FontBaseline::kTextOverBaseline;
+      alignment_type = FontBaseline::kTextOver;
       break;
     case EAlignmentBaseline::kMiddle:
-      alignment_type = FontBaseline::kXMiddleBaseline;
+      alignment_type = FontBaseline::kXMiddle;
       break;
     case EAlignmentBaseline::kCentral:
-      alignment_type = FontBaseline::kCentralBaseline;
+      alignment_type = FontBaseline::kCentral;
       break;
     case EAlignmentBaseline::kAfterEdge:
     case EAlignmentBaseline::kTextAfterEdge:
-      alignment_type = FontBaseline::kTextUnderBaseline;
+      alignment_type = FontBaseline::kTextUnder;
       break;
     case EAlignmentBaseline::kIdeographic:
-      alignment_type = FontBaseline::kIdeographicUnderBaseline;
+      alignment_type = FontBaseline::kIdeographicUnder;
       break;
     case EAlignmentBaseline::kAlphabetic:
-      alignment_type = FontBaseline::kAlphabeticBaseline;
+      alignment_type = FontBaseline::kAlphabetic;
       break;
     case EAlignmentBaseline::kHanging:
-      alignment_type = FontBaseline::kHangingBaseline;
+      alignment_type = FontBaseline::kHanging;
       break;
     case EAlignmentBaseline::kMathematical:
-      alignment_type = FontBaseline::kMathBaseline;
+      alignment_type = FontBaseline::kMath;
       break;
   }
 }
@@ -267,18 +301,6 @@ LayoutUnit InlineBoxState::TextTop(FontBaseline baseline_type) const {
   NOTREACHED();
 }
 
-bool InlineBoxState::CanAddTextOfStyle(const ComputedStyle& text_style) const {
-  if (text_style.VerticalAlign() != EVerticalAlign::kBaseline)
-    return false;
-  DCHECK(style);
-  if (style == &text_style ||
-      base::ValuesEquivalent(style->GetFont(), text_style.GetFont()) ||
-      style->GetFont()->PrimaryFont() == text_style.GetFont()->PrimaryFont()) {
-    return true;
-  }
-  return false;
-}
-
 void InlineLayoutStateStack::Trace(Visitor* visitor) const {
   visitor->Trace(stack_);
   visitor->Trace(box_data_list_);
@@ -309,7 +331,8 @@ InlineBoxState* InlineLayoutStateStack::OnBeginPlaceItems(
         DCHECK_NE(&box, stack_.data());
         TextFitBlockScale text_block_scale{line_info.TextFitScale(), nullptr};
         AddBoxFragmentPlaceholder(&box, text_block_scale, line_box,
-                                  baseline_type);
+                                  baseline_type,
+                                  /*has_non_empty_inline_box_start=*/false);
       }
       // For `kLineClampDisplacedEllipsis`, we reset all text metrics. The root
       // inline box does need a strut, but `box.text_metrics` could be empty in
@@ -382,8 +405,10 @@ InlineBoxState* InlineLayoutStateStack::OnOpenTag(
       OnOpenTag(space, item, item_result, baseline_type, *line_box);
   box->text_fit_scale = text_scale.TotalScale(*box->font);
   box->needs_box_fragment = item.ShouldCreateBoxFragment();
-  if (box->needs_box_fragment)
-    AddBoxFragmentPlaceholder(box, text_scale, line_box, baseline_type);
+  if (box->needs_box_fragment) {
+    AddBoxFragmentPlaceholder(box, text_scale, line_box, baseline_type,
+                              !item.IsEmptyItem());
+  }
   return box;
 }
 
@@ -503,7 +528,8 @@ void InlineLayoutStateStack::AddBoxFragmentPlaceholder(
     InlineBoxState* box,
     const TextFitBlockScale& text_scale,
     LogicalLineItems* line_box,
-    FontBaseline baseline_type) {
+    FontBaseline baseline_type,
+    bool has_non_empty_inline_box_start) {
   DCHECK(box != stack_.data() &&
          box->item->Type() != InlineItem::kAtomicInline);
   box->has_box_placeholder = true;
@@ -554,8 +580,10 @@ void InlineLayoutStateStack::AddBoxFragmentPlaceholder(
     block_size = metrics.LineHeight() + box->borders.BlockSum() +
                  box->padding.BlockSum();
   }
-  line_box->AddChild(block_offset, block_size);
-  DCHECK((*line_box)[line_box->size() - 1].IsPlaceholder());
+  LogicalLineItem placeholder(block_offset, block_size);
+  placeholder.has_non_empty_inline_box_start = has_non_empty_inline_box_start;
+  CHECK(placeholder.IsPlaceholder());
+  line_box->AddChild(std::move(placeholder));
 }
 
 // Add a |BoxData|, for each close-tag that needs a box fragment.
@@ -573,6 +601,8 @@ void InlineLayoutStateStack::AddBoxData(const ConstraintSpace& space,
       box->fragment_start, fragment_end, box->item, placeholder.Size());
   box_data.borders = box->borders;
   box_data.padding = box->padding;
+  box_data.relative_insets = ComputeRelativeInsets(
+      style, space.GetWritingDirection(), space.AvailableSize());
   box_data.margin_line_over = box->margins.line_over;
   box_data.margin_line_under = box->margins.line_under;
   if (box->has_start_edge) {
@@ -609,6 +639,15 @@ void InlineLayoutStateStack::AddBoxData(const ConstraintSpace& space,
     }
     if (box->fragment_start <= logical_column->start_index &&
         logical_column->EndIndex() <= fragment_end) {
+      if (RuntimeEnabledFeatures::
+              RubyAnnotationPropagationByAncestryEnabled()) {
+        const LayoutObject* annotation_object =
+            FindAnnotationLayoutObject(*logical_column);
+        if (!annotation_object ||
+            !annotation_object->IsDescendantOf(box->item->GetLayoutObject())) {
+          continue;
+        }
+      }
       if (!box_data.ruby_column_list) {
         box_data.ruby_column_list =
             MakeGarbageCollected<GCedHeapVector<Member<LogicalRubyColumn>>>();
@@ -619,15 +658,18 @@ void InlineLayoutStateStack::AddBoxData(const ConstraintSpace& space,
 
   DCHECK((*line_box)[box->fragment_start].IsPlaceholder());
   DCHECK_GT(fragment_end, box->fragment_start);
-  if (fragment_end > box->fragment_start + 1)
+  if (fragment_end > box->fragment_start + 1 ||
+      (RuntimeEnabledFeatures::RubyAnnotationPropagationByAncestryEnabled() &&
+       box_data.ruby_column_list)) {
     return;
+  }
 
   // Do not defer creating a box fragment if this is an empty inline box.
   // An empty box fragment is still flat that we do not have to defer.
   // Also, placeholders cannot be reordred if empty.
   placeholder.rect.offset.inline_offset += box_data.margin_line_left;
-  placeholder.rect.offset +=
-      ComputeRelativeOffsetForInline(space, *box_data.item->Style());
+  placeholder.rect.offset += ComputeRelativeOffsetForInline(
+      box_data.relative_insets, space.GetWritingDirection());
   LayoutUnit advance = box_data.margin_border_padding_line_left +
                        box_data.margin_border_padding_line_right;
   box_data.rect.size.inline_size =
@@ -808,7 +850,7 @@ void InlineLayoutStateStack::UpdateFragmentedBoxDataEdges(
               DCHECK_NE(a.fragment_start, b.fragment_start);
               return a.fragment_start < b.fragment_start;
             });
-  for (BoxData& fragmented_box : base::Reversed(*fragmented_boxes)) {
+  for (BoxData& fragmented_box : std::views::reverse(*fragmented_boxes)) {
     // Insert the fragmented box to right after the box it was fragmented from.
     // The order in the |box_data_list_| is critical when propagating child
     // fragment data such as OOF to ancestors.
@@ -976,8 +1018,8 @@ void InlineLayoutStateStack::ApplyRelativePositioning(
   for (BoxData& box_data : box_data_list_) {
     unsigned start = box_data.fragment_start;
     unsigned end = box_data.fragment_end;
-    const LogicalOffset relative_offset =
-        ComputeRelativeOffsetForInline(space, *box_data.item->Style());
+    const LogicalOffset relative_offset = ComputeRelativeOffsetForInline(
+        box_data.relative_insets, space.GetWritingDirection());
 
     // Move all children for this box.
     for (unsigned index = start; index < end; index++) {
@@ -1097,12 +1139,18 @@ const LayoutResult* InlineLayoutStateStack::BoxData::CreateBoxFragment(
 
     // Propagate any OOF-positioned descendants from any atomic-inlines, etc.
     if (child.layout_result) {
-      const ComputedStyle& child_style = child.GetPhysicalFragment()->Style();
+      const WritingDirectionMode writing_direction =
+          space.GetWritingDirection();
+      const PhysicalBoxStrut& child_relative_insets =
+          To<PhysicalBoxFragment>(*child.GetPhysicalFragment())
+              .UsedPositionInsets();
       box.PropagateFromLayoutResultAndFragment(
           *child.layout_result,
           child.rect.offset - rect.offset -
-              ComputeRelativeOffsetForInline(space, child_style),
-          ComputeRelativeOffsetForOOFInInline(space, child_style));
+              ComputeRelativeOffsetForInline(child_relative_insets,
+                                             writing_direction),
+          ComputeRelativeOffsetForOOFInInline(child_relative_insets,
+                                              writing_direction));
     }
   };
 
@@ -1122,19 +1170,46 @@ const LayoutResult* InlineLayoutStateStack::BoxData::CreateBoxFragment(
     // but don't add children to it and keep them in the flat list.
   }
   if (ruby_column_list) {
-    for (auto& logical_column : *ruby_column_list) {
-      auto& annotation_items = *logical_column->annotation_items;
-      if (annotation_items.WasPropagated()) {
-        continue;
-      }
-      for (unsigned i = 0; i < annotation_items.size(); ++i) {
-        LogicalLineItem& child = annotation_items[i];
-        if (child.children_count) {
-          i += child.children_count - 1;
+    if (RuntimeEnabledFeatures::RubyAnnotationPropagationByAncestryEnabled()) {
+      auto propagate_ruby_column =
+          [&](auto& self, LogicalRubyColumn& logical_column) -> void {
+        if (!logical_column.annotation_items) {
+          return;
         }
-        handle_box_child(child);
+        auto& annotation_items = *logical_column.annotation_items;
+        if (annotation_items.WasPropagated()) {
+          return;
+        }
+        for (wtf_size_t i = 0; i < annotation_items.size(); ++i) {
+          LogicalLineItem& child = annotation_items[i];
+          if (child.children_count) {
+            i += child.children_count - 1;
+          }
+          handle_box_child(child);
+        }
+        annotation_items.SetPropagated();
+        for (auto& sub_column : logical_column.RubyColumnList()) {
+          self(self, *sub_column);
+        }
+      };
+      for (auto& logical_column : *ruby_column_list) {
+        propagate_ruby_column(propagate_ruby_column, *logical_column);
       }
-      annotation_items.SetPropagated();
+    } else {
+      for (auto& logical_column : *ruby_column_list) {
+        auto& annotation_items = *logical_column->annotation_items;
+        if (annotation_items.WasPropagated()) {
+          continue;
+        }
+        for (wtf_size_t i = 0; i < annotation_items.size(); ++i) {
+          LogicalLineItem& child = annotation_items[i];
+          if (child.children_count) {
+            i += child.children_count - 1;
+          }
+          handle_box_child(child);
+        }
+        annotation_items.SetPropagated();
+      }
     }
     ruby_column_list.Clear();
   }
@@ -1144,7 +1219,13 @@ const LayoutResult* InlineLayoutStateStack::BoxData::CreateBoxFragment(
   item->GetLayoutObject()->SetShouldDoFullPaintInvalidation();
 
   box.MoveOutOfFlowDescendantCandidatesToDescendants();
-  return box.ToInlineBoxFragment();
+  const LayoutResult* result = box.ToInlineBoxFragment();
+  if (style.GetPosition() == EPosition::kRelative) {
+    To<PhysicalBoxFragment>(result->GetPhysicalFragment())
+        .GetMutableForPositioned()
+        .SetUsedPositionInsets(relative_insets);
+  }
+  return result;
 }
 
 void InlineLayoutStateStack::BoxData::Trace(Visitor* visitor) const {

@@ -21,7 +21,7 @@ export function getHtml(this: CrUrlListItemElement) {
 
 <div id="item">
   <slot name="prefix"></slot>
-  <div id="iconContainer">
+  <div id="iconContainer" part="iconContainer">
     <slot id="customIcon" name="customIcon">
       <div class="favicon" ?hidden="${!this.shouldShowFavicon_()}"
           .style="background-image: ${this.getFavicon_()};">
@@ -70,7 +70,7 @@ export function getHtml(this: CrUrlListItemElement) {
       </div>
     </div>
   </div>
-  <div class="suffix">
+  <div class="suffix" part="suffix">
     <slot name="suffix"></slot>
   </div>
 </div>

@@ -10,10 +10,10 @@
 
 #include "base/memory/weak_ptr.h"
 #include "base/types/optional_ref.h"
-#include "chrome/browser/ui/autofill/autofill_ai/entity_attribute_update_details.h"
 #include "components/autofill/core/browser/foundations/autofill_client.h"
 #include "components/autofill/core/browser/integrators/autofill_ai/autofill_ai_manager.h"
 #include "components/autofill/core/browser/payments/legal_message_line.h"
+#include "components/autofill/core/browser/ui/autofill_ai/entity_attribute_update_details.h"
 #include "content/public/browser/web_contents.h"
 
 class GURL;
@@ -75,6 +75,9 @@ class AutofillAiImportDataController {
   // Returns true if the entity to be saved or updated will be stored in the
   // wallet server.
   virtual bool IsWalletableEntity() const = 0;
+
+  // Returns true if the 2026 branding feature is enabled and applicable.
+  virtual bool IsBranding2026FeatureEnabled() const = 0;
 
   // Whether the user clicked the link the dialog subtitle which navigates them
   // to wallet.

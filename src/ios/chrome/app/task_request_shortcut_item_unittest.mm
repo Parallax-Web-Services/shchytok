@@ -7,6 +7,7 @@
 #import <UIKit/UIKit.h>
 
 #import "base/test/metrics/histogram_tester.h"
+#import "base/test/metrics/user_action_tester.h"
 #import "base/test/scoped_feature_list.h"
 #import "components/policy/core/common/policy_pref_names.h"
 #import "components/prefs/pref_service.h"
@@ -20,7 +21,6 @@
 #import "ios/chrome/browser/policy/model/policy_util.h"
 #import "ios/chrome/browser/shared/coordinator/scene/test/fake_scene_state.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
-#import "ios/chrome/browser/shared/model/browser/browser_provider.h"
 #import "ios/chrome/browser/shared/model/browser/browser_provider_interface.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
 #import "ios/chrome/browser/shared/model/url/chrome_url_constants.h"
@@ -76,10 +76,11 @@ class TaskRequestForShortcutItemTest : public PlatformTest {
   FakeTabOpener* tab_opener_;
   FakeSceneState* fake_scene_state_;
   base::HistogramTester histogram_tester_;
+  base::UserActionTester user_action_tester_;
 };
 
-// Tests that execute calls TabOpening with the correct parameters for a search
-// shortcut.
+// Test that execute calls TabOpening with the correct parameters for a search
+// shortcut and records metrics only upon execution.
 TEST_F(TaskRequestForShortcutItemTest, TestExecuteSearchShortcut) {
   UIApplicationShortcutItem* shortcut =
       [[UIApplicationShortcutItem alloc] initWithType:kShortcutNewSearch
@@ -95,6 +96,11 @@ TEST_F(TaskRequestForShortcutItemTest, TestExecuteSearchShortcut) {
                    }
                isColdStart:NO];
 
+  histogram_tester_.ExpectTotalCount(kAppLaunchSource, 0);
+  EXPECT_EQ(user_action_tester_.GetActionCount(
+                "ApplicationShortcut.NewSearchPressed"),
+            0);
+
   [task execute];
 
   EXPECT_TRUE(tab_opener_.dismissModalsCalled);
@@ -106,6 +112,9 @@ TEST_F(TaskRequestForShortcutItemTest, TestExecuteSearchShortcut) {
 
   histogram_tester_.ExpectBucketCount(
       kAppLaunchSource, AppLaunchSource::LONG_PRESS_ON_APP_ICON, 1);
+  EXPECT_EQ(user_action_tester_.GetActionCount(
+                "ApplicationShortcut.NewSearchPressed"),
+            1);
 }
 
 // Tests that execute calls TabOpening with the correct parameters for an
@@ -147,7 +156,7 @@ TEST_F(TaskRequestForShortcutItemTest,
   // A snackbar should be shown to the user to explain that the requested
   // mode was switched to incognito because of a policy.
   id snackbar_commands_mock = OCMProtocolMock(@protocol(SnackbarCommands));
-  [fake_scene_state_.browserProviderInterface.mainBrowserProvider.browser
+  [fake_scene_state_.browserProviderInterface.mainBrowser
           ->GetCommandDispatcher()
       startDispatchingToTarget:snackbar_commands_mock
                    forProtocol:@protocol(SnackbarCommands)];
@@ -194,7 +203,7 @@ TEST_F(TaskRequestForShortcutItemTest,
   // A snackbar should be shown to the user to explain that the requested
   // mode was switched to normal because of a policy.
   id snackbar_commands_mock = OCMProtocolMock(@protocol(SnackbarCommands));
-  [fake_scene_state_.browserProviderInterface.mainBrowserProvider.browser
+  [fake_scene_state_.browserProviderInterface.mainBrowser
           ->GetCommandDispatcher()
       startDispatchingToTarget:snackbar_commands_mock
                    forProtocol:@protocol(SnackbarCommands)];

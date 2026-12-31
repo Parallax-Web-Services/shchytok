@@ -6,6 +6,7 @@
 
 #include <android/hardware_buffer.h>
 
+#include <thread>
 #include <vector>
 
 #include "base/android/scoped_hardware_buffer_fence_sync.h"
@@ -40,9 +41,17 @@
 #include "ui/gfx/color_space.h"
 #include "ui/gfx/geometry/skia_conversions.h"
 #include "ui/gl/gl_bindings.h"
+#include "ui/gl/gl_context.h"
 #include "ui/gl/gl_gl_api_implementation.h"
+#include "ui/gl/gl_share_group.h"
 #include "ui/gl/gl_surface_egl.h"
+#include "ui/gl/gl_utils.h"
+#include "ui/gl/init/gl_factory.h"
 #include "ui/gl/scoped_gl_framebuffer.h"
+
+#if BUILDFLAG(SKIA_USE_DAWN)
+#include "gpu/command_buffer/service/dawn_context_provider.h"
+#endif
 
 #if BUILDFLAG(USE_DAWN) && BUILDFLAG(DAWN_ENABLE_BACKEND_OPENGLES)
 #include <dawn/native/DawnNative.h>
@@ -75,8 +84,7 @@ class AHardwareBufferImageBackingFactoryTest
     ASSERT_NO_FATAL_FAILURE(InitializeContext(GrContextType()));
 
     backing_factory_ = std::make_unique<AHardwareBufferImageBackingFactory>(
-        context_state_->feature_info(), gpu_preferences_,
-        context_state_->vk_context_provider());
+        context_state_->feature_info(), gpu_preferences_, context_state_);
   }
 };
 
@@ -355,6 +363,123 @@ TEST_P(AHardwareBufferImageBackingFactoryTest, InitialData) {
   factory_ref.reset();
 }
 
+TEST_P(AHardwareBufferImageBackingFactoryTest, UploadAndReadback) {
+  auto mailbox = Mailbox::Generate();
+  auto format = viz::SinglePlaneFormat::kRGBA_8888;
+  gfx::Size size(4, 4);
+  auto color_space = gfx::ColorSpace::CreateSRGB();
+  GrSurfaceOrigin surface_origin = kTopLeft_GrSurfaceOrigin;
+  SkAlphaType alpha_type = kPremul_SkAlphaType;
+  gpu::SharedImageUsageSet usage =
+      SHARED_IMAGE_USAGE_DISPLAY_READ | SHARED_IMAGE_USAGE_RASTER_WRITE;
+
+  auto backing = backing_factory_->CreateSharedImage(
+      mailbox,
+      {format, size, color_space, surface_origin, alpha_type, usage,
+       "TestLabel"},
+      gpu::kNullSurfaceHandle, /*is_thread_safe=*/false);
+  ASSERT_TRUE(backing);
+
+  std::vector<uint8_t> src_pixels(size.width() * size.height() * 4);
+  for (size_t i = 0; i < src_pixels.size(); ++i) {
+    src_pixels[i] = static_cast<uint8_t>(i % 256);
+  }
+
+  SkImageInfo info = backing->AsSkImageInfo();
+  SkPixmap src_pixmap(info, src_pixels.data(), info.minRowBytes());
+
+  std::vector<uint8_t> dst_pixels(src_pixels.size(), 0);
+  SkPixmap dst_pixmap(info, dst_pixels.data(), info.minRowBytes());
+
+  ASSERT_TRUE(backing->UploadFromMemory({src_pixmap}));
+  ASSERT_TRUE(backing->ReadbackToMemory({dst_pixmap}));
+  EXPECT_EQ(src_pixels, dst_pixels);
+}
+
+TEST_P(AHardwareBufferImageBackingFactoryTest,
+       UploadReadbackCrossThreadWithTLS) {
+  auto mailbox = Mailbox::Generate();
+  auto format = viz::SinglePlaneFormat::kRGBA_8888;
+  gfx::Size size(4, 4);
+  auto color_space = gfx::ColorSpace::CreateSRGB();
+  GrSurfaceOrigin surface_origin = kTopLeft_GrSurfaceOrigin;
+  SkAlphaType alpha_type = kPremul_SkAlphaType;
+  gpu::SharedImageUsageSet usage =
+      SHARED_IMAGE_USAGE_DISPLAY_READ | SHARED_IMAGE_USAGE_RASTER_WRITE;
+
+  auto backing = backing_factory_->CreateSharedImage(
+      mailbox,
+      {format, size, color_space, surface_origin, alpha_type, usage,
+       "TestLabel"},
+      gpu::kNullSurfaceHandle, /*is_thread_safe=*/true);
+  ASSERT_TRUE(backing);
+
+  std::vector<uint8_t> src_pixels(size.width() * size.height() * 4);
+  for (size_t i = 0; i < src_pixels.size(); ++i) {
+    src_pixels[i] = static_cast<uint8_t>(i % 256);
+  }
+
+  SkImageInfo info = backing->AsSkImageInfo();
+  SkPixmap src_pixmap(info, src_pixels.data(), info.minRowBytes());
+
+  std::vector<uint8_t> dst_pixels(src_pixels.size(), 0);
+  SkPixmap dst_pixmap(info, dst_pixels.data(), info.minRowBytes());
+
+  // Perform UploadFromMemory and ReadbackToMemory on a second thread using its
+  // thread-local SharedContextState.
+  std::thread second_thread([&]() {
+    auto surface2 = gl::init::CreateOffscreenGLSurface(
+        gl::GetDefaultDisplayEGL(), gfx::Size());
+    ASSERT_TRUE(surface2);
+    gl::GLContextAttribs attribs;
+    attribs.angle_context_virtualization_group_number =
+        gl::AngleContextVirtualizationGroup::kDrDc;
+    auto context2 = gl::init::CreateGLContext(nullptr, surface2.get(), attribs);
+    ASSERT_TRUE(context2);
+    ASSERT_TRUE(context2->MakeCurrent(surface2.get()));
+
+    DawnContextProvider* dawn_context_provider2 = nullptr;
+#if BUILDFLAG(SKIA_USE_DAWN)
+    std::unique_ptr<DawnContextProvider> owned_dawn_context_provider2;
+    if (IsGraphiteDawn()) {
+      owned_dawn_context_provider2 =
+          DawnContextProvider::CreateWithSharedDevice(
+              context_state_->dawn_context_provider());
+      dawn_context_provider2 = owned_dawn_context_provider2.get();
+    }
+#endif
+
+    auto context_state2 = base::MakeRefCounted<SharedContextState>(
+        base::MakeRefCounted<gl::GLShareGroup>(), surface2, context2,
+        /*use_virtualized_gl_contexts=*/false, base::DoNothing(),
+        GrContextType(), context_state_->vk_context_provider(),
+        dawn_context_provider2);
+    ASSERT_TRUE(context_state2->InitializeGL(gpu_preferences_, gpu_workarounds_,
+                                             GpuFeatureInfo()));
+    ASSERT_TRUE(
+        context_state2->InitializeSkia(gpu_preferences_, gpu_workarounds_));
+    SharedContextState::SetForCurrentThread(context_state2.get());
+
+    // Release the GL context so UploadFromMemory and ReadbackToMemory must
+    // make it current via TLS when using GL and restore it to nullptr after.
+    context2->ReleaseCurrent(surface2.get());
+    EXPECT_EQ(gl::GLContext::GetCurrent(), nullptr);
+    EXPECT_TRUE(backing->UploadFromMemory({src_pixmap}));
+    EXPECT_EQ(gl::GLContext::GetCurrent(), nullptr);
+    EXPECT_TRUE(backing->ReadbackToMemory({dst_pixmap}));
+    EXPECT_EQ(gl::GLContext::GetCurrent(), nullptr);
+
+    SharedContextState::ClearForCurrentThread();
+    context_state2->MakeCurrent(surface2.get(), /*needs_gl=*/true);
+    context_state2.reset();
+    context2.reset();
+    surface2.reset();
+  });
+
+  second_thread.join();
+  EXPECT_EQ(src_pixels, dst_pixels);
+}
+
 // Test to check invalid format support.
 TEST_P(AHardwareBufferImageBackingFactoryTest, InvalidFormat) {
   auto mailbox = Mailbox::Generate();
@@ -362,7 +487,7 @@ TEST_P(AHardwareBufferImageBackingFactoryTest, InvalidFormat) {
   gfx::Size size(256, 256);
   auto color_space = gfx::ColorSpace::CreateSRGB();
   GrSurfaceOrigin surface_origin = kTopLeft_GrSurfaceOrigin;
-  SkAlphaType alpha_type = kPremul_SkAlphaType;
+  SkAlphaType alpha_type = GetAlphaType(format);
   gpu::SurfaceHandle surface_handle = gpu::kNullSurfaceHandle;
   // NOTE: The specific usage here doesn't matter - the only important thing is
   // that it be a usage that the factory supports so that the test is exercising
@@ -383,7 +508,7 @@ TEST_P(AHardwareBufferImageBackingFactoryTest,
   gfx::Size size(256, 256);
   auto color_space = gfx::ColorSpace::CreateSRGB();
   GrSurfaceOrigin surface_origin = kTopLeft_GrSurfaceOrigin;
-  SkAlphaType alpha_type = kPremul_SkAlphaType;
+  SkAlphaType alpha_type = GetAlphaType(format);
   gpu::SharedImageUsageSet usage =
       SHARED_IMAGE_USAGE_CPU_READ | SHARED_IMAGE_USAGE_CPU_WRITE_ONLY;
 
@@ -782,6 +907,326 @@ TEST_P(AHardwareBufferImageBackingFactoryTest, Overlay) {
   DCHECK(buffer);
   scoped_read_access.reset();
   skia_representation.reset();
+}
+
+base::android::ScopedHardwareBufferHandle CreateScopedHardwareBufferHandle(
+    const gfx::Size& size,
+    viz::SharedImageFormat format,
+    gfx::BufferUsage usage,
+    uint32_t layers = 1) {
+  AHardwareBuffer_Desc desc = {};
+  desc.width = size.width();
+  desc.height = size.height();
+  desc.layers = layers;
+  desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+  desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+               AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
+  AHardwareBuffer* buffer = nullptr;
+  AHardwareBuffer_allocate(&desc, &buffer);
+  return base::android::ScopedHardwareBufferHandle::Adopt(buffer);
+}
+
+TEST_P(AHardwareBufferImageBackingFactoryTest, Texture2DArray) {
+  auto mailbox = Mailbox::Generate();
+  auto format = viz::SinglePlaneFormat::kRGBA_8888;
+  gfx::Size size(256, 256);
+  uint32_t layers = 4;
+  auto color_space = gfx::ColorSpace::CreateSRGB();
+  GrSurfaceOrigin surface_origin = kTopLeft_GrSurfaceOrigin;
+  SkAlphaType alpha_type = kPremul_SkAlphaType;
+  gpu::SharedImageUsageSet usage = SHARED_IMAGE_USAGE_GLES2_READ;
+
+  auto handle = CreateScopedHardwareBufferHandle(
+      size, format, gfx::BufferUsage::GPU_READ, layers);
+  if (!handle.is_valid()) {
+    GTEST_SKIP()
+        << "AHardwareBuffer_allocate with layers > 1 not supported on this "
+           "device";
+  }
+
+  gfx::GpuMemoryBufferHandle gmb_handle;
+  gmb_handle.type = gfx::ANDROID_HARDWARE_BUFFER;
+  gmb_handle.android_hardware_buffer = std::move(handle);
+
+  auto backing = backing_factory_->CreateSharedImage(
+      mailbox,
+      {format, size, color_space, surface_origin, alpha_type, usage,
+       "TestLabel", layers},
+      /*is_thread_safe=*/false, std::move(gmb_handle));
+  ASSERT_TRUE(backing);
+
+  // Check that the backing target is GL_TEXTURE_2D_ARRAY.
+  std::unique_ptr<SharedImageRepresentationFactoryRef> factory_ref =
+      shared_image_manager_.Register(std::move(backing), &memory_type_tracker_);
+
+  // Create a GLTextureImageRepresentation.
+  auto gl_representation =
+      shared_image_representation_factory_.ProduceGLTexture(mailbox);
+  ASSERT_TRUE(gl_representation);
+  EXPECT_EQ(static_cast<GLenum>(GL_TEXTURE_2D_ARRAY),
+            gl_representation->GetTexture()->target());
+
+  auto* texture = gl_representation->GetTexture();
+  GLsizei width = 0, height = 0, depth = 0;
+  EXPECT_TRUE(
+      texture->GetLevelSize(GL_TEXTURE_2D_ARRAY, 0, &width, &height, &depth));
+  EXPECT_EQ(size.width(), width);
+  EXPECT_EQ(size.height(), height);
+  EXPECT_EQ(static_cast<GLsizei>(layers), depth);
+
+  gl_representation.reset();
+  factory_ref.reset();
+}
+
+// Test verifying if glEGLImageTargetTexStorageEXT correctly binds a multi-layer
+// AHardwareBuffer EGLImage to GL_TEXTURE_2D_ARRAY. On native GLES drivers that
+// lack full GL_TEXTURE_2D_ARRAY support for EGLImages, attaching Layer 1 to an
+// FBO will fail with GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT (0x8CD7).
+TEST_P(AHardwareBufferImageBackingFactoryTest,
+       DirectEGLImageTargetTexStorage2DArray) {
+  if (GrContextType() != GrContextType::kGL) {
+    GTEST_SKIP() << "GL only";
+  }
+
+  // 1. Allocate a 2-layer AHardwareBuffer (for stereo/layer 0 and 1).
+  AHardwareBuffer_Desc desc = {};
+  desc.width = 64;
+  desc.height = 64;
+  desc.layers = 2;
+  desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+  desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+               AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
+  AHardwareBuffer* buffer = nullptr;
+  if (AHardwareBuffer_allocate(&desc, &buffer) != 0 || !buffer) {
+    GTEST_SKIP()
+        << "AHardwareBuffer_allocate with layers > 1 not supported on this "
+           "device";
+  }
+  auto handle = base::android::ScopedHardwareBufferHandle::Adopt(buffer);
+
+  // 2. Create EGLImageKHR from AHardwareBuffer.
+  EGLClientBuffer client_buffer = eglGetNativeClientBufferANDROID(buffer);
+  ASSERT_TRUE(client_buffer);
+
+  EGLint attribs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+  EGLImageKHR egl_image =
+      eglCreateImageKHR(eglGetCurrentDisplay(), EGL_NO_CONTEXT,
+                        EGL_NATIVE_BUFFER_ANDROID, client_buffer, attribs);
+  ASSERT_NE(EGL_NO_IMAGE_KHR, egl_image);
+
+  // 3. Create GL_TEXTURE_2D_ARRAY texture and query
+  // glEGLImageTargetTexStorageEXT.
+  GLuint texture = 0;
+  glGenTextures(1, &texture);
+  glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+
+  PFNGLEGLIMAGETARGETTEXSTORAGEEXTPROC eglImageTargetTexStorageEXT =
+      reinterpret_cast<PFNGLEGLIMAGETARGETTEXSTORAGEEXTPROC>(
+          eglGetProcAddress("glEGLImageTargetTexStorageEXT"));
+
+  if (!eglImageTargetTexStorageEXT) {
+    GTEST_SKIP() << "glEGLImageTargetTexStorageEXT not supported by driver";
+  }
+
+  // 4. Directly invoke glEGLImageTargetTexStorageEXT with GL_TEXTURE_2D_ARRAY.
+  eglImageTargetTexStorageEXT(GL_TEXTURE_2D_ARRAY, egl_image, nullptr);
+  GLenum err = glGetError();
+  if (err != GL_NO_ERROR) {
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    glDeleteTextures(1, &texture);
+    eglDestroyImageKHR(eglGetCurrentDisplay(), egl_image);
+    GTEST_SKIP()
+        << "glEGLImageTargetTexStorageEXT(GL_TEXTURE_2D_ARRAY) failed with "
+           "error 0x"
+        << std::hex << err << " (driver limitation)";
+  }
+
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_BASE_LEVEL, 0);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 0);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+  // 5. Test attaching Layer 0 and Layer 1 to a Framebuffer.
+  GLuint fbo = 0;
+  glGenFramebuffers(1, &fbo);
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0,
+                            0);
+  GLenum fbo_status0 = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+
+  glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0,
+                            1);
+  GLenum fbo_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glDeleteFramebuffers(1, &fbo);
+  glDeleteTextures(1, &texture);
+  eglDestroyImageKHR(eglGetCurrentDisplay(), egl_image);
+
+  if (fbo_status0 != GL_FRAMEBUFFER_COMPLETE ||
+      fbo_status != GL_FRAMEBUFFER_COMPLETE) {
+    GTEST_SKIP()
+        << "Driver does not support multi-layer EGLImage GL_TEXTURE_2D_ARRAY "
+           "FBO "
+        << "(status0=0x" << std::hex << fbo_status0 << ", status1=0x"
+        << fbo_status << ")";
+  }
+}
+
+TEST_P(AHardwareBufferImageBackingFactoryTest,
+       CheckNativeDriverHasEGLImageTargetTexStorageEXT) {
+  if (GrContextType() != GrContextType::kGL) {
+    GTEST_SKIP() << "GL only";
+  }
+
+  void* proc = nullptr;
+  if (gl::g_current_gl_driver) {
+    proc = reinterpret_cast<void*>(
+        gl::g_current_gl_driver->fn.glEGLImageTargetTexStorageEXTFn);
+  }
+
+  void* egl_proc = reinterpret_cast<void*>(
+      eglGetProcAddress("glEGLImageTargetTexStorageEXT"));
+
+  const char* extensions =
+      reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+  bool has_ext =
+      extensions &&
+      std::string_view(extensions).find("GL_EXT_EGL_image_storage") !=
+          std::string_view::npos;
+
+  LOG(INFO)
+      << "[NativeDriverTest] driver->fn.glEGLImageTargetTexStorageEXTFn = "
+      << proc;
+  LOG(INFO) << "[NativeDriverTest] "
+               "eglGetProcAddress(\"glEGLImageTargetTexStorageEXT\") = "
+            << egl_proc;
+  LOG(INFO) << "[NativeDriverTest] GL_EXT_EGL_image_storage in GL_EXTENSIONS: "
+            << (has_ext ? "YES" : "NO");
+
+  if (!proc && !egl_proc) {
+    GTEST_SKIP() << "glEGLImageTargetTexStorageEXT not supported by driver";
+  }
+}
+
+TEST_P(AHardwareBufferImageBackingFactoryTest,
+       AHBBackingProduceTexture2DArray) {
+  if (GrContextType() != GrContextType::kGL) {
+    GTEST_SKIP() << "GL only";
+  }
+
+  PFNGLEGLIMAGETARGETTEXSTORAGEEXTPROC eglImageTargetTexStorageEXT =
+      reinterpret_cast<PFNGLEGLIMAGETARGETTEXSTORAGEEXTPROC>(
+          eglGetProcAddress("glEGLImageTargetTexStorageEXT"));
+  if (!eglImageTargetTexStorageEXT) {
+    GTEST_SKIP() << "glEGLImageTargetTexStorageEXT not supported by driver";
+  }
+
+  gfx::Size size(64, 64);
+  auto format = viz::SinglePlaneFormat::kRGBA_8888;
+  auto color_space = gfx::ColorSpace::CreateSRGB();
+  uint32_t layers = 2;
+
+  AHardwareBuffer_Desc desc = {};
+  desc.width = size.width();
+  desc.height = size.height();
+  desc.layers = layers;
+  desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+  desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+               AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
+  AHardwareBuffer* buffer = nullptr;
+  if (AHardwareBuffer_allocate(&desc, &buffer) != 0 || !buffer) {
+    GTEST_SKIP()
+        << "AHardwareBuffer_allocate with layers > 1 not supported on this "
+           "device";
+  }
+  auto scoped_ahb_handle =
+      base::android::ScopedHardwareBufferHandle::Adopt(buffer);
+
+  gfx::GpuMemoryBufferHandle gmb_handle;
+  gmb_handle.type = gfx::ANDROID_HARDWARE_BUFFER;
+  gmb_handle.android_hardware_buffer = scoped_ahb_handle.Clone();
+
+  auto mailbox = Mailbox::Generate();
+  SharedImageUsageSet usage =
+      SHARED_IMAGE_USAGE_GLES2_READ | SHARED_IMAGE_USAGE_GLES2_WRITE;
+
+  auto backing = backing_factory_->CreateSharedImage(
+      mailbox,
+      {format, size, color_space, kTopLeft_GrSurfaceOrigin, kPremul_SkAlphaType,
+       usage, "TestTag", layers},
+      /*is_thread_safe=*/false, std::move(gmb_handle));
+  ASSERT_TRUE(backing);
+
+  std::unique_ptr<SharedImageRepresentationFactoryRef> factory_ref =
+      shared_image_manager_.Register(std::move(backing), &memory_type_tracker_);
+
+  std::unique_ptr<GLTextureImageRepresentation> gl_representation =
+      shared_image_representation_factory_.ProduceGLTexture(mailbox);
+  ASSERT_TRUE(gl_representation);
+
+  auto scoped_access = gl_representation->BeginScopedAccess(
+      GL_SHARED_IMAGE_ACCESS_MODE_READWRITE_CHROMIUM,
+      GLTextureImageRepresentation::AllowUnclearedAccess::kYes);
+  ASSERT_TRUE(scoped_access);
+
+  auto* texture = gl_representation->GetTexture();
+  ASSERT_TRUE(texture);
+  EXPECT_EQ(static_cast<GLenum>(GL_TEXTURE_2D_ARRAY), texture->target());
+
+  GLuint fbo = 0;
+  glGenFramebuffers(1, &fbo);
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                            texture->service_id(), 0, 0);
+  GLenum status0 = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+
+  glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                            texture->service_id(), 0, 1);
+  GLenum status1 = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glDeleteFramebuffers(1, &fbo);
+
+  if (status0 != GL_FRAMEBUFFER_COMPLETE ||
+      status1 != GL_FRAMEBUFFER_COMPLETE) {
+    GTEST_SKIP()
+        << "Driver does not support multi-layer EGLImage GL_TEXTURE_2D_ARRAY "
+           "FBO "
+        << "(status0=0x" << std::hex << status0 << ", status1=0x" << status1
+        << ")";
+  }
+}
+
+TEST_P(AHardwareBufferImageBackingFactoryTest, ArrayLayersValidation) {
+  auto mailbox = Mailbox::Generate();
+  gfx::Size size(64, 64);
+  auto format = viz::SinglePlaneFormat::kRGBA_8888;
+  auto color_space = gfx::ColorSpace::CreateSRGB();
+  uint32_t layers = 2;
+
+  // 1. Array layers > 1 with non-GLES2 usages should be rejected.
+  SharedImageUsageSet invalid_usage =
+      SHARED_IMAGE_USAGE_RASTER_READ | SHARED_IMAGE_USAGE_RASTER_WRITE;
+  auto backing = backing_factory_->CreateSharedImage(
+      mailbox,
+      {format, size, color_space, kTopLeft_GrSurfaceOrigin, kPremul_SkAlphaType,
+       invalid_usage, "TestTag", layers},
+      gpu::kNullSurfaceHandle, /*is_thread_safe=*/false);
+  EXPECT_FALSE(backing);
+
+  // 2. Array layers > 1 with initial pixel data should be rejected.
+  SharedImageUsageSet valid_usage =
+      SHARED_IMAGE_USAGE_GLES2_READ | SHARED_IMAGE_USAGE_GLES2_WRITE;
+  std::vector<uint8_t> pixel_data(64 * 64 * 4 * layers, 0xFF);
+  backing = backing_factory_->CreateSharedImage(
+      mailbox,
+      {format, size, color_space, kTopLeft_GrSurfaceOrigin, kPremul_SkAlphaType,
+       valid_usage, "TestTag", layers},
+      /*is_thread_safe=*/false, pixel_data);
+  EXPECT_FALSE(backing);
 }
 
 INSTANTIATE_TEST_SUITE_P(,

@@ -26,7 +26,6 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import androidx.test.ext.junit.rules.ActivityScenarioRule;
-import androidx.test.filters.SmallTest;
 
 import org.junit.Before;
 import org.junit.Rule;
@@ -48,6 +47,8 @@ import org.chromium.chrome.browser.autofill.editors.autofill_ai.EntityEditorCoor
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.signin.services.IdentityServicesProvider;
+import org.chromium.components.autofill.autofill_ai.AutofillAiWalletNoticeFunnelEvents;
+import org.chromium.components.autofill.autofill_ai.EntityAttributeUpdateType;
 import org.chromium.components.autofill.autofill_ai.EntityInstance;
 import org.chromium.components.autofill.autofill_ai.RecordType;
 import org.chromium.components.autofill.autofill_ai.utils.TestUtils;
@@ -109,7 +110,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void userAccepted() {
         mPrompt.show();
         assertNotNull(mModalDialogManager.getShownDialogModel());
@@ -123,7 +123,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void userEdited() {
         mPrompt.show();
         assertNotNull(mModalDialogManager.getShownDialogModel());
@@ -143,7 +142,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void userDeclined() {
         mPrompt.show();
         assertNotNull(mModalDialogManager.getShownDialogModel());
@@ -157,7 +155,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void promptDismissed() {
         HistogramWatcher histogram =
                 HistogramWatcher.newSingleRecordWatcher(ENTITY_EDITOR_OPENED_HISTOGRAM, false);
@@ -173,7 +170,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void showAfterDismiss() {
         mPrompt.show();
         assertNotNull(mModalDialogManager.getShownDialogModel());
@@ -188,7 +184,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     @DisableFeatures(ChromeFeatureList.AUTOFILL_AI_WALLET_PASS_BRANDING_2026)
     public void dialogStrings() {
         mPrompt.setDialogDetails(
@@ -213,7 +208,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     @EnableFeatures(ChromeFeatureList.AUTOFILL_AI_WALLET_PASS_BRANDING_2026)
     public void dialogStrings_branding2026Enabled() {
         mPrompt.setDialogDetails(
@@ -231,9 +225,8 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void localSourceNotice() {
-        mPrompt.setSourceNotice("Entity will be saved locally", /* insertManageInfoLink= */ false);
+        mPrompt.setSourceNotice("Entity will be saved locally", /* insertWalletLink= */ false);
         mPrompt.show();
 
         View dialogView = mPrompt.getDialogViewForTesting();
@@ -242,9 +235,8 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void emptyWalletNotice() {
-        mPrompt.setSourceNotice("", /* insertManageInfoLink= */ true);
+        mPrompt.setSourceNotice("", /* insertWalletLink= */ true);
         mPrompt.show();
 
         View dialogView = mPrompt.getDialogViewForTesting();
@@ -253,20 +245,19 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void walletNotice() {
         String walletTitle =
-                RuntimeEnvironment.application.getString(R.string.autofill_google_wallet_title);
+                RuntimeEnvironment.getApplication()
+                        .getString(R.string.autofill_google_wallet_title);
         String email = "alexpark@gmail.com";
         String sourceNotice =
-                RuntimeEnvironment.application
-                        .getString(
-                                R.string.autofill_ai_save_or_update_entity_in_wallet_source_notice)
+                RuntimeEnvironment.getApplication()
+                        .getString(R.string.autofill_ai_save_entity_in_wallet_source_notice)
                         .replace("$1", walletTitle)
                         .replace("$2", walletTitle)
                         .replace("$3", email);
 
-        mPrompt.setSourceNotice(sourceNotice, /* insertManageInfoLink= */ true);
+        mPrompt.setSourceNotice(sourceNotice, /* insertWalletLink= */ true);
         mPrompt.show();
 
         View dialogView = mPrompt.getDialogViewForTesting();
@@ -286,7 +277,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void publicPassesNotice_default_viewIsGone() {
         mPrompt.show();
 
@@ -297,7 +287,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void publicPassNotice_empty_viewIsGone() {
         mPrompt.setPublicPassesNotice(Collections.emptyList());
         mPrompt.show();
@@ -309,7 +298,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void publicPassesNotice_nonEmpty_viewIsVisible() {
         LegalMessageLine line =
                 new LegalMessageLine(
@@ -328,10 +316,15 @@ public class AutofillAiSaveUpdateEntityPromptTest {
         ClickableSpan[] spans =
                 spannableString.getSpans(0, spannableString.length(), ClickableSpan.class);
         assertThat(spans.length, is(1));
+        HistogramWatcher histogramWatcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        AutofillAiSaveUpdateEntityPrompt.WALLET_NOTICE_SAVE_FUNNEL_HISTOGRAM,
+                        AutofillAiWalletNoticeFunnelEvents.LINK_CLICKED);
+        spans[0].onClick(publicPassesNoticeView);
+        histogramWatcher.assertExpected();
     }
 
     @Test
-    @SmallTest
     public void noEntityAttributeUpdateDetails() {
         mPrompt.setEntityUpdateDetails(Collections.emptyList(), /* isUpdatePrompt= */ false);
         mPrompt.show();
@@ -342,7 +335,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void entityAttributeUpdateDetailsInSavePrompt() {
         final EntityAttributeUpdateDetails passportNumber =
                 new EntityAttributeUpdateDetails(
@@ -400,7 +392,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void entityAttributeUpdateDetailsInUpdatePrompt() {
         final EntityAttributeUpdateDetails passportNumber =
                 new EntityAttributeUpdateDetails(
@@ -458,7 +449,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     @DisableFeatures(ChromeFeatureList.AUTOFILL_AI_EDIT_ENTITIES_FROM_SAVE_UPDATE_PROMPT)
     public void editButtonNotVisibleWhenFeatureDisabled() {
         // The metric should not be logged when the feature is disabled.
@@ -500,7 +490,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void clickEditButton() {
         HistogramWatcher histogram =
                 HistogramWatcher.newSingleRecordWatcher(ENTITY_EDITOR_OPENED_HISTOGRAM, true);
@@ -541,7 +530,6 @@ public class AutofillAiSaveUpdateEntityPromptTest {
     }
 
     @Test
-    @SmallTest
     public void openEditorTwice() {
         final EntityAttributeUpdateDetails passportNumber =
                 new EntityAttributeUpdateDetails(

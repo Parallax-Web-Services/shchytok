@@ -34,6 +34,11 @@
 #include "ui/views/test/views_test_base.h"
 #include "ui/views/widget/widget.h"
 
+#if defined(USE_AURA)
+#include "ui/aura/env.h"
+#include "ui/aura/window_occlusion_tracker.h"
+#endif
+
 namespace autofill {
 namespace {
 
@@ -48,14 +53,14 @@ class MockAutofillPopupViewDelegate : public AutofillPopupViewDelegate {
   MOCK_METHOD(void, Hide, (SuggestionHidingReason), (override));
   MOCK_METHOD(void, ViewDestroyed, (), (override));
 
-  MOCK_METHOD(gfx::NativeView, container_view, (), (const override));
-  MOCK_METHOD(content::WebContents*, GetWebContents, (), (const override));
-  MOCK_METHOD(const gfx::RectF&, element_bounds, (), (const override));
-  MOCK_METHOD(PopupAnchorType, anchor_type, (), (const override));
+  MOCK_METHOD(gfx::NativeView, container_view, (), (const, override));
+  MOCK_METHOD(content::WebContents*, GetWebContents, (), (const, override));
+  MOCK_METHOD(const gfx::RectF&, element_bounds, (), (const, override));
+  MOCK_METHOD(PopupAnchorType, anchor_type, (), (const, override));
   MOCK_METHOD(base::i18n::TextDirection,
               GetElementTextDirection,
               (),
-              (const override));
+              (const, override));
 
   base::WeakPtr<AutofillPopupViewDelegate> GetWeakPtr() {
     return weak_ptr_factory_.GetWeakPtr();
@@ -167,5 +172,30 @@ IN_PROC_BROWSER_TEST_F(PopupBaseViewBrowsertest, ShowAfterHideReturnsFalse) {
   view_ = nullptr;
   base::RunLoop().RunUntilIdle();
 }
+
+#if defined(USE_AURA)
+// Regression test for crbug.com/591913148.
+IN_PROC_BROWSER_TEST_F(PopupBaseViewBrowsertest, HidePausesOcclusionTracking) {
+  // Mock element bounds for `ShowView()` to succeed.
+  gfx::Rect web_bounds = mock_delegate_.GetWebContents()->GetViewBounds();
+  gfx::RectF bounds(web_bounds.x() + 100, web_bounds.y() + 150, 10, 10);
+  ON_CALL(mock_delegate_, element_bounds()).WillByDefault(ReturnRef(bounds));
+  ASSERT_TRUE(ShowView());
+
+  aura::WindowOcclusionTracker* occlusion_tracker =
+      aura::Env::GetInstance()->GetWindowOcclusionTracker();
+  EXPECT_FALSE(occlusion_tracker->IsPaused());
+
+  HideView();
+  EXPECT_TRUE(occlusion_tracker->IsPaused());
+
+  // Reset `view_` before flushing tasks so it does not dangle once `CloseNow()`
+  // destroys the view.
+  view_ = nullptr;
+  base::RunLoop().RunUntilIdle();
+
+  EXPECT_FALSE(occlusion_tracker->IsPaused());
+}
+#endif  // defined(USE_AURA)
 
 }  // namespace autofill

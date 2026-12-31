@@ -22,7 +22,6 @@ import android.graphics.drawable.Drawable;
 import android.os.Handler;
 
 import androidx.appcompat.content.res.AppCompatResources;
-import androidx.test.filters.SmallTest;
 
 import org.junit.After;
 import org.junit.Before;
@@ -38,18 +37,16 @@ import org.robolectric.shadows.ShadowLooper;
 import org.chromium.base.Callback;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.test.BaseRobolectricTestRunner;
-import org.chromium.base.test.util.Features.DisableFeatures;
-import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.autofill.AutofillUiUtils.IconSpecs;
-import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.components.autofill.ImageSize;
 import org.chromium.components.autofill.ImageType;
 import org.chromium.components.image_fetcher.ImageFetchResult;
-import org.chromium.components.image_fetcher.ImageFetcher;
 import org.chromium.components.image_fetcher.ImageFetcher.Params;
+import org.chromium.components.image_fetcher.ImageFetcher;
 import org.chromium.components.image_fetcher.RequestMetadata;
+import org.chromium.net.NetError;
 import org.chromium.ui.test.util.MockitoHelper;
 import org.chromium.url.GURL;
 
@@ -60,17 +57,19 @@ import java.util.concurrent.atomic.AtomicInteger;
 // IconSpecs)} after refactor.
 /** Unit tests for {@link AutofillImageFetcher}. */
 @RunWith(BaseRobolectricTestRunner.class)
-@EnableFeatures(ChromeFeatureList.AUTOFILL_RETRY_IMAGE_FETCH_ON_FAILURE)
 public class AutofillImageFetcherTest {
     private static final GURL TEST_IMAGE_URL = new GURL("https://www.google.com/test-image-url");
     private static final Bitmap TEST_IMAGE = Bitmap.createBitmap(100, 200, Bitmap.Config.ARGB_8888);
     private static final ImageFetchResult TEST_IMAGE_FETCH_RESULT =
             new ImageFetchResult(
                     TEST_IMAGE,
-                    new RequestMetadata("image/jpeg", 200, "test_content_location_header"));
+                    new RequestMetadata(
+                            "image/jpeg", 200, NetError.OK, "test_content_location_header"));
     private static final ImageFetchResult TEST_IMAGE_FETCH_NULL_BITMAP_RESULT =
             new ImageFetchResult(
-                    null, new RequestMetadata("image/jpeg", -1, "null_image_location_header"));
+                    null,
+                    new RequestMetadata(
+                            "image/jpeg", -1, NetError.OK, "null_image_location_header"));
 
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
@@ -106,7 +105,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testPrefetchCardArtImages_validUrl_successfulImageFetch() {
         IconSpecs cardIconSpecsSmall =
                 IconSpecs.create(
@@ -158,7 +156,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testPrefetchCardArtImages_imageInCache_imageNotFetched() {
         IconSpecs cardIconSpecs =
                 IconSpecs.create(
@@ -189,7 +186,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testPrefetchCardArtImages_validUrl_unsuccessfulImageFetch() {
         doAnswer(
                         invocation -> {
@@ -232,7 +228,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testPrefetchCardArtImages_validUrl_unsuccessfulImageFetch_successOnRetry() {
         // Use AtomicInteger to track the number of calls.
         AtomicInteger callCount = new AtomicInteger(0);
@@ -296,47 +291,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
-    @DisableFeatures(ChromeFeatureList.AUTOFILL_RETRY_IMAGE_FETCH_ON_FAILURE)
-    public void testPrefetchCardArtImages_validUrl_unsuccessfulImageFetch_retryDisabled() {
-        doAnswer(
-                        invocation -> {
-                            Callback<ImageFetchResult> callback = invocation.getArgument(1);
-                            callback.onResult(TEST_IMAGE_FETCH_NULL_BITMAP_RESULT);
-                            return null;
-                        })
-                .when(mMockImageFetcher)
-                .fetchImageWithRequestMetadata(any(Params.class), MockitoHelper.anyCallback());
-        // The credit card art specific histogram should not have any logs. The generic histogram
-        // should log failure.
-        HistogramWatcher expectedHistogram =
-                HistogramWatcher.newBuilder()
-                        .expectBooleanRecordTimes(
-                                "Autofill.ImageFetcher.CreditCardArt.Result",
-                                /* value= */ false,
-                                /* times= */ 1)
-                        .expectNoRecords(
-                                "Autofill.ImageFetcher.CreditCardArt.OverallResultOnBrowserStart")
-                        .build();
-
-        mAutofillImageFetcher.prefetchCardArtImages(
-                new GURL[] {TEST_IMAGE_URL}, new int[] {ImageSize.SMALL});
-
-        // Advance the clock to trigger the retry.
-        mShadowLooper.runOneTask();
-
-        // Verify that fetchImage was called only once since retry is disabled.
-        verify(mMockImageFetcher)
-                .fetchImageWithRequestMetadata(any(Params.class), MockitoHelper.anyCallback());
-
-        // Verify the image cache is empty.
-        assertTrue(mAutofillImageFetcher.getCachedImagesForTesting().isEmpty());
-
-        expectedHistogram.assertExpected();
-    }
-
-    @Test
-    @SmallTest
     public void testPrefetchCardArtImages_invalidOrEmptyUrl() {
         GURL invalidUrl = new GURL("invalid-image-url");
         GURL emptyUrl = new GURL("");
@@ -360,7 +314,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testPrefetchCardArtImages_capitalOneStaticImageUrl_notFetched() {
         GURL capitalOneStaticImageUrl = new GURL(AutofillUiUtils.CAPITAL_ONE_ICON_URL);
         // No histogram should be logged since image isn't fetched for Capital One's static card art
@@ -384,7 +337,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testPrefetchPixAccountImages_validUrl_successfulImageFetch() {
         GURL imageCacheKey =
                 AutofillImageFetcherUtils.getPixAccountImageUrlWithParams(TEST_IMAGE_URL);
@@ -417,7 +369,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testPrefetchPixAccountImages_imageInCache_imageNotFetched() {
         GURL imageCacheKey =
                 AutofillImageFetcherUtils.getPixAccountImageUrlWithParams(TEST_IMAGE_URL);
@@ -443,7 +394,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testPrefetchPixAccountImages_validUrl_unsuccessfulImageFetch() {
         doAnswer(
                         invocation -> {
@@ -485,7 +435,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testPrefetchPixAccountImages_validUrl_unsuccessfulImageFetch_successOnRetry() {
         // Use AtomicInteger to track the number of calls.
         AtomicInteger callCount = new AtomicInteger(0);
@@ -542,7 +491,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testPrefetchPixAccountImages_invalidOrEmptyUrl() {
         GURL invalidUrl = new GURL("invalid-image-url");
         GURL emptyUrl = new GURL("");
@@ -566,7 +514,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testGetPixAccountIcon_imageInCache() {
         mAutofillImageFetcher.addImageToCacheForTesting(
                 AutofillImageFetcherUtils.getPixAccountImageUrlWithParams(TEST_IMAGE_URL),
@@ -585,7 +532,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testGetPixAccountIcon_imageNotInCache() {
         Context context = ContextUtils.getApplicationContext();
         Drawable genericBankAccountIcon =
@@ -602,7 +548,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testPrefetchValuableImages_successfulImageFetch() {
         // Image fetcher has a predefined number of image sizes to fetch.
         final int imageNumber = AutofillImageFetcher.VALUABLE_IMAGE_SIZES.length;
@@ -643,7 +588,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testPrefetchValuableImages_unsuccessfulImageFetch() {
         // Image fetcher has a predefined number of image sizes to fetch.
         final int imageNumber = AutofillImageFetcher.VALUABLE_IMAGE_SIZES.length;
@@ -685,7 +629,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testPrefetchValuableImages_invalidOrEmptyUrl() {
         GURL invalidUrl = new GURL("invalid-image-url");
         GURL emptyUrl = new GURL("");
@@ -710,7 +653,6 @@ public class AutofillImageFetcherTest {
     }
 
     @Test
-    @SmallTest
     public void testObserverNotifiedOnImageFetched() {
         mAutofillImageFetcher.addObserver(mMockObserver);
 

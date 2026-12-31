@@ -69,7 +69,6 @@ import org.chromium.chrome.browser.ui.edge_to_edge.EdgeToEdgeController;
 import org.chromium.chrome.browser.ui.edge_to_edge.EdgeToEdgeControllerFactory;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
 import org.chromium.chrome.browser.ui.native_page.TouchEnabledDelegate;
-import org.chromium.chrome.browser.ui.signin.PersonalizedSigninPromoView;
 import org.chromium.chrome.browser.ui.theme.ChromeSemanticColorUtils;
 import org.chromium.chrome.browser.user_education.UserEducationHelper;
 import org.chromium.chrome.browser.xsurface.HybridListRenderer;
@@ -138,7 +137,6 @@ public class FeedSurfaceCoordinator
     // Used when Feed is enabled.
     private final Profile mProfile;
     private @Nullable FeedSurfaceLifecycleManager mFeedSurfaceLifecycleManager;
-    private @Nullable View mSigninPromoView;
     // Feed RecyclerView/xSurface fields.
     private FeedListContentManager mContentManager;
     private final RecyclerView mRecyclerView;
@@ -171,6 +169,7 @@ public class FeedSurfaceCoordinator
     private @Nullable HomepageStateListener mHomepageStateListener;
     private @Nullable ItemDecoration mItemDecoration;
     private @Nullable OnScrollListener mOnScrollListener;
+    private boolean mHasDrawnFrame;
 
     /** Provides the additional capabilities needed for the container view. */
     private class RootView extends FrameLayout {
@@ -181,6 +180,12 @@ public class FeedSurfaceCoordinator
             super(context);
             setFocusable(true);
             setFocusableInTouchMode(true);
+        }
+
+        @Override
+        protected void dispatchDraw(Canvas canvas) {
+            super.dispatchDraw(canvas);
+            mHasDrawnFrame = true;
         }
 
         @Override
@@ -768,6 +773,11 @@ public class FeedSurfaceCoordinator
     }
 
     @Override
+    public boolean hasDrawnFrame() {
+        return mHasDrawnFrame;
+    }
+
+    @Override
     public void reload() {
         manualRefresh();
     }
@@ -943,7 +953,9 @@ public class FeedSurfaceCoordinator
                             (resId) -> {
                                 return AppCompatResources.getDrawable(mActivity, resId);
                             },
-                            gutterPadding);
+                            gutterPadding,
+                            ChromeFeatureList.isEnabled(
+                                    ChromeFeatureList.FEED_CONTAINMENT_CLIP_FIRST_CARD));
             view.addItemDecoration(mItemDecoration);
         }
 
@@ -1078,7 +1090,6 @@ public class FeedSurfaceCoordinator
     private void setHeaders(List<View> headerViews) {
         // Build the list of headers we want, and then replace existing headers.
         List<FeedListContentManager.FeedContent> headerList = new ArrayList<>();
-        boolean hasSigninPromoView = false;
         for (View header : headerViews) {
             // Feed header view in multi does not need padding added.
             int lateralPaddingsPx = getLateralPaddingsPx();
@@ -1090,32 +1101,6 @@ public class FeedSurfaceCoordinator
                 if (!ChromeFeatureList.isEnabled(ChromeFeatureList.FEED_CONTAINMENT)) {
                     mHeaderView.setBackgroundColor(mDefaultBackgroundColor);
                 }
-            } else if (header == mSigninPromoView) {
-                hasSigninPromoView = true;
-                lateralPaddingsPx =
-                        mActivity
-                                .getResources()
-                                .getDimensionPixelSize(
-                                        ChromeFeatureList.isEnabled(
-                                                        ChromeFeatureList.FEED_CONTAINMENT)
-                                                ? R.dimen
-                                                        .feed_containment_signin_promo_lateral_paddings
-                                                : R.dimen.signin_promo_lateral_paddings);
-                ((PersonalizedSigninPromoView) mSigninPromoView)
-                        .setCardBackgroundResource(
-                                ChromeFeatureList.isEnabled(ChromeFeatureList.FEED_CONTAINMENT)
-                                        ? R.drawable.home_surface_background_rounded
-                                        : R.drawable.home_surface_ui_background);
-
-                int topPadding =
-                        mActivity
-                                .getResources()
-                                .getDimensionPixelSize(R.dimen.feed_header_top_padding);
-                mSigninPromoView.setPadding(
-                        mSigninPromoView.getPaddingLeft(),
-                        topPadding,
-                        mSigninPromoView.getPaddingRight(),
-                        mSigninPromoView.getPaddingBottom());
             }
 
             FeedListContentManager.NativeViewContent content =
@@ -1127,13 +1112,12 @@ public class FeedSurfaceCoordinator
             mHeaderCount = headerList.size();
             mMediator.notifyHeadersChanged(mHeaderCount);
         }
-        // The section header is the last header to be added, excluding sign-in promo, save its
-        // index.
-        mHeaderIndex = headerViews.size() - (hasSigninPromoView ? 2 : 1);
+        // The section header is the last header to be added, save its index.
+        mHeaderIndex = headerViews.size() - 1;
     }
 
     /** Update header views in the Feed. */
-    void updateHeaderViews(@Nullable View signinPromoView) {
+    void updateHeaderViews() {
         if (!mMediator.hasStreams()) return;
 
         List<View> headers = new ArrayList<>();
@@ -1143,11 +1127,6 @@ public class FeedSurfaceCoordinator
 
         if (mMediator.isFeedEnabled()) {
             headers.add(mHeaderView);
-
-            if (signinPromoView != null) {
-                mSigninPromoView = signinPromoView;
-                headers.add(signinPromoView);
-            }
         }
 
         setHeaders(headers);

@@ -64,10 +64,21 @@ BASE_FEATURE(kPrerenderCancelOnCrossDocumentRestart,
 
 constexpr base::MemoryConsumerTraits kPrerenderHostRegistryTraits(
     base::MemoryConsumerTraits::EstimatedMemoryUsage::kLarge,
-    base::MemoryConsumerTraits::ReleaseMemoryCost::kRequiresTraversal,
+    // The released memory is mostly the prerendered page's renderer, freed by
+    // the OS when the process exits.
+    // TODO(crbug.com/441951621): When the renderer is shared (e.g.
+    // prerender-until-script reuses the initiator's process), cancelling
+    // doesn't end the process. The renderer tears down the Document instead,
+    // reading memory that may be swapped out, which kNone doesn't account for.
+    // Find a way to always release this memory by ending the process.
+    base::MemoryConsumerTraits::ReleaseMemoryDataAccess::kNone,
     base::MemoryConsumerTraits::InformationRetention::kLossy,
     base::MemoryConsumerTraits::ExecutionType::kAsynchronous,
-    base::MemoryConsumerTraits::IsStateful::kNo);
+    base::MemoryConsumerTraits::IsStateful::kYes);
+
+// The SuppressMemoryListeners experiment showed that reacting to memory
+// pressure is not beneficial on Android.
+constexpr bool kRegisterMemoryConsumer = !BUILDFLAG(IS_ANDROID);
 
 bool IsBackground(Visibility visibility) {
   // PrerenderHostRegistry treats HIDDEN and OCCLUDED as background.
@@ -321,6 +332,8 @@ PreloadingEligibility ToEligibility(PrerenderFinalStatus status) {
       NOTREACHED();
     case PrerenderFinalStatus::kPrerenderHostReused:
     case PrerenderFinalStatus::kFormSubmitWhenPrerendering:
+    case PrerenderFinalStatus::kPrefetchFailedCrossOriginSubframe:
+    case PrerenderFinalStatus::kUnexpectedMainFrameNavigation:
       NOTREACHED();
   }
 
@@ -498,7 +511,8 @@ const base::FeatureParam<bool> kPrerenderScaleEmbedder{
 
 PrerenderHostRegistry::PrerenderHostRegistry(WebContents& web_contents) {
   if (base::FeatureList::IsEnabled(
-          blink::features::kPrerender2MemoryControls)) {
+          blink::features::kPrerender2MemoryControls) &&
+      kRegisterMemoryConsumer) {
     memory_consumer_registration_.emplace(
         "PrerenderHostRegistry", kPrerenderHostRegistryTraits, this,
         base::MemoryConsumerRegistration::CheckUnregister::kDisabled);
@@ -641,8 +655,7 @@ PrerenderHostId PrerenderHostRegistry::CreateAndStartHost(
     }
 
     // Don't prerender under critical memory pressure.
-    if (GetCurrentMemoryLimit() <=
-        base::MemoryLimit::CriticalPressureThreshold()) {
+    if (memory_limit() <= base::MemoryLimit::CriticalPressureThreshold()) {
       builder.RejectAsNotEligible(
           attributes, PrerenderFinalStatus::kMemoryPressureOnTrigger);
       return PrerenderHostId();
@@ -849,11 +862,18 @@ PrerenderHostId PrerenderHostRegistry::CreateAndStartHost(
           }
           break;
         }
-        const PrerenderHostId started_prerender_host_id =
-            StartPrerendering(PrerenderHostId());
-        CHECK(started_prerender_host_id == prerender_host_id ||
-              started_prerender_host_id.is_null());
-        prerender_host_id = started_prerender_host_id;
+        // Note that the started prerender is not necessarily the new one. The
+        // queue can still have other pending requests here, for example, when
+        // the initiator has just become visible and the task to start them
+        // hasn't run yet (see `OnVisibilityChanged()`), or when a request to
+        // start the next prerender was dropped because `StartPrerendering()`
+        // was reentered. In that case, the new one stays pending and its id is
+        // returned below. If the new one failed to start and was cancelled,
+        // the lookup below returns a null id.
+        //
+        // TODO(crbug.com/553069087): Stop dropping reentrant
+        // `StartPrerendering()` requests so that the queue doesn't stall.
+        StartPrerendering(PrerenderHostId());
       }
       break;
     case PreloadingTriggerType::kEmbedder:
@@ -862,6 +882,11 @@ PrerenderHostId PrerenderHostRegistry::CreateAndStartHost(
       // the return value of `StartPrerendering` because the requested prerender
       // might be cancelled due to some restrictions and a null FrameTreeNodeId
       // should be returned in that case.
+      //
+      // TODO(crbug.com/553069087): If `StartPrerendering()` is reentered, it
+      // returns a null id, but the host is left in `prerender_host_by_id_`
+      // without being started or cancelled. Handle it together with the
+      // reentrancy issue above.
       const PrerenderHostId started_prerender_host_id =
           StartPrerendering(prerender_host_id);
       prerender_host_id = started_prerender_host_id;
@@ -930,9 +955,17 @@ PrerenderHostId PrerenderHostRegistry::StartPrerendering(
       }
       PrerenderHost* prerender_host = found->second.get();
 
-      // The initiator WebContents should be alive as it cancels all the
-      // prerendering requests during destruction.
-      CHECK(prerender_host->initiator_web_contents());
+      // For new-tab prerenders, the initiator_web_contents may be null if the
+      // initiator tab was closed while activation was deferred. This can happen
+      // because window.open detaches the prerender from the initiator's
+      // PrerenderHostRegistry, preventing tab close from cancelling the host.
+      if (!prerender_host->initiator_web_contents()) {
+        pending_prerenders_.pop_front();
+        CancelHostInternal(prerender_host->prerender_host_id(),
+                           PrerenderCancellationReason(
+                               PrerenderFinalStatus::kTriggerDestroyed));
+        continue;
+      }
 
       WebContentsImpl* initiator_web_contents = static_cast<WebContentsImpl*>(
           prerender_host->initiator_web_contents().get());
@@ -983,6 +1016,33 @@ PrerenderHostId PrerenderHostRegistry::StartPrerendering(
 
   RecordPrerenderTriggered(prerender_host.initiator_ukm_id());
   return prerender_host.prerender_host_id();
+}
+
+void PrerenderHostRegistry::StartPendingPrerenderingAsync() {
+  // Do nothing if a task has already been scheduled or there is nothing to
+  // start.
+  if (is_start_pending_prerendering_scheduled_ || pending_prerenders_.empty()) {
+    return;
+  }
+  is_start_pending_prerendering_scheduled_ = true;
+
+  // Post a non-nestable task so that the prerender doesn't start in a nested
+  // run loop either, which can also run under an arbitrary callstack.
+  base::SequencedTaskRunner::GetCurrentDefault()->PostNonNestableTask(
+      FROM_HERE,
+      base::BindOnce(&PrerenderHostRegistry::StartPendingPrerendering,
+                     weak_factory_.GetWeakPtr()));
+}
+
+void PrerenderHostRegistry::StartPendingPrerendering() {
+  is_start_pending_prerendering_scheduled_ = false;
+
+  // The state may have changed since the task was posted. For example, another
+  // prerender may have started. `StartPrerendering()` also checks the
+  // visibility of the initiator again.
+  if (running_prerender_host_id_.is_null()) {
+    StartPrerendering(PrerenderHostId());
+  }
 }
 
 std::set<PrerenderHostId> PrerenderHostRegistry::CancelHosts(
@@ -1163,33 +1223,32 @@ PrerenderHostId PrerenderHostRegistry::FindPotentialHostToActivate(
     return PrerenderHostId();
   }
 
-  // Collect hosts that can match the navigation request.
-  std::vector<PrerenderHost*> matchable_hosts;
-  // First, collect hosts that can exactly match or match with the
-  // No-Vary-Search header.
-  for (const auto& [host_id, host] : prerender_host_by_id_) {
-    if (host->IsUrlMatch(navigation_request.GetURL())) {
-      matchable_hosts.push_back(host.get());
+  // Find an available host for the navigation request.
+  PrerenderHost* host = nullptr;
+  // First, find a host that can exactly match or match with the No-Vary-Search
+  // header.
+  for (const auto& [host_id, it_prerender_host] : prerender_host_by_id_) {
+    if (it_prerender_host->IsUrlMatch(navigation_request.GetURL())) {
+      host = it_prerender_host.get();
+      break;
     }
   }
-  // Then, collect hosts that can match with the No-Vary-Search hint.
-  for (const auto& [host_id, host] : prerender_host_by_id_) {
-    if (host->IsNoVarySearchHintUrlMatch(navigation_request.GetURL())) {
-      matchable_hosts.push_back(host.get());
+  // If the host is not found, then find a host that can match with the
+  // No-Vary-Search hint.
+  if (!host) {
+    for (const auto& [host_id, it_prerender_host] : prerender_host_by_id_) {
+      if (it_prerender_host->IsNoVarySearchHintUrlMatch(
+              navigation_request.GetURL())) {
+        host = it_prerender_host.get();
+        break;
+      }
     }
   }
-  RecordPotentialPrerenderProcessReuse(!matchable_hosts.empty(),
+  RecordPotentialPrerenderProcessReuse(host != nullptr,
                                        navigation_request.GetURL());
-  if (matchable_hosts.empty()) {
+  if (!host) {
     return PrerenderHostId();
   }
-  // Use the first match. This prioritizes the exact match or No-Vary-Search
-  // header match than No-Vary-Search hint match.
-  PrerenderHost* host = *matchable_hosts.begin();
-
-  base::UmaHistogramCounts100(
-      "Prerender.Experimental.MatchableHostCountOnActivation",
-      matchable_hosts.size());
   // Cannot activate if prerendering navigation has not started yet.
   if (!host->GetInitialNavigationId().has_value()) {
     CancelHost(host->prerender_host_id(),
@@ -1609,19 +1668,17 @@ PrerenderHostId PrerenderHostRegistry::GetPrerenderHostIdForNavigation(
 
 void PrerenderHostRegistry::DidStartNavigation(
     NavigationHandle* navigation_handle) {
-  // DidStartNavigation is used for monitoring the main frame navigation in a
-  // prerendered page so do nothing for other navigations.
   auto* navigation_request = NavigationRequest::From(navigation_handle);
-  if (!navigation_request->IsInPrerenderedMainFrame() ||
-      navigation_request->IsSameDocument()) {
+  if (navigation_request->IsSameDocument()) {
     return;
   }
 
-  // This navigation is running on the main frame in the prerendered page, so
-  // its FrameTree::Delegate should be PrerenderHost.
-  auto& prerender_host = PrerenderHost::GetFromFrameTreeNode(
+  auto* prerender_host = PrerenderHost::GetFromFrameTreeNodeIfPrerendering(
       *navigation_request->frame_tree_node());
-  prerender_host.DidStartNavigation(navigation_handle);
+  if (!prerender_host) {
+    return;
+  }
+  prerender_host->DidStartNavigation(navigation_handle);
 }
 
 void PrerenderHostRegistry::ReadyToCommitNavigation(
@@ -1717,9 +1774,13 @@ void PrerenderHostRegistry::OnVisibilityChanged(Visibility visibility) {
     timeout_timer_for_embedder_.Stop();
     timeout_timer_for_speculation_rules_.Stop();
 
-    // Start the next prerender if needed.
+    // Start the next prerender if needed. Don't start it synchronously, as
+    // this is called while `WebContents` is notifying the visibility change,
+    // possibly deep inside the code that made the page visible. Starting a
+    // navigation can synchronously run arbitrary code, which may destroy
+    // objects that the caller still uses.
     if (running_prerender_host_id_.is_null()) {
-      StartPrerendering(PrerenderHostId());
+      StartPendingPrerenderingAsync();
     }
   }
 }
@@ -1777,9 +1838,16 @@ bool PrerenderHostRegistry::CanNavigationActivateHost(
   //   `host.initiator_web_contents()` is visible at this point. Thus,
   //   activation is allowed when either of them is visible.
   //
-  // TODO(crbug.com/40249964): Remove the restriction after further
-  // investigation and discussion.
-  CHECK(host.initiator_web_contents());
+  // For new-tab prerenders, the initiator_web_contents may be null if the
+  // initiator tab was closed while activation was deferred. This can happen
+  // because window.open detaches the prerender from the initiator's
+  // PrerenderHostRegistry, preventing tab close from cancelling the host.
+  if (!host.initiator_web_contents()) {
+    CancelHost(host.prerender_host_id(),
+               PrerenderFinalStatus::kTriggerDestroyed);
+    return false;
+  }
+
   if (web_contents()->GetVisibility() == Visibility::HIDDEN &&
       host.initiator_web_contents()->GetVisibility() == Visibility::HIDDEN) {
     CancelHost(host.prerender_host_id(),
@@ -2068,6 +2136,10 @@ int PrerenderHostRegistry::GetScaledLimit(
     PrerenderLimitGroup limit_group) const {
   const int max_limit = GetMaxLimit(limit_group);
 
+  if (!base::FeatureList::IsEnabled(base::kStatefulMemoryPressure)) {
+    return max_limit;
+  }
+
   // Check feature parameters to determine if memory limit scaling is enabled
   // for the specified limit group.
   bool should_scale = false;
@@ -2082,15 +2154,7 @@ int PrerenderHostRegistry::GetScaledLimit(
       should_scale = kPrerenderScaleEmbedder.Get();
       break;
   }
-  return should_scale ? GetCurrentMemoryLimit().Scale(max_limit) : max_limit;
-}
-
-base::MemoryLimit PrerenderHostRegistry::GetCurrentMemoryLimit() const {
-  if (!base::FeatureList::IsEnabled(base::kStatefulMemoryPressure)) {
-    return base::MemoryLimit::Default();
-  }
-
-  return memory_limit();
+  return should_scale ? memory_limit().Scale(max_limit) : max_limit;
 }
 
 void PrerenderHostRegistry::SetTaskRunnerForTesting(

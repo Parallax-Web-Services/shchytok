@@ -8,10 +8,12 @@
 #include <oleauto.h>
 #include <security.h>
 #include <shlobj.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <taskschd.h>
+#include <wchar.h>
 #include <wrl/client.h>
 
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -1417,11 +1419,11 @@ class TaskSchedulerV2 final : public TaskScheduler {
 
 TaskScheduler::TaskInfo::TaskInfo() = default;
 TaskScheduler::TaskInfo::TaskInfo(const TaskScheduler::TaskInfo&) = default;
-TaskScheduler::TaskInfo::TaskInfo(TaskScheduler::TaskInfo&&) = default;
+TaskScheduler::TaskInfo::TaskInfo(TaskScheduler::TaskInfo&&) noexcept = default;
 TaskScheduler::TaskInfo& TaskScheduler::TaskInfo::operator=(
     const TaskScheduler::TaskInfo&) = default;
 TaskScheduler::TaskInfo& TaskScheduler::TaskInfo::operator=(
-    TaskScheduler::TaskInfo&&) = default;
+    TaskScheduler::TaskInfo&&) noexcept = default;
 TaskScheduler::TaskInfo::~TaskInfo() = default;
 
 // static.

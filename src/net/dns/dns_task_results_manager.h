@@ -7,11 +7,11 @@
 
 #include <map>
 #include <memory>
-#include <set>
 #include <string>
 #include <variant>
 #include <vector>
 
+#include "base/containers/flat_set.h"
 #include "base/memory/raw_ptr.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
@@ -25,6 +25,21 @@
 #include "url/scheme_host_port.h"
 
 namespace net {
+
+// Presence of address hints in HTTPS records.
+//
+// These values are persisted to logs. Entries should not be renumbered and
+// numeric values should never be reused.
+//
+// LINT.IfChange(HttpsRecordAddressHintsPresence)
+enum class HttpsRecordAddressHintsPresence {
+  kNoHints = 0,
+  kIPv4Only = 1,
+  kIPv6Only = 2,
+  kBoth = 3,
+  kMaxValue = kBoth,
+};
+// LINT.ThenChange(//tools/metrics/histograms/metadata/net/enums.xml:DNS.HttpsRecordAddressHintsPresence)
 
 // Creates and updates intermediate service endpoints while resolving a host.
 // This class is designed to have a 1:1 relationship with a HostResolverDnsTask
@@ -69,13 +84,18 @@ class NET_EXPORT_PRIVATE DnsTaskResultsManager {
   void ProcessDnsTransactionResults(DnsQueryType query_type,
                                     HostResolverDnsTask::ResultRefs results);
 
+  // Called when the entire DnsTask completes. If HTTPS completed as the final
+  // transaction, records address hints metrics. Also stops the resolution delay
+  // timer if still running.
+  void ProcessDnsTaskComplete(const HostResolverDnsTask::Results& results);
+
   // Returns the current service endpoints. The results could change over time.
   // Use the delegate's OnServiceEndpointsUpdated() to watch for updates.
   const std::vector<ServiceEndpoint>& GetCurrentEndpoints() const;
 
   // Returns all DNS record aliases, found as a result of A, AAAA, and HTTPS
   // queries. The results could change over time.
-  const std::set<std::string>& GetAliases() const;
+  const base::flat_set<std::string>& GetAliases() const;
 
   // True when a HTTP response is received. When true, call sites can start
   // cryptographic handshakes since Chrome doesn't support HTTPS follow-up
@@ -115,6 +135,12 @@ class NET_EXPORT_PRIVATE DnsTaskResultsManager {
 
   void RecordResolutionDelayResult(bool timedout);
 
+  // Records address hints UMA (presence and whether address queries were
+  // outstanding) for the HTTPS transaction results.
+  void RecordAddressHintsMetrics(
+      const HostResolverInternalMetadataResult::AddressHintsMap& address_hints,
+      bool is_terminal_transaction);
+
   const raw_ptr<Delegate> delegate_;
   const HostResolver::Host host_;
   const DnsQueryTypeSet query_types_;
@@ -132,7 +158,7 @@ class NET_EXPORT_PRIVATE DnsTaskResultsManager {
   // results).
   bool aaaa_response_received_ = false;
 
-  std::set<std::string> aliases_;
+  base::flat_set<std::string> aliases_;
 
   std::map</*domain_name=*/std::string, std::unique_ptr<PerDomainResult>>
       per_domain_results_;

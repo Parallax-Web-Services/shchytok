@@ -4904,7 +4904,7 @@ void
 xsltParseTemplateContent(xsltStylesheetPtr style, xmlNodePtr templ) {
     xmlNodePtr cur, delete;
 
-    if ((style == NULL) || (templ == NULL) ||
+    if ((style == NULL) || (style->nopreproc) || (templ == NULL) ||
         (templ->type == XML_NAMESPACE_DECL)) return;
 
     /*
@@ -5034,10 +5034,6 @@ xsltParseTemplateContent(xsltStylesheetPtr style, xmlNodePtr templ) {
 	     * This is an element which will be output as part of the
 	     * template exectution, precompile AVT if found.
 	     */
-	    if ((cur->ns == NULL) && (style->defaultAlias != NULL)) {
-		cur->ns = xmlSearchNsByHref(cur->doc, cur,
-			style->defaultAlias);
-	    }
 	    if (cur->properties != NULL) {
 	        xmlAttrPtr attr = cur->properties;
 
@@ -5300,7 +5296,8 @@ xsltParseXSLTTemplate(xsltCompilerCtxtPtr cctxt, xmlNodePtr templNode) {
     prop = xmlGetNsProp(templNode, (const xmlChar *)"priority", NULL);
     if (prop != NULL) {
 	priority = xmlXPathStringEvalNumber(prop);
-	templ->priority = (float) priority;
+	if (!xmlXPathIsNaN(priority))
+	    templ->priority = (float) priority;
 	xmlFree(prop);
 	prop = NULL;
     }
@@ -5462,7 +5459,8 @@ xsltParseStylesheetTemplate(xsltStylesheetPtr style, xmlNodePtr template) {
     prop = xmlGetNsProp(template, (const xmlChar *)"priority", NULL);
     if (prop != NULL) {
 	priority = xmlXPathStringEvalNumber(prop);
-	ret->priority = (float) priority;
+	if (!xmlXPathIsNaN(priority))
+	    ret->priority = (float) priority;
 	xmlFree(prop);
     }
 
@@ -6983,7 +6981,8 @@ xsltLoadStylesheetPI(xmlDocPtr doc) {
 		ID = xmlGetID(doc, (const xmlChar *) &(URI->fragment[1]));
 	    else
 		ID = xmlGetID(doc, (const xmlChar *) URI->fragment);
-	    if (ID == NULL) {
+	    if ((ID == NULL) || (ID->parent == NULL) ||
+		(ID->parent->type != XML_ELEMENT_NODE)) {
 		xsltTransformError(NULL, NULL, child,
 		    "xml-stylesheet : no ID %s found\n", URI->fragment);
 	    } else {
@@ -7028,9 +7027,12 @@ xsltLoadStylesheetPI(xmlDocPtr doc) {
 		    * Add all namespaces in scope of embedded stylesheet to
 		    * root element of newly created stylesheet document
 		    */
-		    while ((subtree = subtree->parent) != (xmlNodePtr)doc) {
-			for (ns = subtree->ns; ns; ns = ns->next) {
-			    xmlNewNs(newtree,  ns->href, ns->prefix);
+		    while (((subtree = subtree->parent) != NULL) &&
+			   (subtree != (xmlNodePtr)doc)) {
+			if (subtree->type == XML_ELEMENT_NODE) {
+			    for (ns = subtree->ns; ns; ns = ns->next) {
+				xmlNewNs(newtree,  ns->href, ns->prefix);
+			    }
 			}
 		    }
 

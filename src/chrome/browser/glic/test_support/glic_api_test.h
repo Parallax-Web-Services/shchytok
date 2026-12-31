@@ -17,7 +17,9 @@
 #include "chrome/browser/actor/actor_test_util.h"
 #include "chrome/browser/glic/host/host.h"
 #include "chrome/browser/glic/public/features.h"
+#include "chrome/browser/glic/public/glic_provider_latch.h"
 #include "chrome/browser/glic/test_support/glic_browser_test.h"
+#include "chrome/browser/profiles/profile.h"
 #include "chrome/common/chrome_switches.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/render_frame_host.h"
@@ -199,7 +201,6 @@ class GlicApiBrowserTestMixin : public T {
   explicit GlicApiBrowserTestMixin(GlicTestJsPath js_source_path,
                                    Args&&... args)
       : Base(std::forward<Args>(args)...) {
-    Base::SetUseHttpsForGlicUrl(true);
     Base::AddMockGlicQueryParam(
         "test",
         ::testing::UnitTest::GetInstance()->current_test_info()->name());
@@ -210,27 +211,14 @@ class GlicApiBrowserTestMixin : public T {
     Base::AddMockGlicQueryParam("testsrc", js_source_path.value);
 
     Base::embedded_test_server()->RegisterRequestHandler(
-        base::BindRepeating(&GlicApiBrowserTestMixin::SorryHtmlRequestHandler,
-                            base::Unretained(this)));
+        base::BindRepeating(&GlicApiBrowserTestMixin::SorryHtmlRequestHandler));
     Base::embedded_test_server()->RegisterRequestHandler(
-        base::BindRepeating(&GlicApiBrowserTestMixin::FakeRpcRequestHandler,
-                            base::Unretained(this)));
-
-    Base::embedded_test_server()->RegisterRequestMonitor(base::BindRepeating(
-        &GlicApiBrowserTestMixin::OnEmbeddedTestServerHttpRequest,
-        base::Unretained(this)));
+        base::BindRepeating(&GlicApiBrowserTestMixin::FakeRpcRequestHandler));
 
     Base::embedded_https_test_server().RegisterRequestHandler(
-        base::BindRepeating(&GlicApiBrowserTestMixin::SorryHtmlRequestHandler,
-                            base::Unretained(this)));
+        base::BindRepeating(&GlicApiBrowserTestMixin::SorryHtmlRequestHandler));
     Base::embedded_https_test_server().RegisterRequestHandler(
-        base::BindRepeating(&GlicApiBrowserTestMixin::FakeRpcRequestHandler,
-                            base::Unretained(this)));
-
-    Base::embedded_https_test_server().RegisterRequestMonitor(
-        base::BindRepeating(
-            &GlicApiBrowserTestMixin::OnEmbeddedTestServerHttpRequest,
-            base::Unretained(this)));
+        base::BindRepeating(&GlicApiBrowserTestMixin::FakeRpcRequestHandler));
 
     features_.InitWithFeaturesAndParameters(
         /*enabled_features=*/
@@ -316,6 +304,11 @@ class GlicApiBrowserTestMixin : public T {
           "embeddedHttpsTestServerUrl",
           Base::embedded_https_test_server().GetURL("example.com", "/").spec());
     }
+    Profile* profile =
+        Profile::FromBrowserContext(glic_guest_frame->GetBrowserContext());
+    init_dict.Set("isGeic",
+                  profile && GlicProviderLatch::GetProvider(*profile) ==
+                                 GlicProvider::kGeminiEnterprise);
     std::string test_init_data = base::WriteJson(init_dict).value_or("");
     // Store `frame_id` early to avoid evaluation-order use-after-free if
     // `EvalJs` yields and the frame is destroyed.
@@ -359,7 +352,11 @@ class GlicApiBrowserTestMixin : public T {
       GlicInstanceImpl* instance = nullptr) {
     auto end_time = base::TimeTicks::Now() + base::Seconds(30);
     auto next_message_time = base::TimeTicks::Now() + base::Seconds(2);
-    auto sleep_time = base::Milliseconds(200);
+    // Poll frequently at first: the guest typically becomes ready within ~1 s
+    // of the panel opening, and any sleep that overshoots that moment is paid
+    // by every Glic API test. Grow slowly (1.25x) up to 2 s so slow bots that
+    // take many seconds to load are not flooded with EvalJs checks.
+    auto sleep_time = base::Milliseconds(25);
     content::RenderFrameHost* frame = nullptr;
     content::RenderFrameHost* last_frame = nullptr;
     while (base::TimeTicks::Now() < end_time) {
@@ -400,7 +397,7 @@ class GlicApiBrowserTestMixin : public T {
         next_message_time = base::TimeTicks::Now() + base::Seconds(2);
       }
       sleepWithRunLoop(sleep_time);
-      sleep_time = std::min(base::Seconds(2), 2 * sleep_time);
+      sleep_time = std::min(base::Seconds(2), sleep_time * 1.25);
     }
     return base::unexpected(base::StrCat(
         {"Timed out waiting for guest frame. Guest frame: ",
@@ -417,8 +414,8 @@ class GlicApiBrowserTestMixin : public T {
   const std::optional<base::Value>& step_data() const { return step_data_; }
 
   // Fake handler that returns a "Sorry!" page.
-  std::unique_ptr<net::test_server::HttpResponse> SorryHtmlRequestHandler(
-      const net::test_server::HttpRequest& request) {
+  static std::unique_ptr<net::test_server::HttpResponse>
+  SorryHtmlRequestHandler(const net::test_server::HttpRequest& request) {
     if (request.method != net::test_server::METHOD_GET ||
         request.relative_url != "/glic/browser_tests/sorry.html") {
       return nullptr;
@@ -432,7 +429,7 @@ class GlicApiBrowserTestMixin : public T {
 
   // Fake RPC endpoint that sometimes produces a CORS response.
   // It does not respond to allow preflights, though.
-  std::unique_ptr<net::test_server::HttpResponse> FakeRpcRequestHandler(
+  static std::unique_ptr<net::test_server::HttpResponse> FakeRpcRequestHandler(
       const net::test_server::HttpRequest& request) {
     if (request.method != net::test_server::METHOD_GET ||
         !base::StartsWith(request.relative_url, "/fake-rpc")) {
@@ -449,11 +446,6 @@ class GlicApiBrowserTestMixin : public T {
   }
 
  private:
-  void OnEmbeddedTestServerHttpRequest(
-      const net::test_server::HttpRequest& request) {
-    VLOG(1) << "EmbeddedTestServerHttpRequest: " << request.relative_url;
-    embedded_test_server_requests_.push_back(request);
-  }
   void ProcessTestResult(content::GlobalRenderFrameHostId frame_id,
                          const ExecuteTestOptions& options,
                          const content::EvalJsResult& result_in) {
@@ -465,7 +457,7 @@ class GlicApiBrowserTestMixin : public T {
         return;
       }
 
-      ASSERT_TRUE(result.is_ok());
+      ASSERT_TRUE(result.is_ok()) << result;
       if (result.is_dict()) {
         content::EvalJsResult result_copy = result;
         const base::DictValue& dict = result_copy.ExtractDict();
@@ -644,9 +636,6 @@ class GlicApiBrowserTestMixin : public T {
   base::test::ScopedFeatureList features_;
   std::set<content::GlobalRenderFrameHostId> next_step_required_;
   std::optional<base::Value> step_data_;
-
- protected:
-  std::vector<net::test_server::HttpRequest> embedded_test_server_requests_;
 };
 
 using GlicApiBrowserTest = GlicApiBrowserTestMixin<GlicBrowserTest>;

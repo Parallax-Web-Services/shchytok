@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <algorithm>
 #include <array>
 #include <string>
 
@@ -174,7 +175,14 @@ bool IsBufferDataEqual(const mojo_base::BigBuffer& a,
   return base::span(a) == base::span(b);
 }
 
-TEST_F(WebNNTensorImplBackendTest, CreateTensorImplTest) {
+// TODO(crbug.com/595273372): Re-enable once COM/WinRT MTA teardown race on
+// Windows 11 24H2+ (WinAppRuntime / WinML EP rollout) is fixed.
+#if BUILDFLAG(IS_WIN)
+#define MAYBE_CreateTensorImplTest DISABLED_CreateTensorImplTest
+#else
+#define MAYBE_CreateTensorImplTest CreateTensorImplTest
+#endif
+TEST_F(WebNNTensorImplBackendTest, MAYBE_CreateTensorImplTest) {
   BadMessageTestHelper bad_message_helper;
 
   mojo::Remote<mojom::WebNNContext> webnn_context_remote;
@@ -202,9 +210,77 @@ TEST_F(WebNNTensorImplBackendTest, CreateTensorImplTest) {
   EXPECT_FALSE(bad_message_helper.GetLastBadMessage().has_value());
 }
 
+// A freshly created tensor must read back as zeros, so a renderer cannot
+// observe whatever the allocation previously held. Reading a tensor requires
+// read usage, which keeps it in mappable memory, so this covers clearing a
+// mapped tensor. `NewGraphInputTensorIsZeroInitialized` covers the tensors
+// that may be placed in device-only memory.
+// TODO(crbug.com/595273372): Re-enable once COM/WinRT MTA teardown race on
+// Windows 11 24H2+ (WinAppRuntime / WinML EP rollout) is fixed.
+#if BUILDFLAG(IS_WIN)
+#define MAYBE_NewTensorIsZeroInitializedTest \
+  DISABLED_NewTensorIsZeroInitializedTest
+#else
+#define MAYBE_NewTensorIsZeroInitializedTest NewTensorIsZeroInitializedTest
+#endif
+TEST_F(WebNNTensorImplBackendTest, MAYBE_NewTensorIsZeroInitializedTest) {
+  BadMessageTestHelper bad_message_helper;
+
+  mojo::Remote<mojom::WebNNContext> webnn_context_remote;
+  base::expected<CreateContextSuccess, webnn::mojom::Error::Code>
+      context_result = CreateWebNNContext();
+  if (!context_result.has_value() &&
+      context_result.error() == mojom::Error::Code::kNotSupportedError) {
+    GTEST_SKIP() << "WebNN not supported on this platform.";
+  } else {
+    webnn_context_remote =
+        std::move(context_result.value().webnn_context_remote);
+  }
+
+  ASSERT_TRUE(webnn_context_remote.is_bound());
+
+  for (uint32_t size : {uint32_t{1}, uint32_t{4 * 1024 * 1024},
+                        uint32_t{9 * 1024 * 1024 + 7}}) {
+    SCOPED_TRACE(size);
+
+    base::expected<CreateTensorSuccess, webnn::mojom::Error::Code>
+        tensor_result = CreateWebNNTensor(
+            webnn_context_remote,
+            mojom::TensorInfo::New(
+                OperandDescriptor::UnsafeCreateForTesting(
+                    OperandDataType::kUint8, std::array<uint32_t, 1>{size}),
+                MLTensorUsage{MLTensorUsageFlags::kRead}));
+    ASSERT_TRUE(tensor_result.has_value());
+
+    mojo::AssociatedRemote<mojom::WebNNTensor> webnn_tensor_remote =
+        std::move(tensor_result.value().webnn_tensor_remote);
+    ASSERT_TRUE(webnn_tensor_remote.is_bound());
+
+    base::test::TestFuture<mojom::ReadTensorResultPtr> future;
+    webnn_tensor_remote->ReadTensor(future.GetCallback());
+    mojom::ReadTensorResultPtr result = future.Take();
+    ASSERT_FALSE(result->is_error());
+
+    const mojo_base::BigBuffer buffer = std::move(result->get_buffer());
+    ASSERT_EQ(buffer.size(), size);
+    EXPECT_TRUE(std::ranges::all_of(base::span(buffer),
+                                    [](uint8_t byte) { return byte == 0; }));
+  }
+
+  webnn_context_remote.FlushForTesting();
+  EXPECT_FALSE(bad_message_helper.GetLastBadMessage().has_value());
+}
+
 // Creating two or more WebNNTensor(s) with separate tokens should always
 // succeed.
-TEST_F(WebNNTensorImplBackendTest, CreateTensorImplManyTest) {
+// TODO(crbug.com/595273372): Re-enable once COM/WinRT MTA teardown race on
+// Windows 11 24H2+ (WinAppRuntime / WinML EP rollout) is fixed.
+#if BUILDFLAG(IS_WIN)
+#define MAYBE_CreateTensorImplManyTest DISABLED_CreateTensorImplManyTest
+#else
+#define MAYBE_CreateTensorImplManyTest CreateTensorImplManyTest
+#endif
+TEST_F(WebNNTensorImplBackendTest, MAYBE_CreateTensorImplManyTest) {
   BadMessageTestHelper bad_message_helper;
 
   mojo::Remote<mojom::WebNNContext> webnn_context_remote;
@@ -234,7 +310,14 @@ TEST_F(WebNNTensorImplBackendTest, CreateTensorImplManyTest) {
 }
 
 // Test creating a WebNNTensor larger than tensor byte length limit.
-TEST_F(WebNNTensorImplBackendTest, CreateTooLargeTensorTest) {
+// TODO(crbug.com/595273372): Re-enable once COM/WinRT MTA teardown race on
+// Windows 11 24H2+ (WinAppRuntime / WinML EP rollout) is fixed.
+#if BUILDFLAG(IS_WIN)
+#define MAYBE_CreateTooLargeTensorTest DISABLED_CreateTooLargeTensorTest
+#else
+#define MAYBE_CreateTooLargeTensorTest CreateTooLargeTensorTest
+#endif
+TEST_F(WebNNTensorImplBackendTest, MAYBE_CreateTooLargeTensorTest) {
 // Use a large shape that the element count is within int32_t, and
 // byte size within size_t but exceed tensor byte length limits.
 #if defined(ARCH_CPU_64_BITS)
@@ -274,7 +357,14 @@ TEST_F(WebNNTensorImplBackendTest, CreateTooLargeTensorTest) {
 
 // TODO(https://crbug.com/40278771): Test the tensor gets destroyed.
 
-TEST_F(WebNNTensorImplBackendTest, WriteTensorImplTest) {
+// TODO(crbug.com/595273372): Re-enable once COM/WinRT MTA teardown race on
+// Windows 11 24H2+ (WinAppRuntime / WinML EP rollout) is fixed.
+#if BUILDFLAG(IS_WIN)
+#define MAYBE_WriteTensorImplTest DISABLED_WriteTensorImplTest
+#else
+#define MAYBE_WriteTensorImplTest WriteTensorImplTest
+#endif
+TEST_F(WebNNTensorImplBackendTest, MAYBE_WriteTensorImplTest) {
   BadMessageTestHelper bad_message_helper;
 
   mojo::Remote<mojom::WebNNContext> webnn_context_remote;
@@ -318,7 +408,14 @@ TEST_F(WebNNTensorImplBackendTest, WriteTensorImplTest) {
 }
 
 // Test writing to a WebNNTensor smaller than the data being written fails.
-TEST_F(WebNNTensorImplBackendTest, WriteTensorImplTooLargeTest) {
+// TODO(crbug.com/595273372): Re-enable once COM/WinRT MTA teardown race on
+// Windows 11 24H2+ (WinAppRuntime / WinML EP rollout) is fixed.
+#if BUILDFLAG(IS_WIN)
+#define MAYBE_WriteTensorImplTooLargeTest DISABLED_WriteTensorImplTooLargeTest
+#else
+#define MAYBE_WriteTensorImplTooLargeTest WriteTensorImplTooLargeTest
+#endif
+TEST_F(WebNNTensorImplBackendTest, MAYBE_WriteTensorImplTooLargeTest) {
   BadMessageTestHelper bad_message_helper;
 
   mojo::Remote<mojom::WebNNContext> webnn_context_remote;
@@ -355,7 +452,14 @@ TEST_F(WebNNTensorImplBackendTest, WriteTensorImplTooLargeTest) {
 
 // Creating two or more WebNNContexts(s) with separate tokens should always
 // succeed.
-TEST_F(WebNNTensorImplBackendTest, CreateContextImplManyTest) {
+// TODO(crbug.com/595273372): Re-enable once COM/WinRT MTA teardown race on
+// Windows 11 24H2+ (WinAppRuntime / WinML EP rollout) is fixed.
+#if BUILDFLAG(IS_WIN)
+#define MAYBE_CreateContextImplManyTest DISABLED_CreateContextImplManyTest
+#else
+#define MAYBE_CreateContextImplManyTest CreateContextImplManyTest
+#endif
+TEST_F(WebNNTensorImplBackendTest, MAYBE_CreateContextImplManyTest) {
   BadMessageTestHelper bad_message_helper;
 
   mojo::Remote<mojom::WebNNContext> webnn_context_remote_1;
@@ -390,8 +494,18 @@ TEST_F(WebNNTensorImplBackendTest, CreateContextImplManyTest) {
 
 // Test that ExportTensor() is rejected when SyncPointGraphValidation is
 // disabled.
-TEST_F(WebNNTensorImplBackendTest,
-       ExportTensorAsyncRejectedWhenSyncPointGraphValidationDisabled) {
+// TODO(crbug.com/595273593): Re-enable once COM/WinRT MTA teardown race on
+// Windows 11 24H2+ (WinAppRuntime / WinML EP rollout) is fixed.
+#if BUILDFLAG(IS_WIN)
+#define MAYBE_ExportTensorAsyncRejectedWhenSyncPointGraphValidationDisabled \
+  DISABLED_ExportTensorAsyncRejectedWhenSyncPointGraphValidationDisabled
+#else
+#define MAYBE_ExportTensorAsyncRejectedWhenSyncPointGraphValidationDisabled \
+  ExportTensorAsyncRejectedWhenSyncPointGraphValidationDisabled
+#endif
+TEST_F(
+    WebNNTensorImplBackendTest,
+    MAYBE_ExportTensorAsyncRejectedWhenSyncPointGraphValidationDisabled) {
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitAndDisableFeature(
       features::kSyncPointGraphValidation);

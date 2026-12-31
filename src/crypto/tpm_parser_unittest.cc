@@ -4,6 +4,8 @@
 
 #include "crypto/tpm_parser.h"
 
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -14,6 +16,7 @@
 #include "base/containers/span_writer.h"
 #include "base/containers/to_vector.h"
 #include "base/test/gmock_expected_support.h"
+#include "base/test/gtest_util.h"
 #include "base/types/expected.h"
 #include "crypto/ecdsa_utils.h"
 #include "crypto/hash.h"
@@ -91,6 +94,30 @@ std::vector<uint8_t> BuildTpmEcdsaSignature(TpmAlgHash hash_alg,
   return tpm_sig;
 }
 
+std::vector<uint8_t> BuildFakeCreatePrimaryResponse(
+    uint32_t object_handle,
+    TpmSt tag = TPM_ST_SESSIONS,
+    uint32_t response_code = 0) {
+  uint32_t resp_size = 10;
+  if (response_code == 0) {
+    resp_size += 4 + 4;  // objectHandle + parameterSize
+  }
+
+  std::vector<uint8_t> resp(resp_size);
+  base::SpanWriter<uint8_t> writer(resp);
+  writer.WriteEnumBigEndian(response_code == 0 ? tag : TPM_ST_NO_SESSIONS);
+  writer.WriteU32BigEndian(resp_size);
+  writer.WriteU32BigEndian(response_code);
+
+  if (response_code == 0) {
+    writer.WriteU32BigEndian(object_handle);
+    // The remaining parameters are not read by the parser.
+    writer.WriteU32BigEndian(0);
+  }
+
+  CHECK_EQ(writer.remaining(), 0u);
+  return resp;
+}
 
 std::vector<uint8_t> BuildFakeFlushContextResponse(uint32_t response_code = 0) {
   uint32_t resp_size = 10;
@@ -610,6 +637,7 @@ TEST(TpmCppParserTest, ParseTpmSignature_MalformedBlob) {
 
 TEST(TpmCppParserTest, TpmCommandStringify) {
   EXPECT_EQ(absl::StrFormat("%v", TpmCommand::kCreate), "Create");
+  EXPECT_EQ(absl::StrFormat("%v", TpmCommand::kCreatePrimary), "CreatePrimary");
   EXPECT_EQ(absl::StrFormat("%v", TpmCommand::kFlushContext), "FlushContext");
   EXPECT_EQ(absl::StrFormat("%v", TpmCommand::kHash), "Hash");
   EXPECT_EQ(absl::StrFormat("%v", TpmCommand::kHashSequenceStart),
@@ -623,6 +651,7 @@ TEST(TpmCppParserTest, TpmCommandStringify) {
 
 TEST(TpmCppParserTest, ResponseStructCommandConstants) {
   static_assert(CreateResponse::kCommand == TpmCommand::kCreate);
+  static_assert(CreatePrimaryResponse::kCommand == TpmCommand::kCreatePrimary);
   static_assert(FlushContextResponse::kCommand == TpmCommand::kFlushContext);
   static_assert(HashResponse::kCommand == TpmCommand::kHash);
   static_assert(HashSequenceStartResponse::kCommand ==
@@ -773,72 +802,38 @@ TEST(TpmCppParserTest, ParseSequenceCompleteResponse_TpmError) {
       ErrorIs(TpmParseError(TpmParseError::Type::kTpmErrorResponse, 0x100)));
 }
 
-TEST(TpmCppParserTest, BuildCreateAikCommand_SupportedAlgorithms) {
-  constexpr uint32_t kParentHandle = 0x81000001;
+TEST(TpmCppParserTest, BuildCreateEcdsaAikCommand) {
+  constexpr uint32_t kParentHandle = 0x81000009;
+  constexpr struct {
+    hash::HashKind hash;
+    TpmAlgHash tpm_alg;
+  } kCases[] = {
+      {hash::kSha256, TPM_ALG_SHA256},
+      {hash::kSha384, TPM_ALG_SHA384},
+      {hash::kSha512, TPM_ALG_SHA512},
+  };
 
-  // RSA PKCS1
-  EXPECT_TRUE(BuildCreateAikCommand(kParentHandle,
-                                    sign::SignatureKind::RSA_PKCS1_SHA256));
-  EXPECT_TRUE(BuildCreateAikCommand(kParentHandle,
-                                    sign::SignatureKind::RSA_PKCS1_SHA384));
-  EXPECT_TRUE(BuildCreateAikCommand(kParentHandle,
-                                    sign::SignatureKind::RSA_PKCS1_SHA512));
+  for (const auto& test_case : kCases) {
+    SCOPED_TRACE(test_case.hash);
+    std::vector<uint8_t> cmd =
+        BuildCreateEcdsaAikCommand(kParentHandle, test_case.hash);
+    EXPECT_EQ(cmd.size(), 65u);
 
-  // RSA PSS
-  EXPECT_TRUE(BuildCreateAikCommand(kParentHandle,
-                                    sign::SignatureKind::RSA_PSS_SHA256));
-  EXPECT_TRUE(BuildCreateAikCommand(kParentHandle,
-                                    sign::SignatureKind::RSA_PSS_SHA384));
-  EXPECT_TRUE(BuildCreateAikCommand(kParentHandle,
-                                    sign::SignatureKind::RSA_PSS_SHA512));
+    base::SpanReader<const uint8_t> reader(cmd);
+    EXPECT_EQ(reader.ReadEnumBigEndian<TpmSt>(), TPM_ST_SESSIONS);
+    EXPECT_EQ(reader.ReadU32BigEndian(), 65u);
+    EXPECT_EQ(reader.ReadEnumBigEndian<TpmCc>(), TPM_CC_CREATE);
+    EXPECT_EQ(reader.ReadU32BigEndian(), kParentHandle);
 
-  // ECDSA
-  EXPECT_TRUE(
-      BuildCreateAikCommand(kParentHandle, sign::SignatureKind::ECDSA_SHA256));
-  EXPECT_TRUE(
-      BuildCreateAikCommand(kParentHandle, sign::SignatureKind::ECDSA_SHA384));
-  EXPECT_TRUE(
-      BuildCreateAikCommand(kParentHandle, sign::SignatureKind::ECDSA_SHA512));
-
-  // Check command structure for an ECC command
-  ASSERT_OK_AND_ASSIGN(
-      std::vector<uint8_t> ecc_cmd,
-      BuildCreateAikCommand(0x81000009u, sign::SignatureKind::ECDSA_SHA256));
-  EXPECT_EQ(ecc_cmd.size(), 65u);
-
-  base::SpanReader<const uint8_t> ecc_reader(ecc_cmd);
-  EXPECT_EQ(ecc_reader.ReadEnumBigEndian<TpmSt>(), TPM_ST_SESSIONS);
-  EXPECT_EQ(ecc_reader.ReadU32BigEndian(), 65u);
-  EXPECT_EQ(ecc_reader.ReadEnumBigEndian<TpmCc>(), TPM_CC_CREATE);
-  EXPECT_EQ(ecc_reader.ReadU32BigEndian(), 0x81000009u);
-
-  // Check command structure for an RSA command
-  ASSERT_OK_AND_ASSIGN(std::vector<uint8_t> rsa_cmd,
-                       BuildCreateAikCommand(
-                           0x81000001u, sign::SignatureKind::RSA_PKCS1_SHA256));
-  EXPECT_EQ(rsa_cmd.size(), 65u);
-
-  base::SpanReader<const uint8_t> rsa_reader(rsa_cmd);
-  EXPECT_EQ(rsa_reader.ReadEnumBigEndian<TpmSt>(), TPM_ST_SESSIONS);
-  EXPECT_EQ(rsa_reader.ReadU32BigEndian(), 65u);
-  EXPECT_EQ(rsa_reader.ReadEnumBigEndian<TpmCc>(), TPM_CC_CREATE);
-  EXPECT_EQ(rsa_reader.ReadU32BigEndian(), 0x81000001u);
+    // Skip the auth session (13 bytes), inSensitive (6) and the size and type
+    // of inPublic (4) to reach its nameAlg.
+    ASSERT_TRUE(reader.Skip(23u));
+    EXPECT_EQ(reader.ReadEnumBigEndian<TpmAlgHash>(), test_case.tpm_alg);
+  }
 }
 
-TEST(TpmCppParserTest, BuildCreateAikCommand_UnsupportedAlgorithms) {
-  constexpr uint32_t kParentHandle = 0x81000001;
-  EXPECT_FALSE(BuildCreateAikCommand(kParentHandle,
-                                     sign::SignatureKind::RSA_PKCS1_SHA1));
-  EXPECT_FALSE(
-      BuildCreateAikCommand(kParentHandle, sign::SignatureKind::ECDSA_SHA1));
-  EXPECT_FALSE(
-      BuildCreateAikCommand(kParentHandle, sign::SignatureKind::ED25519));
-  EXPECT_FALSE(
-      BuildCreateAikCommand(kParentHandle, sign::SignatureKind::MLDSA_44));
-  EXPECT_FALSE(
-      BuildCreateAikCommand(kParentHandle, sign::SignatureKind::MLDSA_65));
-  EXPECT_FALSE(
-      BuildCreateAikCommand(kParentHandle, sign::SignatureKind::MLDSA_87));
+TEST(TpmCppParserTest, BuildCreateEcdsaAikCommandSha1Death) {
+  EXPECT_CHECK_DEATH(BuildCreateEcdsaAikCommand(0x81000009, hash::kSha1));
 }
 
 TEST(TpmCppParserTest, ParseCreateResponse_Success) {
@@ -907,5 +902,97 @@ TEST(TpmCppParserTest, ParseCreateResponse_TpmError) {
       ParseCreateResponse(resp),
       ErrorIs(TpmParseError(TpmParseError::Type::kTpmErrorResponse, 0x100)));
 }
+
+TEST(TpmCppParserTest, BuildCreatePrimaryEccSrkCommand) {
+  std::vector<uint8_t> cmd = BuildCreatePrimaryEccSrkCommand();
+  EXPECT_EQ(cmd.size(), 67u);
+
+  base::SpanReader<const uint8_t> reader(cmd);
+  EXPECT_EQ(reader.ReadEnumBigEndian<TpmSt>(), TPM_ST_SESSIONS);
+  EXPECT_EQ(reader.ReadU32BigEndian(), 67u);
+  EXPECT_EQ(reader.ReadEnumBigEndian<TpmCc>(), TPM_CC_CREATE_PRIMARY);
+  EXPECT_EQ(reader.ReadEnumBigEndian<TpmRh>(), TPM_RH_OWNER);
+}
+
+TEST(TpmCppParserTest, ParseCreatePrimaryResponse_Success) {
+  constexpr uint32_t kObjectHandle = 0x80FFFFFF;
+  std::vector<uint8_t> resp = BuildFakeCreatePrimaryResponse(kObjectHandle);
+
+  EXPECT_THAT(ParseCreatePrimaryResponse(resp),
+              ValueIs(CreatePrimaryResponse{.object_handle = kObjectHandle}));
+}
+
+TEST(TpmCppParserTest, ParseCreatePrimaryResponse_WrongType) {
+  std::vector<uint8_t> resp =
+      BuildFakeCreatePrimaryResponse(0x80FFFFFF, TPM_ST_NO_SESSIONS);
+
+  EXPECT_THAT(ParseCreatePrimaryResponse(resp),
+              ErrorIs(TpmParseError(TpmParseError::Type::kWrongType)));
+}
+
+TEST(TpmCppParserTest, ParseCreatePrimaryResponse_TpmError) {
+  std::vector<uint8_t> resp =
+      BuildFakeCreatePrimaryResponse(0x80FFFFFF, TPM_ST_SESSIONS, 0x08B);
+
+  EXPECT_THAT(
+      ParseCreatePrimaryResponse(resp),
+      ErrorIs(TpmParseError(TpmParseError::Type::kTpmErrorResponse, 0x08B)));
+}
+
+struct HandleErrorTestParams {
+  std::string_view test_name;
+  TpmParseError error;
+  bool expected_is_handle_error;
+};
+
+class TpmParseErrorHandleTest
+    : public testing::TestWithParam<HandleErrorTestParams> {};
+
+TEST_P(TpmParseErrorHandleTest, IsHandleError) {
+  EXPECT_EQ(IsHandleError(GetParam().error),
+            GetParam().expected_is_handle_error);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ,
+    TpmParseErrorHandleTest,
+    testing::Values(
+        HandleErrorTestParams{
+            .test_name = "TpmRcHandle",
+            .error = TpmParseError(TpmParseError::Type::kTpmErrorResponse,
+                                   0x08B),
+            .expected_is_handle_error = true,
+        },
+        HandleErrorTestParams{
+            .test_name = "TpmRcHandleWithParameterOne",
+            .error = TpmParseError(TpmParseError::Type::kTpmErrorResponse,
+                                   0x18B),
+            .expected_is_handle_error = true,
+        },
+        HandleErrorTestParams{
+            .test_name = "TpmRcReferenceH0",
+            .error = TpmParseError(TpmParseError::Type::kTpmErrorResponse,
+                                   0x910),
+            .expected_is_handle_error = true,
+        },
+        HandleErrorTestParams{
+            .test_name = "UnrelatedTpmError",
+            .error = TpmParseError(TpmParseError::Type::kTpmErrorResponse,
+                                   0x100),
+            .expected_is_handle_error = false,
+        },
+        HandleErrorTestParams{
+            .test_name = "BufferTooSmall",
+            .error = TpmParseError(TpmParseError::Type::kBufferTooSmall),
+            .expected_is_handle_error = false,
+        },
+        HandleErrorTestParams{
+            .test_name = "WrongType",
+            .error = TpmParseError(TpmParseError::Type::kWrongType),
+            .expected_is_handle_error = false,
+        }),
+    [](const testing::TestParamInfo<HandleErrorTestParams>& info) {
+      return std::string(info.param.test_name);
+    });
 
 }  // namespace crypto::tpm

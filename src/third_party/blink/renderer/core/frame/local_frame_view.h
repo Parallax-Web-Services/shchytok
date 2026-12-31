@@ -39,10 +39,10 @@
 #include "third_party/blink/public/common/metrics/document_update_reason.h"
 #include "third_party/blink/public/mojom/frame/lifecycle.mojom-blink-forward.h"
 #include "third_party/blink/public/mojom/frame/viewport_intersection_state.mojom-blink.h"
+#include "third_party/blink/public/mojom/scroll/scroll_enums.mojom-blink-forward.h"
 #include "third_party/blink/public/mojom/scroll/scroll_into_view_params.mojom-blink-forward.h"
 #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom-blink-forward.h"
 #include "third_party/blink/renderer/core/ad_tracker/overlay_interstitial_ad_detector.h"
-#include "third_party/blink/renderer/core/ad_tracker/sticky_ad_detector.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/dom/document_lifecycle.h"
 #include "third_party/blink/renderer/core/dom/document_resize_options.h"
@@ -60,6 +60,7 @@
 #include "third_party/blink/renderer/platform/graphics/subtree_paint_property_update_reason.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_map.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_linked_hash_set.h"
+#include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
 #include "third_party/blink/renderer/platform/scheduler/public/post_cancellable_task.h"
 #include "third_party/blink/renderer/platform/timer.h"
 #include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
@@ -172,6 +173,10 @@ class CORE_EXPORT LocalFrameView final
     // be clean but don't need to update state that is pushed further in the
     // rendering pipeline.
     virtual void DidFinishPostLifecycleSteps(const LocalFrameView&) {}
+
+    // Called when the LocalFrameView is being disposed (e.g. during
+    // Document::Shutdown).
+    virtual void WillDisposeView() {}
   };
 
   explicit LocalFrameView(LocalFrame&);
@@ -306,7 +311,7 @@ class CORE_EXPORT LocalFrameView final
   std::optional<NaturalSizingInfo> GetNaturalDimensions() const override;
   void ClearNaturalDimensions() override;
 
-  void Dispose() override;
+  void Dispose();
   void ZoomFactorChanged(float zoom_factor) override;
   void InvalidateAllCustomScrollbarsOnActiveChanged();
 
@@ -336,7 +341,7 @@ class CORE_EXPORT LocalFrameView final
   // Scale used to convert incoming input events.
   float InputEventsScaleFactor() const;
 
-  void DidChangeScrollOffset();
+  void DidChangeScrollOffset(mojom::blink::ScrollType);
 
   void ViewportSizeChanged();
   void InvalidateLayoutForViewportConstrainedObjects();
@@ -364,7 +369,6 @@ class CORE_EXPORT LocalFrameView final
 
   void DidAttachDocument();
 
-  void ClearRootScroller();
   void InitializeRootScroller();
 
   void AddPartToUpdate(LayoutEmbeddedContent&);
@@ -507,6 +511,7 @@ class CORE_EXPORT LocalFrameView final
                           bool same_document_navigation,
                           bool should_scroll = true);
   FragmentAnchor* GetFragmentAnchor() { return fragment_anchor_.Get(); }
+  void SetFragmentAnchor(FragmentAnchor*);
   void InvokeFragmentAnchor();
   void ClearFragmentAnchor();
 
@@ -539,6 +544,17 @@ class CORE_EXPORT LocalFrameView final
 
   void AddScrollableAreaWithScrollNode(PaintLayerScrollableArea&);
   void RemoveScrollableAreaWithScrollNode(PaintLayerScrollableArea&);
+
+  // State for PaintLayerScrollableArea::DelayScrollOffsetClampScope.
+  void BeginDelayScrollOffsetClamp();
+  // Returns the scrollable areas to clamp when the last scope ends, and an
+  // empty list otherwise. Either way the stored list is then empty whenever
+  // no scope is alive.
+  HeapVector<Member<PaintLayerScrollableArea>> EndDelayScrollOffsetClamp();
+  bool IsScrollOffsetClampingDelayed() const {
+    return delay_scroll_offset_clamp_count_ > 0;
+  }
+  void AddNeedsScrollOffsetClamp(PaintLayerScrollableArea&);
 
   void ServiceScrollAnimations(base::TimeTicks);
 
@@ -736,7 +752,7 @@ class CORE_EXPORT LocalFrameView final
   void DequeueScrollAnchoringAdjustment(ScrollableArea*);
   void PerformScrollAnchoringAdjustments();
 
-  void SetNeedsEnqueueScrollEvent(PaintLayerScrollableArea*);
+  void SetNeedsEnqueueDeferredScrollEvent(PaintLayerScrollableArea*);
 
   std::unique_ptr<JSONObject> CompositedLayersAsJSON(LayerTreeFlags);
 
@@ -816,8 +832,40 @@ class CORE_EXPORT LocalFrameView final
 #endif
 
   bool LifecycleUpdatePending() const;
-  void RegisterForLifecycleNotifications(LifecycleNotificationObserver*);
+  // This option affects only DidFinishPostLifecycleSteps(). Throttled frames
+  // still skip WillStartLifecycleUpdate() and DidFinishLifecycleUpdate().
+  enum class PostLifecycleNotificationBehavior {
+    kSuppressWhenThrottled,
+    kFireWhenThrottled,
+  };
+  void RegisterForLifecycleNotifications(
+      LifecycleNotificationObserver*,
+      PostLifecycleNotificationBehavior =
+          PostLifecycleNotificationBehavior::kSuppressWhenThrottled);
   void UnregisterFromLifecycleNotifications(LifecycleNotificationObserver*);
+
+  // Calls DidFinishPostLifecycleSteps() once after a full lifecycle update.
+  // By default, waits while this frame or an ancestor is throttled. Use
+  // kFireWhenThrottled to get the callback anyway, even if rendering work was
+  // skipped and the frame's layout is still out of date.
+  //
+  // The caller must schedule a rendering update if one is needed. The callback
+  // must not make changes that require more rendering work. A callback can
+  // requeue itself for the next update. Like regular observers, a request for
+  // a frame that has not been visited yet can run during the current update.
+  //
+  // Does not keep the observer alive. Requesting again for the same observer
+  // changes the throttling option without adding another callback. An observer
+  // also registered with RegisterForLifecycleNotifications() gets both
+  // callbacks.
+  void RequestOneShotPostLifecycleNotification(
+      LifecycleNotificationObserver*,
+      PostLifecycleNotificationBehavior =
+          PostLifecycleNotificationBehavior::kSuppressWhenThrottled);
+
+  // Call on the same frame. Cancels pending requests, but cannot cancel
+  // callbacks already selected for delivery on this frame.
+  void CancelOneShotPostLifecycleNotification(LifecycleNotificationObserver*);
 
   // Enqueue tasks to be run at the start of the next lifecycle. These tasks
   // will run right after `WillStartLifecycleUpdate()` on the lifecycle
@@ -835,7 +883,7 @@ class CORE_EXPORT LocalFrameView final
   void NotifyVideoIsDominantVisibleStatus(HTMLVideoElement* element,
                                           bool is_dominant);
 
-  void DidPaintCanvasChild(HTMLCanvasElement& canvas, Element& child);
+  void DidPaintCanvasDrawable(HTMLCanvasElement& canvas, Element& drawable);
   void RequestCanvasOnpaint(HTMLCanvasElement&, Element* child = nullptr);
 
   scoped_refptr<const cc::AnimatedImageFrameIndexMap>
@@ -889,6 +937,7 @@ class CORE_EXPORT LocalFrameView final
 
   // True if the recorded value has changed.
   bool RecordNaturalDimensions();
+  void ScheduleResponsiveIframeResize();
 
   void RequestSameDocumentNavigationPresentationTime(
       base::OnceCallback<void(const viz::FrameTimingDetails&)>);
@@ -907,7 +956,7 @@ class CORE_EXPORT LocalFrameView final
   void SelfVisibleChanged() override;
   void ParentVisibleChanged() override;
   void PropagateFrameRectsInternal() override;
-  void PropagateFrameRectsRecursively(bool force = false);
+  void PropagateFrameRectsRecursively();
   void NotifyFrameRectsChangedIfNeeded();
 
   // Updates viewport intersection state when LocalFrame's scroll positions,
@@ -920,7 +969,7 @@ class CORE_EXPORT LocalFrameView final
   }
   void VisibilityChanged(blink::mojom::FrameVisibility visibility) override;
 
-  void EnqueueScrollEvents();
+  void ProcessDeferredScrollEvents();
 
  private:
   friend class NaturalSizeLayoutScope;
@@ -1036,6 +1085,9 @@ class CORE_EXPORT LocalFrameView final
       DocumentLifecycle::LifecycleState target_state);
   void RunPaintLifecyclePhase(PaintBenchmarkMode);
 
+  bool ShouldSkipResponsiveIframeResize() const;
+  bool HasPendingResponsiveIframeResize();
+  void UpdateResponsiveIframeSizesIfNeeded();
   void UpdateStyleAndLayoutIfNeededRecursive();
   bool UpdateStyleAndLayoutInternal();
   void UpdateLayout();
@@ -1077,11 +1129,17 @@ class CORE_EXPORT LocalFrameView final
 
   void SetLayoutSizeInternal(const gfx::Size&, DocumentResizeOptions = {});
 
-  void CollectDraggableRegions(LayoutObject&,
-                               Vector<DraggableRegionValue>&) const;
+  static bool CollectDraggableRegions(LayoutObject&,
+                                      Vector<DraggableRegionValue>&);
 
+  void ForAllPlugins(base::FunctionRef<void(WebPluginContainerImpl&)>);
   void ForAllChildViewsAndPlugins(
       base::FunctionRef<void(EmbeddedContentView&)>);
+
+  using LifecycleObserverMap =
+      HeapHashMap<WeakMember<LifecycleNotificationObserver>,
+                  PostLifecycleNotificationBehavior>;
+  void NotifyPostLifecycleObservers();
 
   enum TraversalOrder { kPreOrder, kPostOrder };
   void ForAllNonThrottledLocalFrameViews(
@@ -1146,9 +1204,6 @@ class CORE_EXPORT LocalFrameView final
   // necessary.
   OverlayInterstitialAdDetector& EnsureOverlayInterstitialAdDetector();
 
-  // Return the sticky-ad detector for this frame, creating it if necessary.
-  StickyAdDetector& EnsureStickyAdDetector();
-
   // Returns true if we should paint the color adjust background from the
   // StyleEngine instead of the base background color.
   bool ShouldUseColorAdjustBackground() const;
@@ -1165,7 +1220,7 @@ class CORE_EXPORT LocalFrameView final
 
   void RunCanvasOnpaintSteps();
 
-  typedef HeapHashSet<Member<LayoutEmbeddedContent>> EmbeddedContentSet;
+  typedef HeapHashSet<WeakMember<LayoutEmbeddedContent>> EmbeddedContentSet;
   EmbeddedContentSet part_update_set_;
 
   Member<LocalFrame> frame_;
@@ -1190,6 +1245,7 @@ class CORE_EXPORT LocalFrameView final
   // Used for tracking the frame's size and replicating it to the browser
   // process when it changes.
   std::optional<gfx::Size> frame_size_;
+  std::optional<gfx::Rect> frame_bounds_in_local_root_;
 
   AtomicString media_type_;
   AtomicString media_type_when_not_printing_;
@@ -1208,6 +1264,10 @@ class CORE_EXPORT LocalFrameView final
   // All scrollable areas in the frame's document.
   ScrollableAreaMap scrollable_areas_;
   ScrollableAreaSet scrollable_areas_with_scroll_node_;
+
+  // See PaintLayerScrollableArea::DelayScrollOffsetClampScope.
+  int delay_scroll_offset_clamp_count_ = 0;
+  HeapVector<Member<PaintLayerScrollableArea>> needs_scroll_offset_clamp_list_;
 
   BoxModelObjectSet background_attachment_fixed_objects_;
   Member<FrameViewAutoSizeInfo> auto_size_info_;
@@ -1229,12 +1289,15 @@ class CORE_EXPORT LocalFrameView final
 #endif
 
   PluginSet plugins_;
+  int plugins_iteration_count_ = 0;
   HeapHashSet<Member<Scrollbar>> scrollbars_;
 
   // TODO(bokan): This is unneeded when root-layer-scrolls is turned on.
   // crbug.com/417782.
   gfx::Size layout_overflow_size_;
+  gfx::Size layout_overflow_size_without_padding_box_;
   std::optional<gfx::Size> natural_size_;
+  bool needs_responsive_iframe_resize_ = false;
 
   bool root_layer_did_scroll_;
 
@@ -1257,7 +1320,8 @@ class CORE_EXPORT LocalFrameView final
       HeapLinkedHashSet<WeakMember<ScrollableArea>>;
   AnchoringAdjustmentQueue anchoring_adjustment_queue_;
 
-  HeapLinkedHashSet<WeakMember<PaintLayerScrollableArea>> scroll_event_queue_;
+  HeapLinkedHashSet<WeakMember<PaintLayerScrollableArea>>
+      deferred_scroll_event_queue_;
 
   bool suppress_adjust_view_size_;
 #if DCHECK_IS_ON()
@@ -1334,7 +1398,8 @@ class CORE_EXPORT LocalFrameView final
 
   Member<TapFriendlinessChecker> tap_friendliness_checker_;
 
-  HeapHashSet<WeakMember<LifecycleNotificationObserver>> lifecycle_observers_;
+  LifecycleObserverMap lifecycle_observers_;
+  LifecycleObserverMap queued_one_shot_observers_;
 
   // Map of canvas elements which need onpaint. The value is a set of children
   // of the <canvas> which painted during the current paint lifecycle update.
@@ -1353,8 +1418,6 @@ class CORE_EXPORT LocalFrameView final
 
   std::unique_ptr<OverlayInterstitialAdDetector>
       overlay_interstitial_ad_detector_;
-
-  std::unique_ptr<StickyAdDetector> sticky_ad_detector_;
 
   // These tasks will be run at the beginning of the next lifecycle.
   Vector<base::OnceClosure> start_of_lifecycle_tasks_;
@@ -1398,8 +1461,8 @@ class CORE_EXPORT LocalFrameView final
       pending_scroll_marker_selection_updates_;
 
   // This is a callback requested when a same document navigation was committed.
-  // We only record this once (if RecordSameDocumentPresentationTimeOnce is
-  // enabled). We do this within the lifecycle before the commit step.
+  // We only record this once. We do this within the lifecycle before the commit
+  // step.
   base::OnceCallback<void(const viz::FrameTimingDetails&)>
       same_document_presentation_time_callback_;
 
@@ -1413,6 +1476,11 @@ class CORE_EXPORT LocalFrameView final
 #endif
 
   FRIEND_TEST_ALL_PREFIXES(FrameThrottlingTest, ForAllThrottledLocalFrameViews);
+  FRIEND_TEST_ALL_PREFIXES(
+      HTMLIFrameElementSimTest,
+      ResponsiveIframeAsyncResizeAvoidsSyncLayoutAndLimitsLayouts);
+  FRIEND_TEST_ALL_PREFIXES(HTMLIFrameElementSimTest,
+                           ResponsiveIframeDisplayNoneSkipsUntilAttached);
 };
 
 inline void LocalFrameView::IncrementVisuallyNonEmptyCharacterCount(

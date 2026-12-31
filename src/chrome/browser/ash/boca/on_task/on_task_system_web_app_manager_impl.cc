@@ -4,6 +4,8 @@
 
 #include "chrome/browser/ash/boca/on_task/on_task_system_web_app_manager_impl.h"
 
+#include <optional>
+
 #include "ash/system/privacy_hub/camera_privacy_switch_controller.h"
 #include "ash/wm/window_pin_util.h"
 #include "base/check_op.h"
@@ -19,8 +21,6 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/exclusive_access/exclusive_access_manager.h"
 #include "chrome/browser/ui/exclusive_access/fullscreen_controller.h"
-#include "chrome/browser/ui/navigator/browser_navigator.h"
-#include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chromeos/ash/components/audio/cras_audio_handler.h"
 #include "chromeos/ash/components/boca/on_task/activity/active_tab_tracker.h"
 #include "chromeos/ash/components/boca/on_task/on_task_blocklist.h"
@@ -34,7 +34,6 @@
 #include "content/public/common/url_constants.h"
 #include "ui/aura/window.h"
 #include "ui/base/page_transition_types.h"
-#include "ui/base/window_open_disposition.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_delegate.h"
 #include "url/gurl.h"
@@ -87,7 +86,7 @@ OnTaskSystemWebAppManagerImpl::~OnTaskSystemWebAppManagerImpl() = default;
 
 void OnTaskSystemWebAppManagerImpl::LaunchSystemWebAppAsync(
     base::OnceCallback<void(bool)> callback) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
 
   // Include Boca URL in the SWA launch params so the downstream helper triggers
   // the specified callback on launch.
@@ -114,7 +113,7 @@ void OnTaskSystemWebAppManagerImpl::LaunchSystemWebAppAsync(
 
 void OnTaskSystemWebAppManagerImpl::CloseSystemWebAppWindow(
     SessionID window_id) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
   BrowserDelegate* const browser = GetBrowserWindowWithID(window_id);
   LockedSessionWindowTracker* const window_tracker = GetWindowTracker();
   if (window_tracker) {
@@ -126,7 +125,7 @@ void OnTaskSystemWebAppManagerImpl::CloseSystemWebAppWindow(
 }
 
 SessionID OnTaskSystemWebAppManagerImpl::GetActiveSystemWebAppWindowID() {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
 
   BrowserDelegate* const browser = FindSystemWebAppBrowser(
       profile_, SystemWebAppType::BOCA, BrowserType::kApp);
@@ -141,7 +140,7 @@ SessionID OnTaskSystemWebAppManagerImpl::GetActiveSystemWebAppWindowID() {
 void OnTaskSystemWebAppManagerImpl::SetPinStateForSystemWebAppWindow(
     bool pinned,
     SessionID window_id) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
   BrowserDelegate* const browser = GetBrowserWindowWithID(window_id);
   if (!browser) {
     return;
@@ -180,7 +179,7 @@ void OnTaskSystemWebAppManagerImpl::SetPinStateForSystemWebAppWindow(
 void OnTaskSystemWebAppManagerImpl::SetPauseStateForSystemWebAppWindow(
     bool paused,
     SessionID window_id) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
   BrowserDelegate* const browser = GetBrowserWindowWithID(window_id);
   if (!browser) {
     return;
@@ -188,7 +187,7 @@ void OnTaskSystemWebAppManagerImpl::SetPauseStateForSystemWebAppWindow(
 
   if (paused) {
     // Focus on the boca homepage in pause mode.
-    DCHECK_GT(browser->GetWebContentsCount(), 0u);
+    CHECK_GT(browser->GetWebContentsCount(), 0u, base::NotFatalUntil::M160);
     size_t activation_index = 0;
     for (size_t idx = 0; idx < browser->GetWebContentsCount(); ++idx) {
       if (IsBocaHomePageTab(browser->GetWebContentsAt(idx))) {
@@ -264,7 +263,7 @@ void OnTaskSystemWebAppManagerImpl::PauseMicrophoneInput(bool paused) {
 // TODO(b/367417612): Add unit test for this function.
 void OnTaskSystemWebAppManagerImpl::SetWindowTrackerForSystemWebAppWindow(
     SessionID window_id,
-    const std::vector<boca::BocaWindowObserver*> observers) {
+    const std::vector<raw_ptr<boca::BocaWindowObserver>> observers) {
   BrowserDelegate* const browser = GetBrowserWindowWithID(window_id);
   if (!browser) {
     return;
@@ -274,7 +273,7 @@ void OnTaskSystemWebAppManagerImpl::SetWindowTrackerForSystemWebAppWindow(
     return;
   }
   window_tracker->InitializeBrowserInfoForTracking(browser);
-  for (auto* observer : observers) {
+  for (boca::BocaWindowObserver* observer : observers) {
     window_tracker->AddObserver(observer);
   }
 }
@@ -293,12 +292,9 @@ SessionID OnTaskSystemWebAppManagerImpl::CreateBackgroundTabWithUrl(
   }
   // Stop the window tracker while adding tabs before resuming it.
   window_tracker->set_can_start_navigation_throttle(false);
-  NavigateParams navigate_params(&browser->GetBrowser(), url,
-                                 ui::PAGE_TRANSITION_FROM_API);
-  navigate_params.disposition = WindowOpenDisposition::NEW_BACKGROUND_TAB;
-  Navigate(&navigate_params);
-  content::WebContents* const tab =
-      navigate_params.navigated_or_inserted_contents;
+  content::WebContents* const tab = browser->AddTab(
+      url, /*index=*/std::nullopt, BrowserDelegate::TabDisposition::kBackground,
+      ui::PAGE_TRANSITION_FROM_API);
   window_tracker->on_task_blocklist()->SetParentURLRestrictionLevel(
       tab, url, restriction_level);
   window_tracker->set_can_start_navigation_throttle(true);
@@ -386,6 +382,8 @@ void OnTaskSystemWebAppManagerImpl::PrepareSystemWebAppWindowForOnTask(
         tab_ids_to_remove.insert(tab_id);
       }
     }
+    // TODO(crbug.com/577783385): CHECK-exclusion: Convert to a CHECK once we
+    // are confident it won't be triggered.
     DCHECK_NE(tab_ids_to_remove.size(), browser->GetWebContentsCount());
     RemoveTabsWithTabIds(window_id, tab_ids_to_remove);
   }

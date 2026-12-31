@@ -11,10 +11,13 @@
 #include "ash/constants/ash_features.h"
 #include "ash/constants/ash_pref_names.h"
 #include "ash/constants/generative_ai_country_restrictions.h"
+#include "base/i18n/language_tag.h"
 #include "base/test/scoped_feature_list.h"
 #include "chrome/browser/ash/browser_delegate/browser_controller_impl.h"
+#include "chrome/browser/ash/browser_delegate/keyed_service_provider/manta_service_provider_impl.h"
 #include "chrome/browser/ash/login/demo_mode/demo_mode_test_helper.h"
 #include "chrome/browser/ash/login/demo_mode/demo_session.h"
+#include "chrome/browser/ash/login/users/profile_user_manager_controller.h"
 #include "chrome/browser/ash/login/users/scoped_account_id_annotator.h"
 #include "chrome/browser/ash/settings/scoped_cros_settings_test_helper.h"
 #include "chrome/browser/global_features.h"
@@ -88,8 +91,6 @@ class PersonalizationAppUtilsTest : public testing::Test {
         user_type == user_manager::UserType::kGuest
             ? profile_manager_->CreateGuestProfile()
             : profile_manager_->CreateTestingProfile(account_id.GetUserEmail());
-    user_manager::UserManager::Get()->OnUserProfileCreated(account_id,
-                                                           profile->GetPrefs());
     return profile;
   }
 
@@ -122,11 +123,21 @@ class PersonalizationAppUtilsTest : public testing::Test {
     profile_manager_ = std::make_unique<TestingProfileManager>(
         TestingBrowserProcess::GetGlobal());
     ASSERT_TRUE(profile_manager_->SetUp());
+    profile_user_manager_controller_ =
+        std::make_unique<ash::ProfileUserManagerController>(
+            profile_manager_->profile_manager(),
+            user_manager::UserManager::Get());
 
     // Ensures ProfileHelper / BrowserContextHelper singleton is initialized.
     TestingBrowserProcess::GetGlobal()->platform_part()->profile_helper();
 
     browser_controller_ = std::make_unique<ash::BrowserControllerImpl>();
+
+    // Installs the process-wide MantaServiceProvider that
+    // CanAccessMantaFeaturesWithoutMinorRestrictions() reads. Its Find()
+    // resolves the account to its profile and calls MantaServiceFactory, so it
+    // returns the same MantaService the test configures via the profile.
+    manta_service_provider_ = std::make_unique<ash::MantaServiceProviderImpl>();
 
     CHECK(ash::IsGenerativeAiAllowedForCountry(kAllowedCountryCode));
     SetCountryCode(kAllowedCountryCode);
@@ -149,8 +160,10 @@ class PersonalizationAppUtilsTest : public testing::Test {
     TestingBrowserProcess::GetGlobal()->SetVariationsService(nullptr);
     test_variations_service_.reset();
     metrics_state_manager_.reset();
-    user_session_test_environment_.reset();
+    manta_service_provider_.reset();
     profile_manager_.reset();
+    profile_user_manager_controller_.reset();
+    user_session_test_environment_.reset();
     browser_controller_.reset();
     testing::Test::TearDown();
   }
@@ -190,8 +203,11 @@ class PersonalizationAppUtilsTest : public testing::Test {
   base::test::ScopedFeatureList scoped_feature_list_;
   content::BrowserTaskEnvironment task_environment_;
   std::unique_ptr<ash::BrowserControllerImpl> browser_controller_;
+  std::unique_ptr<ash::MantaServiceProviderImpl> manta_service_provider_;
   std::unique_ptr<ash::test::UserSessionTestEnvironment>
       user_session_test_environment_;
+  std::unique_ptr<ash::ProfileUserManagerController>
+      profile_user_manager_controller_;
   std::unique_ptr<TestingProfileManager> profile_manager_;
   metrics::TestEnabledStateProvider metrics_enabled_state_provider_{
       /*consent=*/false, /*enabled=*/false};
@@ -371,11 +387,13 @@ TEST_F(PersonalizationAppUtilsTest, IsEligibleForSeaPenTextInputEnglishUsers) {
   SetUpIdentityAndCapabilities(regular_profile, kTestAccountId, true);
 
   // Set application locale.
-  application_locale_storage()->Set("en-GB");
+  application_locale_storage()->SetTag(
+      base::i18n::GetKnownLanguageTag("en-GB"));
 
-  ASSERT_TRUE(IsSystemInSupportedLanguage(application_locale_storage()->Get()));
+  ASSERT_TRUE(
+      IsSystemInSupportedLanguage(application_locale_storage()->GetTag()));
   ASSERT_TRUE(IsEligibleForSeaPenTextInput(
-      regular_profile, application_locale_storage()->Get()));
+      regular_profile, application_locale_storage()->GetTag().tag_string()));
 }
 
 TEST_F(PersonalizationAppUtilsTest,
@@ -389,12 +407,12 @@ TEST_F(PersonalizationAppUtilsTest,
   SetUpIdentityAndCapabilities(regular_profile, kTestAccountId, true);
 
   // Set application locale.
-  application_locale_storage()->Set("de");
+  application_locale_storage()->SetTag(base::i18n::GetKnownLanguageTag("de"));
 
   ASSERT_FALSE(
-      IsSystemInSupportedLanguage(application_locale_storage()->Get()));
+      IsSystemInSupportedLanguage(application_locale_storage()->GetTag()));
   ASSERT_FALSE(IsEligibleForSeaPenTextInput(
-      regular_profile, application_locale_storage()->Get()));
+      regular_profile, application_locale_storage()->GetTag().tag_string()));
 }
 
 TEST_F(PersonalizationAppUtilsTest,
@@ -408,11 +426,12 @@ TEST_F(PersonalizationAppUtilsTest,
   SetUpIdentityAndCapabilities(regular_profile, kTestAccountId, true);
 
   // Set application locale.
-  application_locale_storage()->Set("de");
+  application_locale_storage()->SetTag(base::i18n::GetKnownLanguageTag("de"));
 
-  ASSERT_TRUE(IsSystemInSupportedLanguage(application_locale_storage()->Get()));
+  ASSERT_TRUE(
+      IsSystemInSupportedLanguage(application_locale_storage()->GetTag()));
   ASSERT_TRUE(IsEligibleForSeaPenTextInput(
-      regular_profile, application_locale_storage()->Get()));
+      regular_profile, application_locale_storage()->GetTag().tag_string()));
 }
 
 TEST_F(
@@ -427,12 +446,12 @@ TEST_F(
   SetUpIdentityAndCapabilities(regular_profile, kTestAccountId, true);
 
   // Set application locale.
-  application_locale_storage()->Set("no");
+  application_locale_storage()->SetTag(base::i18n::GetKnownLanguageTag("no"));
 
   ASSERT_FALSE(
-      IsSystemInSupportedLanguage(application_locale_storage()->Get()));
+      IsSystemInSupportedLanguage(application_locale_storage()->GetTag()));
   ASSERT_FALSE(IsEligibleForSeaPenTextInput(
-      regular_profile, application_locale_storage()->Get()));
+      regular_profile, application_locale_storage()->GetTag().tag_string()));
 }
 
 }  // namespace

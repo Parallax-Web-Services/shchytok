@@ -33,6 +33,7 @@
 #include "content/public/browser/permission_result.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
+#include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents.h"
 #include "third_party/blink/public/common/permissions/permission_utils.h"
 #include "third_party/blink/public/mojom/permissions/permission_status.mojom.h"
@@ -69,6 +70,19 @@ PermissionSetting GetPermissionSettingForSubscription(
     default:
       NOTREACHED();
   }
+}
+
+// Returns an embedder-provided permission override if one applies to the given
+// `render_frame_host` and `requesting_origin` (e.g. for PrivilegedWebContents).
+std::optional<content::PermissionResult> GetPermissionResultOverride(
+    content::RenderFrameHost* render_frame_host,
+    const GURL& requesting_origin,
+    ContentSettingsType permission) {
+  if (!render_frame_host) {
+    return std::nullopt;
+  }
+  return PermissionsClient::Get()->GetPermissionResultOverride(
+      render_frame_host, requesting_origin, permission);
 }
 }  // anonymous namespace
 
@@ -205,6 +219,8 @@ void PermissionManager::Shutdown() {
     }
   }
   subscription_type_counts_.clear();
+  weak_factory_.InvalidateWeakPtrs();
+  pending_requests_.Clear();
   permission_contexts_.clear();
 
   auto* autoblocker =
@@ -233,12 +249,15 @@ PermissionContextBase* PermissionManager::GetPermissionContext(
   return it == permission_contexts_.end() ? nullptr : it->second.get();
 }
 
-
 void PermissionManager::RequestPermissionsInternal(
     content::RenderFrameHost* render_frame_host,
     const content::PermissionRequestDescription& request_description,
     base::OnceCallback<void(const std::vector<content::PermissionResult>&)>
         permission_status_callback) {
+  if (is_shutting_down_) {
+    return;
+  }
+
   std::vector<blink::mojom::PermissionDescriptorPtr> permissions;
   permissions.reserve(request_description.permissions.size());
   for (const auto& permission : request_description.permissions) {
@@ -258,22 +277,69 @@ void PermissionManager::RequestPermissionsInternal(
                               request_local_id);
 
   const PermissionRequestID request_id(render_frame_host, request_local_id);
-  const GURL embedding_origin = GetEmbeddingOrigin(
-      render_frame_host, request_description.requesting_origin);
+  const GURL requesting_origin =
+      render_frame_host->GetLastCommittedOrigin().GetURL();
+  const GURL embedding_origin =
+      GetEmbeddingOrigin(render_frame_host, requesting_origin);
+  const content::WeakDocumentPtr weak_document =
+      render_frame_host->GetWeakDocumentPtr();
+  const base::WeakPtr<PermissionManager> weak_this = weak_factory_.GetWeakPtr();
   for (size_t i = 0; i < request_description.permissions.size(); ++i) {
+    // Prior iterations can trigger synchronous UI, observer, or re-entrant side
+    // effects that destroy, navigate, or deactivate the requesting frame. Check
+    // `weak_this` defensively in case they also shut down or destroy `this`
+    // (Shutdown() invalidates `weak_factory_` and clears `pending_requests_`),
+    // and re-validate the requesting document before using it.
+    if (!weak_this) {
+      return;
+    }
+
+    content::RenderFrameHost* validated_rfh =
+        weak_document.AsRenderFrameHostIfValid();
+    if (!validated_rfh || !validated_rfh->IsActive()) {
+      OnPermissionsRequestResponse(
+          request_local_id, i,
+          content::PermissionResult(
+              PermissionStatus::ASK,
+              content::PermissionStatusSource::UNSPECIFIED));
+      continue;
+    }
+
     const ContentSettingsType permission =
         PermissionUtil::PermissionTypeToContentSettingsType(
             blink::PermissionDescriptorToPermissionType(
                 request_description.permissions[i]));
     const GURL canonical_requesting_origin = PermissionUtil::GetCanonicalOrigin(
-        permission, request_description.requesting_origin, embedding_origin);
+        permission, requesting_origin, embedding_origin);
 
     auto response_callback = std::make_unique<PermissionResponseCallback>(
-        weak_factory_.GetWeakPtr(), request_local_id, i);
+        weak_this, request_local_id, i);
+
+    if (auto override_result = GetPermissionResultOverride(
+            validated_rfh, requesting_origin, permission)) {
+      if (override_result->status != blink::mojom::PermissionStatus::GRANTED) {
+        response_callback->OnPermissionsRequestResponse(*override_result);
+        continue;
+      }
+      PermissionContextBase* context = GetPermissionContext(permission);
+      if (!context || !context->AlwaysIncludeDeviceStatus()) {
+        response_callback->OnPermissionsRequestResponse(*override_result);
+        continue;
+      }
+      context->RequestPermissionWithResultOverride(
+          std::make_unique<PermissionRequestData>(
+              request_id, request_description,
+              canonical_requesting_origin.DeprecatedGetOriginAsURL(), GURL(),
+              i),
+          *override_result,
+          CreatePermissionCallback(permission, std::move(response_callback)));
+      continue;
+    }
+
     PermissionContextBase* context = GetPermissionContext(permission);
-    if (!context || PermissionUtil::IsPermissionBlockedInPartition(
-                        permission, request_description.requesting_origin,
-                        render_frame_host->GetProcess())) {
+    if (!context ||
+        PermissionUtil::IsPermissionBlockedInPartition(
+            permission, requesting_origin, validated_rfh->GetProcess())) {
       response_callback->OnPermissionsRequestResponse(content::PermissionResult(
           PermissionStatus::DENIED,
           content::PermissionStatusSource::FEATURE_POLICY));
@@ -284,25 +350,31 @@ void PermissionManager::RequestPermissionsInternal(
         std::make_unique<PermissionRequestData>(
             request_id, request_description,
             canonical_requesting_origin.DeprecatedGetOriginAsURL(), GURL(), i),
-        base::BindOnce(
-            [](base::WeakPtr<PermissionManager> manager,
-               ContentSettingsType permission,
-               base::OnceCallback<void(content::PermissionResult)> callback,
-               content::PermissionResult result) {
-              if (!manager) {
-                return;
-              }
-
-              if (auto* context = manager->GetPermissionContext(permission)) {
-                context->MaybeOverridePermissionResultToReturn(result);
-              }
-              std::move(callback).Run(std::move(result));
-            },
-            weak_factory_.GetWeakPtr(), permission,
-            base::BindOnce(
-                &PermissionResponseCallback::OnPermissionsRequestResponse,
-                std::move(response_callback))));
+        CreatePermissionCallback(permission, std::move(response_callback)));
   }
+}
+
+base::OnceCallback<void(content::PermissionResult)>
+PermissionManager::CreatePermissionCallback(
+    ContentSettingsType permission,
+    std::unique_ptr<PermissionResponseCallback> response_callback) {
+  return base::BindOnce(
+      [](base::WeakPtr<PermissionManager> manager,
+         ContentSettingsType permission,
+         base::OnceCallback<void(content::PermissionResult)> callback,
+         content::PermissionResult result) {
+        if (!manager) {
+          return;
+        }
+
+        if (auto* context = manager->GetPermissionContext(permission)) {
+          context->MaybeOverridePermissionResultToReturn(result);
+        }
+        std::move(callback).Run(std::move(result));
+      },
+      weak_factory_.GetWeakPtr(), permission,
+      base::BindOnce(&PermissionResponseCallback::OnPermissionsRequestResponse,
+                     std::move(response_callback)));
 }
 
 void PermissionManager::ResetPermission(PermissionType permission,
@@ -312,8 +384,9 @@ void PermissionManager::ResetPermission(PermissionType permission,
   ContentSettingsType type =
       PermissionUtil::PermissionTypeToContentSettingsType(permission);
   PermissionContextBase* context = GetPermissionContext(type);
-  if (!context)
+  if (!context) {
     return;
+  }
   context->ResetPermission(PermissionUtil::GetCanonicalOrigin(
                                type, requesting_origin, embedding_origin),
                            embedding_origin.DeprecatedGetOriginAsURL());
@@ -466,23 +539,6 @@ content::PermissionResult PermissionManager::GetPermissionResultForWorker(
                                      /*should_include_device_status=*/false);
 }
 
-content::PermissionResult
-PermissionManager::GetPermissionResultForEmbeddedRequester(
-    const blink::mojom::PermissionDescriptorPtr& permission_descriptor,
-    content::RenderFrameHost* render_frame_host,
-    const url::Origin& requesting_origin) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-
-  const GURL embedding_origin =
-      GetEmbeddingOrigin(render_frame_host, requesting_origin.GetURL());
-
-  return GetPermissionStatusInternal(
-      permission_descriptor,
-      /*render_process_host=*/nullptr, render_frame_host,
-      requesting_origin.GetURL(), embedding_origin,
-      /*should_include_device_status=*/false);
-}
-
 bool PermissionManager::IsPermissionOverridable(
     PermissionType permission,
     base::optional_ref<const url::Origin> requesting_origin,
@@ -491,8 +547,9 @@ bool PermissionManager::IsPermissionOverridable(
       PermissionUtil::PermissionTypeToContentSettingsTypeSafe(permission);
   PermissionContextBase* context = GetPermissionContext(type);
 
-  if (!context || context->IsPermissionKillSwitchOn())
+  if (!context || context->IsPermissionKillSwitchOn()) {
     return false;
+  }
 
   return !requesting_origin || !embedding_origin ||
          context->IsPermissionAvailableToOrigins(requesting_origin->GetURL(),
@@ -502,8 +559,9 @@ bool PermissionManager::IsPermissionOverridable(
 void PermissionManager::OnPermissionStatusChangeSubscriptionAdded(
     SubscriptionId subscription_id) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (is_shutting_down_)
+  if (is_shutting_down_) {
     return;
+  }
   if (!subscriptions() || subscriptions()->IsEmpty()) {
     return;
   }
@@ -561,16 +619,18 @@ void PermissionManager::OnPermissionStatusChangeSubscriptionAdded(
 void PermissionManager::UnsubscribeFromPermissionResultChange(
     SubscriptionId subscription_id) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (is_shutting_down_)
+  if (is_shutting_down_) {
     return;
+  }
 
   if (!subscriptions()) {
     return;
   }
   content::PermissionResultSubscription* subscription =
       subscriptions()->Lookup(subscription_id);
-  if (!subscription)
+  if (!subscription) {
     return;
+  }
 
   ContentSettingsType type =
       PermissionUtil::PermissionTypeToContentSettingsType(
@@ -608,8 +668,9 @@ void PermissionManager::OnPermissionsRequestResponse(
     int permission_id,
     content::PermissionResult permission_result) {
   PendingRequest* pending_request = pending_requests_.Lookup(request_local_id);
-  if (!pending_request)
+  if (!pending_request) {
     return;
+  }
 
   pending_request->SetPermissionResult(permission_id, permission_result);
 
@@ -617,8 +678,14 @@ void PermissionManager::OnPermissionsRequestResponse(
     return;
   }
 
-  pending_request->TakeCallback().Run(pending_request->results());
+  // Remove the pending request before invoking the callback because the
+  // callback can synchronously destroy `this`, which would fail the
+  // `pending_requests_.IsEmpty()` DCHECK in ~PermissionManager() and access
+  // freed memory if Remove() ran afterward.
+  auto callback = pending_request->TakeCallback();
+  std::vector<content::PermissionResult> results = pending_request->results();
   pending_requests_.Remove(request_local_id);
+  std::move(callback).Run(results);
 }
 
 void PermissionManager::OnPermissionChanged(
@@ -629,7 +696,14 @@ void PermissionManager::OnPermissionChanged(
   DCHECK(primary_pattern.IsValid());
   DCHECK(secondary_pattern.IsValid());
 
-  std::vector<base::OnceClosure> callbacks;
+  // Callbacks are collected first and run only after both loops below, to
+  // prevent re-entrance issues. A callback may unsubscribe another
+  // subscription; PermissionResultChange checks that the subscription is still
+  // present in the map before running each permission callback.
+  std::vector<base::OnceClosure> permission_callbacks;
+  std::vector<std::pair<base::WeakPtr<ContentSettingsTypeSubscription>,
+                        base::OnceClosure>>
+      content_settings_callbacks;
 
   if (subscriptions()) {
     for (content::PermissionController::SubscriptionsMap::iterator iter(
@@ -638,6 +712,13 @@ void PermissionManager::OnPermissionChanged(
       content::PermissionResultSubscription* subscription =
           iter.GetCurrentValue();
       if (!subscription) {
+        continue;
+      }
+      // Skip subscriptions that are still being set up. A subscription is
+      // inserted into the map before
+      // OnPermissionStatusChangeSubscriptionAdded() computes its initial
+      // result, and that method can re-enter here.
+      if (!subscription->permission_result) {
         continue;
       }
       if (!content_type_set.Contains(
@@ -684,10 +765,9 @@ void PermissionManager::OnPermissionChanged(
 
       subscription->permission_result = new_result;
 
-      // Add the callback to |callbacks| which will be run after the loop to
-      // prevent re-entrance issues.
-      callbacks.push_back(base::BindOnce(subscription->callback, new_result,
-                                         /*ignore_status_override=*/false));
+      permission_callbacks.push_back(
+          base::BindOnce(subscription->callback, new_result,
+                         /*ignore_status_override=*/false));
     }
   }
 
@@ -735,11 +815,20 @@ void PermissionManager::OnPermissionChanged(
 
     subscription->last_setting = new_setting;
 
-    callbacks.push_back(base::BindOnce(subscription->callback, new_setting));
+    content_settings_callbacks.emplace_back(
+        subscription->GetWeakPtr(),
+        base::BindOnce(subscription->callback, new_setting));
   }
 
-  for (auto& callback : callbacks)
+  for (auto& callback : permission_callbacks) {
     std::move(callback).Run();
+  }
+  for (auto& [subscription, callback] : content_settings_callbacks) {
+    if (!subscription) {
+      continue;
+    }
+    std::move(callback).Run();
+  }
 }
 
 content::PermissionResult PermissionManager::GetPermissionStatusInternal(
@@ -751,13 +840,32 @@ content::PermissionResult PermissionManager::GetPermissionStatusInternal(
     bool should_include_device_status) {
   DCHECK(!render_process_host || !render_frame_host);
 
+  auto content_settings_type =
+      PermissionUtil::PermissionTypeToContentSettingsType(
+          blink::PermissionDescriptorToPermissionType(permission_descriptor));
+
+  if (auto override_result = GetPermissionResultOverride(
+          render_frame_host, requesting_origin, content_settings_type)) {
+    content::PermissionResult result = *override_result;
+    if (result.status != PermissionStatus::GRANTED) {
+      return result;
+    }
+    PermissionContextBase* context =
+        GetPermissionContext(content_settings_type);
+    if (!context || (!should_include_device_status &&
+                     !context->AlwaysIncludeDeviceStatus())) {
+      return result;
+    }
+    content::WebContents* const web_contents =
+        content::WebContents::FromRenderFrameHost(render_frame_host);
+    return context->UpdatePermissionStatusWithDeviceStatus(
+        web_contents, result, requesting_origin, embedding_origin);
+  }
+
   // TODO(crbug.com/40218610): Move this to PermissionContextBase.
   content::RenderProcessHost* rph =
       render_frame_host ? render_frame_host->GetProcess() : render_process_host;
 
-  auto content_settings_type =
-      PermissionUtil::PermissionTypeToContentSettingsType(
-          blink::PermissionDescriptorToPermissionType(permission_descriptor));
   PermissionContextBase* context = GetPermissionContext(content_settings_type);
 
   if (!context || (rph && PermissionUtil::IsPermissionBlockedInPartition(

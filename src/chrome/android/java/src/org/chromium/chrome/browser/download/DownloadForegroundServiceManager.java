@@ -44,19 +44,7 @@ public class DownloadForegroundServiceManager extends DownloadContinuityManager 
 
     // Variables used to ensure start/stop foreground doesn't happen too quickly (b/74236718).
     private final Handler mHandler = new Handler();
-    private final Runnable mMaybeStopServiceRunnable =
-            new Runnable() {
-                @Override
-                public void run() {
-                    Log.w(TAG, "Checking if delayed stopAndUnbindService needs to be resolved.");
-                    mStopServiceDelayed = false;
-                    processDownloadUpdateQueue(false /* not isProcessingPending */);
-                    mHandler.removeCallbacks(mMaybeStopServiceRunnable);
-                    Log.w(
-                            TAG,
-                            "Done checking if delayed stopAndUnbindService needs to be resolved.");
-                }
-            };
+    private final Runnable mMaybeStopServiceRunnable = this::maybeStopService;
     private boolean mStopServiceDelayed;
 
     // This is true when context.bindService has been called and before context.unbindService.
@@ -70,6 +58,14 @@ public class DownloadForegroundServiceManager extends DownloadContinuityManager 
     private @Nullable DownloadForegroundServiceImpl mBoundService;
 
     public DownloadForegroundServiceManager() {}
+
+    private void maybeStopService() {
+        Log.w(TAG, "Checking if delayed stopAndUnbindService needs to be resolved.");
+        mStopServiceDelayed = false;
+        processDownloadUpdateQueue(false /* not isProcessingPending */);
+        mHandler.removeCallbacks(mMaybeStopServiceRunnable);
+        Log.w(TAG, "Done checking if delayed stopAndUnbindService needs to be resolved.");
+    }
 
     @Override
     boolean isEnabled() {
@@ -168,8 +164,8 @@ public class DownloadForegroundServiceManager extends DownloadContinuityManager 
                         Log.w(
                                 TAG,
                                 "Not from DownloadNotificationService, do not connect."
-                                        + " Component name: "
-                                        + className);
+                                        + " Component name: %s",
+                                className);
                         return;
                     }
                     mBoundService = localBinder.getService();
@@ -190,10 +186,9 @@ public class DownloadForegroundServiceManager extends DownloadContinuityManager 
     void startOrUpdateForegroundService(DownloadUpdate update) {
         Log.w(
                 TAG,
-                "startOrUpdateForegroundService id: "
-                        + update.mNotificationId
-                        + ", startForeground() Called: "
-                        + mStartForegroundCalled);
+                "startOrUpdateForegroundService id: %d, startForeground() Called: %b",
+                update.mNotificationId,
+                mStartForegroundCalled);
 
         int notificationId = update.mNotificationId;
         Notification notification = update.mNotification;
@@ -242,6 +237,7 @@ public class DownloadForegroundServiceManager extends DownloadContinuityManager 
                                 NotificationUmaTracker.SystemNotificationType.DOWNLOAD_FILES,
                                 null,
                                 notificationId));
+        builder.setSmallIcon(android.R.drawable.stat_sys_download);
         return builder.build();
     }
 

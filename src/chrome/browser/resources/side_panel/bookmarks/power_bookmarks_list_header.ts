@@ -3,11 +3,13 @@
 // found in the LICENSE file.
 
 import '/strings.m.js';
-import '//resources/cr_elements/cr_icon_button/cr_icon_button.js';
+import './icons.html.js';
+import '//bookmarks-side-panel.top-chrome/shared/sp_heading.js';
+import '//bookmarks-side-panel.top-chrome/shared/sp_icons.html.js';
 import '//resources/cr_elements/cr_action_menu/cr_action_menu.js';
 import '//resources/cr_elements/cr_icon/cr_icon.js';
+import '//resources/cr_elements/cr_icon_button/cr_icon_button.js';
 import '//resources/cr_elements/icons.html.js';
-import '//bookmarks-side-panel.top-chrome/shared/sp_heading.js';
 
 import type {CrActionMenuElement} from '//resources/cr_elements/cr_action_menu/cr_action_menu.js';
 import type {CrIconButtonElement} from '//resources/cr_elements/cr_icon_button/cr_icon_button.js';
@@ -78,13 +80,13 @@ export class PowerBookmarksListHeaderElement extends CrLitElement {
   accessor editing: boolean = false;
   protected accessor titleA_: string = '';
   protected accessor titleB_: string = '';
-  protected accessor activeTitle_: 'a'|'b' = 'a';
-  protected accessor transitioningTitle_: 'a'|'b'|'' = '';
-  protected accessor transitionDirection_: 'forward'|'backward'|'' = '';
-  protected rootTransitioning_: boolean = false;
+  private accessor activeTitle_: 'a'|'b' = 'a';
+  private accessor transitioningTitle_: 'a'|'b'|'' = '';
+  private accessor transitionDirection_: 'forward'|'backward'|'' = '';
+  private rootTransitioning_: boolean = false;
   private titleTransitionTimer_: number|null = null;
   protected accessor activeSortType_: SortOption;
-  protected accessor activeSortIndex_: number =
+  private accessor activeSortIndex_: number =
       loadTimeData.getInteger('sortOrder');
   protected accessor sortTypes_: SortOption[] = [
     {

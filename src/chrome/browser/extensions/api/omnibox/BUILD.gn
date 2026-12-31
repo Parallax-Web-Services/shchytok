@@ -14,8 +14,6 @@ source_set("omnibox") {
     "suggestion_parser.h",
   ]
 
-  configs += [ "//build/config/compiler:wexit_time_destructors" ]
-
   public_deps = [
     "//chrome/common/extensions/api",
     "//components/omnibox/browser",
@@ -59,6 +57,7 @@ if (enable_desktop_android_extensions) {
       "//chrome/browser/ui:view_ids",
       "//chrome/browser/ui/omnibox",
       "//chrome/test:test_support",
+      "//chrome/test/base:browser_test_waiters",
       "//components/omnibox/browser",
       "//components/omnibox/common",
       "//components/search_engines",

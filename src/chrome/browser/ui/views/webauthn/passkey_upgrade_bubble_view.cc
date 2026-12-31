@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "base/functional/bind.h"
+#include "base/i18n/icubridge/default_icu_locale.h"
 #include "base/memory/weak_ptr.h"
 #include "base/strings/strcat.h"
 #include "base/strings/utf_string_conversions.h"
@@ -34,10 +35,10 @@
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/base/models/image_model.h"
 #include "ui/base/mojom/dialog_button.mojom.h"
+#include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/base/ui_base_features.h"
 #include "ui/base/ui_base_types.h"
-#include "ui/base/window_open_disposition.h"
 #include "ui/color/color_id.h"
 #include "ui/gfx/geometry/insets_outsets_base.h"
 #include "ui/views/controls/separator.h"
@@ -93,11 +94,12 @@ class PasskeyUpgradeBubbleController : public PasswordBubbleControllerBase {
     constexpr char kHelpCenterUrlBase[] =
         "https://support.google.com/chrome/?p=passkeys";
     GURL learn_more_url(kHelpCenterUrlBase);
-    google_util::AppendGoogleLocaleParam(learn_more_url,
-                                         base::i18n::GetConfiguredLocale());
+    google_util::AppendGoogleLocaleParam(
+        learn_more_url,
+        std::string(base::i18n::GetDefaultIcuLocale().tag_string()));
     content::OpenURLParams params =
         content::OpenURLParams::CreateBrowserInitiated(
-            learn_more_url, WindowOpenDisposition::NEW_FOREGROUND_TAB,
+            learn_more_url, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
             ui::PAGE_TRANSITION_LINK);
     web_contents->OpenURL(params, /*navigation_handle_callback=*/{});
   }

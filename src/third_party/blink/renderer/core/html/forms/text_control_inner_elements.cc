@@ -307,7 +307,8 @@ void PasswordRevealButtonElement::DefaultEventHandler(Event& event) {
   if (event.type() == event_type_names::kClick && IsA<MouseEvent>(event)) {
     bool shouldRevealPassword = !input->ShouldRevealPassword();
 
-    input->SetShouldRevealPassword(shouldRevealPassword);
+    input->SetShouldRevealPassword(shouldRevealPassword,
+                                   PasswordVisibilityAnnouncement::kAnnounce);
     input->UpdateView();
 
     event.SetDefaultHandled();
@@ -323,14 +324,6 @@ bool PasswordRevealButtonElement::WillRespondToMouseClickEvents() {
     return true;
 
   return HTMLDivElement::WillRespondToMouseClickEvents();
-}
-
-EmailVerificationIndicatorElement::EmailVerificationIndicatorElement(
-    Document& document)
-    : HTMLDivElement(document) {
-  SetShadowPseudoId(shadow_element_names::kPseudoEmailVerificationIndicator);
-  setAttribute(html_names::kIdAttr,
-               shadow_element_names::kIdEmailVerificationIndicator);
 }
 
 }  // namespace blink

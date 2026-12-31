@@ -158,7 +158,6 @@ NSString* HostnameFromGURL(GURL URL) {
                                      createFakeTabsForServerURL:self.testServer
                                                                     ->base_url()
                                                    numberOfTabs:4]];
-  [ChromeEarlGrey triggerSyncCycleForType:syncer::SESSIONS];
 
   // Check that the tile is displayed when there is a distant tab.
   WaitUntilTabResumptionTileVisibleOrTimeout(true);
@@ -185,8 +184,7 @@ NSString* HostnameFromGURL(GURL URL) {
 }
 
 // Tests that the tab resumption tile is correctly displayed for a local tab.
-// TODO(crbug.com/443707327): Test disabled.
-- (void)FLAKY_testTabResumptionTileDisplayedForLocalTab {
+- (void)testTabResumptionTileDisplayedForLocalTab {
   // Check that the tile is not displayed when there is no local tab.
   WaitUntilTabResumptionTileVisibleOrTimeout(false);
 
@@ -239,7 +237,6 @@ NSString* HostnameFromGURL(GURL URL) {
                                      createFakeTabsForServerURL:self.testServer
                                                                     ->base_url()
                                                    numberOfTabs:4]];
-  [ChromeEarlGrey triggerSyncCycleForType:syncer::SESSIONS];
 
   // Check that the tile is displayed when there is a distant tab.
   WaitUntilTabResumptionTileVisibleOrTimeout(true);
@@ -268,7 +265,6 @@ NSString* HostnameFromGURL(GURL URL) {
                                      createFakeTabsForServerURL:self.testServer
                                                                     ->base_url()
                                                    numberOfTabs:4]];
-  [ChromeEarlGrey triggerSyncCycleForType:syncer::SESSIONS];
 
   // Check that the tile is displayed when there is a distant tab.
   WaitUntilTabResumptionTileVisibleOrTimeout(true);
@@ -294,13 +290,7 @@ NSString* HostnameFromGURL(GURL URL) {
   WaitUntilTabResumptionTileVisibleOrTimeout(false);
 }
 
-// TODO(crbug.com/443707327): Test disabled on simulator.
-#if TARGET_OS_SIMULATOR
-#define MAYBE_testShowMoreVisible DISABLED_testShowMoreVisible
-#else
-#define MAYBE_testShowMoreVisible testShowMoreVisible
-#endif
-- (void)MAYBE_testShowMoreVisible {
+- (void)testShowMoreVisible {
   // Check that the tile is not displayed when there is no local tab.
   WaitUntilTabResumptionTileVisibleOrTimeout(false);
 

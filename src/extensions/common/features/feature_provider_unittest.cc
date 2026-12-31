@@ -5,6 +5,7 @@
 #include "extensions/common/features/feature_provider.h"
 
 #include <algorithm>
+#include <array>
 #include <set>
 #include <string>
 #include <string_view>
@@ -22,6 +23,14 @@
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace extensions {
+
+namespace {
+
+constexpr char kRegistryFeatureName[] = "feature";
+constexpr SimpleFeatureData kRegistryFeatureData = {
+    .feature = {.name = kRegistryFeatureName}};
+
+}  // namespace
 
 // Tests that a real manifest feature is available for the correct types of
 // extensions and apps.
@@ -103,6 +112,47 @@ TEST(FeatureProviderTest, ManifestFeatureAvailability) {
                 .result());
 }
 
+// Tests that chrome_url_overrides.keyboard and activationmessage are only
+// available to component extensions on ChromeOS.
+TEST(FeatureProviderTest, ChromeUrlOverridesKeyboardAvailability) {
+  const FeatureProvider* provider = FeatureProvider::GetManifestFeatures();
+  ASSERT_TRUE(provider);
+
+  for (const char* name : {"chrome_url_overrides.keyboard",
+                           "chrome_url_overrides.activationmessage"}) {
+    SCOPED_TRACE(name);
+    const Feature* feature = provider->GetFeature(name);
+    ASSERT_TRUE(feature);
+
+    // Non-component location should not be available on ChromeOS.
+    EXPECT_EQ(Feature::AvailabilityResult::kInvalidLocation,
+              feature
+                  ->IsAvailableToManifest(
+                      HashedExtensionId(), Manifest::Type::kExtension,
+                      mojom::ManifestLocation::kInternal, 3,
+                      Feature::CHROMEOS_PLATFORM, kUnspecifiedContextId)
+                  .result());
+
+    // Component location on ChromeOS should be available.
+    EXPECT_EQ(Feature::AvailabilityResult::kIsAvailable,
+              feature
+                  ->IsAvailableToManifest(
+                      HashedExtensionId(), Manifest::Type::kExtension,
+                      mojom::ManifestLocation::kComponent, 3,
+                      Feature::CHROMEOS_PLATFORM, kUnspecifiedContextId)
+                  .result());
+
+    // Component location on other platforms should not be available.
+    EXPECT_EQ(Feature::AvailabilityResult::kInvalidPlatform,
+              feature
+                  ->IsAvailableToManifest(
+                      HashedExtensionId(), Manifest::Type::kExtension,
+                      mojom::ManifestLocation::kComponent, 3,
+                      Feature::LINUX_PLATFORM, kUnspecifiedContextId)
+                  .result());
+  }
+}
+
 // Tests that a real permission feature is available for the correct types of
 // extensions and apps.
 TEST(FeatureProviderTest, PermissionFeatureTypes) {
@@ -167,7 +217,6 @@ TEST(FeatureProviderTest, PermissionFeatureAvailability) {
 }
 
 TEST(FeatureProviderTest, GetChildren) {
-  FeatureProvider provider;
   static constexpr SimpleFeatureData kParent = {.feature = {.name = "parent"}};
   static constexpr SimpleFeatureData kChild = {
       .feature = {.name = "parent.child"}};
@@ -178,19 +227,16 @@ TEST(FeatureProviderTest, GetChildren) {
   static constexpr SimpleFeatureData kUnparentedChild = {
       .feature = {.name = "parent.unparented_child", .no_parent = true}};
 
-  provider.AddFeature(kParent.feature.name, std::make_unique<SimpleFeature>(
-                                                StaticFeatureData(kParent)));
-  provider.AddFeature(kChild.feature.name, std::make_unique<SimpleFeature>(
-                                               StaticFeatureData(kChild)));
-  provider.AddFeature(
-      kGrandchild.feature.name,
-      std::make_unique<SimpleFeature>(StaticFeatureData(kGrandchild)));
-  provider.AddFeature(
-      kOtherGrandchild.feature.name,
-      std::make_unique<SimpleFeature>(StaticFeatureData(kOtherGrandchild)));
-  provider.AddFeature(
-      kUnparentedChild.feature.name,
-      std::make_unique<SimpleFeature>(StaticFeatureData(kUnparentedChild)));
+  SimpleFeature parent_feature{StaticFeatureData(kParent)};
+  SimpleFeature child_feature{StaticFeatureData(kChild)};
+  SimpleFeature grandchild_feature{StaticFeatureData(kGrandchild)};
+  SimpleFeature other_grandchild_feature{StaticFeatureData(kOtherGrandchild)};
+  SimpleFeature unparented_child_feature{StaticFeatureData(kUnparentedChild)};
+  std::array<Feature*, 5> features = {
+      &parent_feature, &child_feature, &grandchild_feature,
+      &other_grandchild_feature, &unparented_child_feature};
+  FeatureProvider provider;
+  provider.AddStaticFeatures(features);
 
   const Feature* parent = provider.GetFeature("parent");
   ASSERT_TRUE(parent);
@@ -201,6 +247,31 @@ TEST(FeatureProviderTest, GetChildren) {
   EXPECT_THAT(children_names, testing::UnorderedElementsAre(
                                   "parent.child", "parent.child.grandchild",
                                   "parent.other_child.other_grandchild"));
+}
+
+TEST(FeatureProviderTest, StaticFeaturesAreNotOwned) {
+  SimpleFeature feature{StaticFeatureData(kRegistryFeatureData)};
+  std::array<Feature*, 1> features = {&feature};
+
+  {
+    FeatureProvider provider;
+    provider.AddStaticFeatures(features);
+    EXPECT_EQ(&feature, provider.GetFeature(kRegistryFeatureName));
+  }
+
+  EXPECT_EQ(kRegistryFeatureName, feature.name());
+}
+
+TEST(FeatureProviderTest, FeatureNamesBackRegistryKeys) {
+  SimpleFeature feature{StaticFeatureData(kRegistryFeatureData)};
+  std::array<Feature*, 1> features = {&feature};
+  FeatureProvider provider;
+  provider.AddStaticFeatures(features);
+
+  const FeatureMap& registry = provider.GetAllFeatures();
+  ASSERT_EQ(1u, registry.size());
+  const auto& [name, stored_feature] = *registry.begin();
+  EXPECT_EQ(name.data(), stored_feature->name().data());
 }
 
 }  // namespace extensions

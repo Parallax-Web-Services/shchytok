@@ -54,7 +54,6 @@
 #include "third_party/blink/renderer/core/inspector/worker_thread_debugger.h"
 #include "third_party/blink/renderer/core/loader/worker_resource_timing_notifier_impl.h"
 #include "third_party/blink/renderer/core/probe/core_probes.h"
-#include "third_party/blink/renderer/core/workers/cross_thread_global_scope_creation_params_copier.h"
 #include "third_party/blink/renderer/core/workers/global_scope_creation_params.h"
 #include "third_party/blink/renderer/core/workers/worker_backing_thread.h"
 #include "third_party/blink/renderer/core/workers/worker_clients.h"
@@ -69,7 +68,6 @@
 #include "third_party/blink/renderer/platform/scheduler/worker/non_main_thread_impl.h"
 #include "third_party/blink/renderer/platform/scheduler/worker/worker_thread_scheduler.h"
 #include "third_party/blink/renderer/platform/weborigin/kurl.h"
-#include "third_party/blink/renderer/platform/wtf/cross_thread_copier_std.h"
 #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
 #include "third_party/blink/renderer/platform/wtf/functional.h"
 #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
@@ -148,6 +146,7 @@ class WorkerThread::InterruptData {
   mojom::blink::FrameLifecycleState state() { return state_; }
   WorkerThread* worker_thread() { return worker_thread_; }
   bool is_in_back_forward_cache() const { return is_in_back_forward_cache_; }
+  bool seen_interrupt() const { return seen_interrupt_; }
 
  private:
   raw_ptr<WorkerThread, UnprotectedInRelease | DanglingUntriaged>
@@ -184,19 +183,6 @@ void WorkerThread::Start(
                           IsOwningBackingThread() ?
                               thread_startup_data : std::nullopt,
                           std::move(devtools_params)));
-}
-
-void WorkerThread::EvaluateClassicScript(
-    const KURL& script_url,
-    const String& source_code,
-    std::unique_ptr<Vector<uint8_t>> cached_meta_data,
-    const v8_inspector::V8StackTraceId& stack_id) {
-  DCHECK_CALLED_ON_VALID_THREAD(parent_thread_checker_);
-  PostCrossThreadTask(
-      *GetTaskRunner(TaskType::kDOMManipulation), FROM_HERE,
-      CrossThreadBindOnce(&WorkerThread::EvaluateClassicScriptOnWorkerThread,
-                          CrossThreadUnretained(this), script_url, source_code,
-                          std::move(cached_meta_data), stack_id));
 }
 
 void WorkerThread::FetchAndRunClassicScript(
@@ -316,16 +302,27 @@ void WorkerThread::WillProcessTask(const base::PendingTask& pending_task,
                                    bool was_blocked_or_low_priority) {
   DCHECK(IsCurrentThread());
 
-  // No tasks should get executed after we have closed.
-  DCHECK(!GlobalScope()->IsClosing());
+  // No tasks should get executed after we have closed, except in the nested
+  // loop of a pause or freeze inside a V8 interrupt.
+  DCHECK(is_paused_in_v8_interrupt_ || !GlobalScope()->IsClosing());
 }
 
 void WorkerThread::DidProcessTask(const base::PendingTask& pending_task) {
   DCHECK(IsCurrentThread());
 
+  // The interrupted task is still on the stack. Leave these steps to it, as
+  // running script or shutting down here could free memory it still uses.
+  if (is_paused_in_v8_interrupt_) {
+    return;
+  }
+
   // TODO(tzik): Move this to WorkerThreadScheduler::OnTaskCompleted(), so that
   // metrics for microtasks are counted as a part of the preceding task.
-  GlobalScope()->GetAgent()->event_loop()->PerformMicrotaskCheckpoint();
+  // Don't run script once shutdown has been deferred (see
+  // PrepareForShutdownOnWorkerThread()).
+  if (!is_shutdown_deferred_) {
+    GlobalScope()->GetAgent()->event_loop()->PerformMicrotaskCheckpoint();
+  }
 
   // EventLoop::PerformIsolateGlobalMicrotasksCheckpoint() runs microtasks and
   // its completion hooks for the default microtask queue. The default queue may
@@ -349,8 +346,9 @@ void WorkerThread::DidProcessTask(const base::PendingTask& pending_task) {
     // Step 2: "Set workerGlobal's closing flag to true. (This prevents any
     // further tasks from being queued.)"
     PrepareForShutdownOnWorkerThread();
-  } else if (IsForciblyTerminated()) {
-    // The script has been terminated forcibly, which means we need to
+  } else if (IsForciblyTerminated() || is_shutdown_deferred_) {
+    // The script has been terminated forcibly, or shutdown was deferred while
+    // paused in a V8 interrupt, which means we need to
     // ask objects in the thread to stop working as soon as possible.
     PrepareForShutdownOnWorkerThread();
   }
@@ -603,6 +601,7 @@ void WorkerThread::InitializeOnWorkerThread(
       TaskType::kBackgroundFetch,
       TaskType::kCanvasBlobSerialization,
       TaskType::kDatabaseAccess,
+      TaskType::kClipboard,
       TaskType::kDOMManipulation,
       TaskType::kFileReading,
       TaskType::kFontLoading,
@@ -732,17 +731,6 @@ void WorkerThread::InitializeOnWorkerThread(
   // while waiting for debugger.
 }
 
-void WorkerThread::EvaluateClassicScriptOnWorkerThread(
-    const KURL& script_url,
-    String source_code,
-    std::unique_ptr<Vector<uint8_t>> cached_meta_data,
-    const v8_inspector::V8StackTraceId& stack_id) {
-  WorkerGlobalScope* global_scope = To<WorkerGlobalScope>(GlobalScope());
-  CHECK(global_scope);
-  global_scope->EvaluateClassicScript(script_url, std::move(source_code),
-                                      std::move(cached_meta_data), stack_id);
-}
-
 void WorkerThread::FetchAndRunClassicScriptOnWorkerThread(
     const KURL& script_url,
     std::unique_ptr<WorkerMainScriptLoadParameters>
@@ -795,6 +783,29 @@ void WorkerThread::FetchAndRunModuleScriptOnWorkerThread(
 
 void WorkerThread::PrepareForShutdownOnWorkerThread() {
   DCHECK(IsCurrentThread());
+  if (pause_or_freeze_count_ > 0) {
+    CHECK(nested_runner_);
+    pause_or_freeze_count_ = 0;
+    nested_runner_->QuitNow();
+  }
+  if (is_paused_in_v8_interrupt_) {
+    // The interrupted script may still use memory that destroying the context
+    // frees. Keep kRunning so that this runs again from DidProcessTask() once
+    // the interrupted task completes. Only Terminate() gets here, as
+    // DidProcessTask() returns early in this state.
+    CHECK(IsRequestedToTerminate());
+    is_shutdown_deferred_ = true;
+    // Detach from the debugger now, as the worker can no longer be paused.
+    if (WorkerThreadDebugger* debugger =
+            WorkerThreadDebugger::From(GetIsolate())) {
+      debugger->WorkerThreadDestroyed(this);
+    }
+    // Don't wait for the interrupted script to finish, which may take until
+    // the forcible termination. It stops at the first stack check after the
+    // interrupt returns.
+    GetIsolate()->TerminateExecution();
+    return;
+  }
   {
     base::AutoLock locker(lock_);
     if (thread_state_ == ThreadState::kReadyToShutdown)
@@ -803,15 +814,13 @@ void WorkerThread::PrepareForShutdownOnWorkerThread() {
   }
 
   backing_thread_weak_factory_ = std::nullopt;
-  if (pause_or_freeze_count_ > 0) {
-    DCHECK(nested_runner_);
-    pause_or_freeze_count_ = 0;
-    nested_runner_->QuitNow();
-  }
   pause_handle_.reset();
 
-  if (WorkerThreadDebugger* debugger = WorkerThreadDebugger::From(GetIsolate()))
+  // The debugger has already been notified if shutdown was deferred.
+  if (WorkerThreadDebugger* debugger = WorkerThreadDebugger::From(GetIsolate());
+      debugger && !is_shutdown_deferred_) {
     debugger->WorkerThreadDestroyed(this);
+  }
 
   GetWorkerReportingProxy().WillDestroyWorkerGlobalScope();
 
@@ -836,7 +845,7 @@ void WorkerThread::PerformShutdownOnWorkerThread() {
   {
     base::AutoLock locker(lock_);
     DCHECK_EQ(TerminationProgress::kPerforming, termination_progress_);
-    DCHECK_EQ(ThreadState::kReadyToShutdown, thread_state_);
+    CHECK_EQ(ThreadState::kReadyToShutdown, thread_state_);
     if (exit_code_ == ExitCode::kNotTerminated)
       SetExitCode(ExitCode::kGracefullyTerminated);
   }
@@ -909,7 +918,8 @@ void WorkerThread::PauseOrFreeze(mojom::blink::FrameLifecycleState state,
          state == mojom::blink::FrameLifecycleState::kFrozen);
 
   if (IsCurrentThread()) {
-    PauseOrFreezeOnWorkerThread(state, is_in_back_forward_cache);
+    PauseOrFreezeOnWorkerThread(state, is_in_back_forward_cache,
+                                /*is_in_v8_interrupt=*/false);
   } else {
     // We send a V8 interrupt to break active JS script execution because
     // workers might not yield. Likewise we might not be in JS and the
@@ -935,7 +945,8 @@ void WorkerThread::PauseOrFreeze(mojom::blink::FrameLifecycleState state,
 
 void WorkerThread::PauseOrFreezeOnWorkerThread(
     mojom::blink::FrameLifecycleState state,
-    bool is_in_back_forward_cache) {
+    bool is_in_back_forward_cache,
+    bool is_in_v8_interrupt) {
   DCHECK(IsCurrentThread());
   DCHECK(state == mojom::blink::FrameLifecycleState::kFrozen ||
          state == mojom::blink::FrameLifecycleState::kPaused);
@@ -943,6 +954,9 @@ void WorkerThread::PauseOrFreezeOnWorkerThread(
          state == mojom::blink::FrameLifecycleState::kFrozen);
 
   // Ensure we aren't trying to pause a worker that should be terminating.
+  if (is_shutdown_deferred_) {
+    return;
+  }
   {
     base::AutoLock locker(lock_);
     if (thread_state_ != ThreadState::kRunning)
@@ -969,6 +983,7 @@ void WorkerThread::PauseOrFreezeOnWorkerThread(
         Platform::Current()->CreateNestedMessageLoopRunner();
     auto weak_this = backing_thread_weak_factory_->GetWeakPtr();
     nested_runner_ = nested_runner.get();
+    is_paused_in_v8_interrupt_ = is_in_v8_interrupt;
     nested_runner->Run();
 
     // Careful `this` may be destroyed.
@@ -976,6 +991,12 @@ void WorkerThread::PauseOrFreezeOnWorkerThread(
       return;
     }
     nested_runner_ = nullptr;
+    is_paused_in_v8_interrupt_ = false;
+    // The worker is terminating rather than resuming. The pause handle is
+    // reset when shutdown runs.
+    if (is_shutdown_deferred_) {
+      return;
+    }
   }
   GlobalScope()->SetDefersLoadingForResourceFetchers(LoaderFreezeMode::kNone);
   GlobalScope()->SetIsInBackForwardCache(false);
@@ -1019,8 +1040,11 @@ void WorkerThread::PauseOrFreezeWithInterruptDataOnWorkerThread(
   }
 
   if (should_execute) {
+    // Only the first of the interrupt and the PostTask gets here, and
+    // `interrupt_data` may be destroyed in the nested loop.
     PauseOrFreezeOnWorkerThread(state,
-                                interrupt_data->is_in_back_forward_cache());
+                                interrupt_data->is_in_back_forward_cache(),
+                                interrupt_data->seen_interrupt());
   }
 }
 

@@ -31,8 +31,9 @@
 #pragma mark - Public methods.
 
 - (void)initializeOmaha {
-  OmahaService::Start(GetApplicationContext()->GetSharedURLLoaderFactory(),
-                      base::DoNothing());
+  ApplicationContext* applicationContext = GetApplicationContext();
+  applicationContext->GetOmahaService().Start(
+      applicationContext->GetSharedURLLoaderFactory());
 }
 
 - (void)registerForApplicationWillResignActiveNotification {

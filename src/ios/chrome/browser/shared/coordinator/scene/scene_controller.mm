@@ -4,6 +4,9 @@
 
 #import "ios/chrome/browser/shared/coordinator/scene/scene_controller.h"
 
+#import <optional>
+#import <utility>
+
 #import "base/check.h"
 #import "base/feature_list.h"
 #import "base/functional/callback_helpers.h"
@@ -13,13 +16,17 @@
 #import "base/metrics/histogram_functions.h"
 #import "base/notreached.h"
 #import "base/strings/sys_string_conversions.h"
+#import "base/task/thread_pool.h"
 #import "base/time/time.h"
 #import "base/trace_event/trace_event.h"
+#import "base/types/expected.h"
+#import "base/types/expected_macros.h"
 #import "components/breadcrumbs/core/breadcrumbs_status.h"
 #import "components/data_sharing/public/data_sharing_utils.h"
 #import "components/feature_engagement/public/event_constants.h"
 #import "components/feature_engagement/public/tracker.h"
 #import "components/password_manager/core/browser/ui/password_check_referrer.h"
+#import "components/password_manager/core/common/remote_actor/remote_actor_features.h"
 #import "components/prefs/pref_service.h"
 #import "components/signin/public/base/consent_level.h"
 #import "components/signin/public/base/signin_metrics.h"
@@ -31,6 +38,7 @@
 #import "components/version_info/version_info.h"
 #import "components/web_resource/web_resource_pref_names.h"
 #import "google_apis/gaia/gaia_id.h"
+#import "ios/chrome/app/actor_request.h"
 #import "ios/chrome/app/app_startup_parameters.h"
 #import "ios/chrome/app/application_delegate/app_state.h"
 #import "ios/chrome/app/application_delegate/startup_information.h"
@@ -44,6 +52,7 @@
 #import "ios/chrome/app/tests_hook.h"
 #import "ios/chrome/browser/app_store_rating/model/app_store_rating_scene_agent.h"
 #import "ios/chrome/browser/app_store_rating/model/features.h"
+#import "ios/chrome/browser/authentication/account_switching_promo/model/account_switching_promo_scene_agent.h"
 #import "ios/chrome/browser/authentication/age_mismatch_signout/coordinator/signin_account_capabilities_scene_agent.h"
 #import "ios/chrome/browser/authentication/signin/fullscreen_promo/model/fullscreen_signin_promo_scene_agent.h"
 #import "ios/chrome/browser/authentication/ui_bundled/change_profile/change_profile_authentication_continuation.h"
@@ -85,8 +94,15 @@
 #import "ios/chrome/browser/main/ui_bundled/incognito_blocker_scene_agent.h"
 #import "ios/chrome/browser/main/ui_bundled/ui_blocker_scene_agent.h"
 #import "ios/chrome/browser/main/ui_bundled/wrangled_browser.h"
+#import "ios/chrome/browser/menu/public/menu_action_type.h"
+#import "ios/chrome/browser/menu/public/menu_histograms.h"
 #import "ios/chrome/browser/metrics/model/tab_usage_recorder_browser_agent.h"
 #import "ios/chrome/browser/ntp/model/new_tab_page_tab_helper.h"
+#import "ios/chrome/browser/passwords/model/remote_actor/proto/remote_actor_password_upload_request.pb.h"
+#import "ios/chrome/browser/passwords/model/remote_actor/remote_actor_callback_util.h"
+#import "ios/chrome/browser/passwords/model/remote_actor/remote_actor_metrics.h"
+#import "ios/chrome/browser/passwords/model/remote_actor/remote_actor_payload_parser.h"
+#import "ios/chrome/browser/passwords/model/remote_actor/remote_actor_precondition_checker.h"
 #import "ios/chrome/browser/picture_in_picture/model/picture_in_picture_scene_agent.h"
 #import "ios/chrome/browser/policy/model/browser_management_service.h"
 #import "ios/chrome/browser/policy/model/browser_management_service_factory.h"
@@ -105,6 +121,7 @@
 #import "ios/chrome/browser/share_extension/model/share_extension_scene_agent.h"
 #import "ios/chrome/browser/shared/coordinator/default_browser_promo/non_modal_default_browser_promo_scheduler_scene_agent.h"
 #import "ios/chrome/browser/shared/coordinator/layout_guide/layout_guide_scene_agent.h"
+#import "ios/chrome/browser/shared/coordinator/scene/chrome_connection_options.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_controller+OTRProfileDeletion.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_controller_testing.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
@@ -141,13 +158,13 @@
 #import "ios/chrome/browser/shared/public/commands/qr_scanner_commands.h"
 #import "ios/chrome/browser/shared/public/commands/quick_delete_commands.h"
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
+#import "ios/chrome/browser/shared/public/commands/scene_sign_in_commands.h"
 #import "ios/chrome/browser/shared/public/commands/search_image_with_lens_command.h"
 #import "ios/chrome/browser/shared/public/commands/show_signin_command.h"
 #import "ios/chrome/browser/shared/public/commands/snackbar_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
 #import "ios/chrome/browser/signin/model/authentication_service_factory.h"
-#import "ios/chrome/browser/signin/model/authentication_service_observer_bridge.h"
 #import "ios/chrome/browser/signin/model/chrome_account_manager_service.h"
 #import "ios/chrome/browser/signin/model/chrome_account_manager_service_factory.h"
 #import "ios/chrome/browser/signin/model/constants.h"
@@ -160,15 +177,16 @@
 #import "ios/chrome/browser/tab_insertion/model/tab_insertion_browser_agent.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_grid_coordinator.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/tab_grid_coordinator_delegate.h"
+#import "ios/chrome/browser/universal_optout/model/eligibility_utils.h"
 #import "ios/chrome/browser/url_loading/model/scene_url_loading_service.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_browser_agent.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_params.h"
+#import "ios/chrome/browser/web_extension/ui_bundled/web_extension_error_scene_agent.h"
 #import "ios/chrome/browser/web_state_list/model/web_usage_enabler/web_usage_enabler_browser_agent.h"
 #import "ios/chrome/browser/whats_new/coordinator/promo/whats_new_scene_agent.h"
 #import "ios/chrome/browser/window_activities/model/window_activity_helpers.h"
 #import "ios/chrome/common/app_group/app_group_constants.h"
 #import "ios/chrome/common/app_group/app_group_utils.h"
-#import "ios/chrome/common/ui/reauthentication/reauthentication_module.h"
 #import "ios/chrome/grit/ios_strings.h"
 #import "ios/components/webui/web_ui_url_constants.h"
 #import "ios/public/provider/chrome/browser/cobalt/cobalt_api.h"
@@ -183,6 +201,7 @@
 #import "ui/base/device_form_factor.h"
 #import "ui/base/l10n/l10n_util.h"
 #import "ui/base/l10n/l10n_util_mac.h"
+#import "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #import "ui/base/page_transition_types.h"
 
 namespace {
@@ -301,6 +320,18 @@ GeminiAppSwitcherAccountStatus GetAppSwitcherAccountStatus(
   return GeminiAppSwitcherAccountStatus::kBothSignedOut;
 }
 
+// Decrypts `payload` and `nonce` on a background sequence and records the
+// parsing result metric.
+base::expected<remote_actor::proto::RemoteActorPasswordUploadRequest,
+               RemoteActorParsingError>
+DecryptRemoteActorPayload(std::string payload, std::string nonce) {
+  base::expected<remote_actor::proto::RemoteActorPasswordUploadRequest,
+                 RemoteActorParsingError>
+      result = ParseRemoteActorPayload(payload, nonce);
+  RecordRemoteActorPayloadParsingResult(result);
+  return result;
+}
+
 }  // namespace
 
 // If `params` is for a Dino game URL, update transition type to allow opening.
@@ -315,8 +346,7 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
 
 // TODO(crbug.com/429354805): Add method comments(!)
 
-@interface SceneController () <AuthenticationServiceObserving,
-                               ProfileStateObserver,
+@interface SceneController () <ProfileStateObserver,
                                SceneUIBlockerStateObserver,
                                SceneUIHandler,
                                SceneURLLoadingServiceDelegate,
@@ -344,9 +374,9 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   // This is used to ensure that the image search is only triggered when the BVC
   // is active.
   NSData* _imageSearchData;
-  // Observer for auth service status changes.
-  std::unique_ptr<AuthenticationServiceObserverBridge>
-      _authServiceObserverBridge;
+  // A property to track a pending Remote Actor credential sharing request
+  // across tab switcher dismissal.
+  std::optional<RemoteActorRequest> _remoteActorRequest;
   BOOL _handleExternalIntentsInProgress;
 }
 
@@ -460,8 +490,7 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
         agentFromScene:self.sceneState] logUserEnteredAppViaFirstPartyScheme];
   }
 
-  Browser* mainBrowser =
-      self.sceneState.browserProviderInterface.mainBrowserProvider.browser;
+  Browser* mainBrowser = self.sceneState.browserProviderInterface.mainBrowser;
   if (!mainBrowser) {
     return;
   }
@@ -495,7 +524,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
 #pragma mark - NSObject
 
 - (void)dealloc {
-  CHECK(!_authServiceObserverBridge);
   CHECK(!self.browserLifecycleManager, base::NotFatalUntil::M152);
 }
 
@@ -717,6 +745,10 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
       return ^{
         [weakSelf startGeminiFlowForAppSwitcherIntent];
       };
+    case REMOTE_ACTOR_CREDENTIAL_SHARING:
+      return ^{
+        [weakSelf handleRemoteActorCredentialSharing];
+      };
     default:
       return nil;
   }
@@ -770,7 +802,8 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
     return;
   }
 
-  if (urlLoadParams.disposition == WindowOpenDisposition::SWITCH_TO_TAB) {
+  if (urlLoadParams.disposition ==
+      ui::mojom::WindowOpenDisposition::kSwitchToTab) {
     // Check if it's already the displayed tab and no switch is necessary
     if (currentWebState &&
         currentWebState->GetVisibleURL() == urlLoadParams.web_params.url) {
@@ -813,7 +846,8 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
 
   if (shouldOpenNewTab) {
     [targetBVC appendTabAddedCompletion:tabOpenedCompletion];
-    urlLoadParams.disposition = WindowOpenDisposition::NEW_FOREGROUND_TAB;
+    urlLoadParams.disposition =
+        ui::mojom::WindowOpenDisposition::kNewForegroundTab;
     urlLoadParams.in_incognito = targetMode == ApplicationMode::INCOGNITO;
     UrlLoadingBrowserAgent::FromBrowser(targetInterface.browser)
         ->Load(urlLoadParams);
@@ -821,7 +855,7 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   }
 
   // Otherwise, load `urlLoadParams` in the current tab.
-  urlLoadParams.disposition = WindowOpenDisposition::CURRENT_TAB;
+  urlLoadParams.disposition = ui::mojom::WindowOpenDisposition::kCurrentTab;
   UrlLoadingBrowserAgent::FromBrowser(targetInterface.browser)
       ->Load(urlLoadParams);
   if (tabOpenedCompletion) {
@@ -885,12 +919,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   return browser->GetWebStateList()->empty();
 }
 
-#pragma mark - AuthenticationServiceObserving
-
-- (void)onServiceStatusChanged {
-  [self signoutIfNeeded];
-}
-
 #pragma mark - ProfileStateObserver
 
 - (void)profileState:(ProfileState*)profileState
@@ -902,8 +930,7 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
     _sceneState.prefs = [[SceneStatePrefs alloc]
         initWithProfileManager:manager
                    profileName:profileState.profile->GetProfileName()
-             sessionIdentifier:_sceneState.sceneSessionID
-                  sceneSession:_sceneState.scene.session];
+             sessionIdentifier:_sceneState.sceneSessionID];
     [_sceneState.incognitoState preferencesDidLoad];
   }
 
@@ -971,7 +998,13 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   WrangledBrowser* targetInterface = targetMode == ApplicationMode::NORMAL
                                          ? self.mainInterface
                                          : self.incognitoInterface;
-  _imageSearchData = [self.startupParameters imageSearchData];
+  AppStartupParameters* startupParameters = self.startupParameters;
+  _imageSearchData = [startupParameters imageSearchData];
+  if (startupParameters && startupParameters.remoteActorRequest) {
+    _remoteActorRequest = startupParameters.remoteActorRequest;
+  } else {
+    _remoteActorRequest.reset();
+  }
   ProceduralBlock startupCompletion =
       [self completionBlockForTriggeringAction:[self.startupParameters
                                                        postOpeningAction]];
@@ -1016,7 +1049,8 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
       BOOL isURLEmpty = urlLoadParams.web_params.url.is_empty();
       BOOL isBrowserEmpty = targetInterface.browser->GetWebStateList()->empty();
       BOOL shouldAvoidNewTab =
-          (urlLoadParams.disposition == WindowOpenDisposition::SWITCH_TO_TAB) ||
+          (urlLoadParams.disposition ==
+           ui::mojom::WindowOpenDisposition::kSwitchToTab) ||
           (self.NTPActionAfterTabSwitcherDismissal == OPEN_LATEST_TAB);
 
       if (isURLEmpty && shouldAvoidNewTab && !isBrowserEmpty) {
@@ -1245,6 +1279,16 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
     return;
   }
 
+  for (NSUserActivity* activity in sceneState.connectionOptions
+           .userActivities) {
+    std::optional<MenuScenarioHistogram> scenario =
+        GetMenuScenarioFromActivity(activity);
+    if (scenario.has_value()) {
+      RecordMenuAction(scenario.value(), MenuActionType::OpenInNewWindow);
+      break;
+    }
+  }
+
   base::UmaHistogramEnumeration(kMultiWindowOpenInNewWindowHistogram,
                                 sceneState.currentOrigin);
 }
@@ -1281,33 +1325,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
       userActivityBrowserAgent->Handle3DTouchApplicationShortcuts(shortcutItem);
   if (completionHandler) {
     completionHandler(handledShortcutItem);
-  }
-}
-
-// If sign-in is disabled, switch to the personal profile and sign-out.
-- (void)signoutIfNeeded {
-  AuthenticationService* authenticationService =
-      AuthenticationServiceFactory::GetForProfile(
-          self.sceneState.profileState.profile);
-  if (authenticationService->SigninEnabled()) {
-    return;
-  }
-  // If sign-in is disabled, switch to personal profile and sign-out.
-  if (!IsPersonalProfile(self.profile)) {
-    auto signoutSource = signin_metrics::ProfileSignout::kPrefChanged;
-    ChangeProfileContinuation continuation =
-        CreateChangeProfileSignoutContinuation(
-            signoutSource, /*force_snackbar_over_toolbar=*/false,
-            /*should_record_metrics=*/false,
-            /*snackbar_message_builder=*/{}, base::DoNothing());
-    signin::SwitchToPersonalProfile(self.sceneState,
-                                    ChangeProfileReason::kManagedAccountSignOut,
-                                    std::move(continuation));
-    return;
-  }
-  if (![self isSignedIn]) {
-    authenticationService->SignOut(signin_metrics::ProfileSignout::kPrefChanged,
-                                   nil);
   }
 }
 
@@ -1435,6 +1452,9 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
       if (accountParam.length == 0) {
         continue;
       }
+      // TODO(crbug.com/576575308): `FindGaiaIdForGoogleOneAccount` does not
+      // filter by `kRestrictAccountsToPatterns`, so `newGaiaID` may belong to a
+      // restricted account.
       newGaiaID = FindGaiaIdForGoogleOneAccount(accountParam);
       if (newGaiaID.empty()) {
         continue;
@@ -1542,16 +1562,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
       [sceneHandler openURLInNewTab:command];
       [self finishActivatingBrowserDismissingTabSwitcher];
     }
-
-    AuthenticationService* authenticationService =
-        AuthenticationServiceFactory::GetForProfile(
-            self.sceneState.profileState.profile);
-    _authServiceObserverBridge =
-        std::make_unique<AuthenticationServiceObserverBridge>(
-            authenticationService, self);
-    // The user may be signed-in while sign-in is disabled. In which case,
-    // we must sign the user out, potentially switching profile.
-    [self signoutIfNeeded];
   }
   if (level == SceneActivationLevelBackground) {
     [self recordWindowCreationForSceneState:self.sceneState];
@@ -1586,12 +1596,16 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   _mainCoordinator.tabGridDelegate = self;
   _mainCoordinator.sceneURLLoadingService = _sceneURLLoadingService.get();
 
+  BrowserCommandEndpoints commandEndpoints = {
+      .sceneEndpoint = _mainCoordinator,
+      .settingsEndpoint = _mainCoordinator,
+      .geminiEndpoint = _mainCoordinator,
+      .sceneSignInEndpoint = _mainCoordinator.sceneSignInEndpoint,
+  };
   self.browserLifecycleManager =
       [[BrowserLifecycleManager alloc] initWithProfile:profile
                                             sceneState:sceneState
-                                         sceneEndpoint:_mainCoordinator
-                                      settingsEndpoint:_mainCoordinator
-                                        geminiEndpoint:_mainCoordinator];
+                                      commandEndpoints:commandEndpoints];
 
   // Create and start the BVC.
   [self.browserLifecycleManager createMainCoordinatorAndInterface];
@@ -1680,23 +1694,25 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   // called.
   [self.sceneState.window makeKeyAndVisible];
 
-  // On iPad (iOS 26.4+), observe windowScene Light/Dark trait changes so that
-  // the appearance flip is propagated to any visible popover whose detached
-  // presentation window does not participate in normal trait propagation.
-  // TODO(crbug.com/507265316): Remove once UIKit propagates trait changes to
-  // popover presentation windows (tracked with Apple as FB22646087).
+  // On iPad (iOS 26.4 to < iOS 27), observe windowScene Light/Dark trait
+  // changes so that the appearance flip is propagated to any visible popover
+  // whose detached presentation window does not participate in normal trait
+  // propagation.
+  // TODO(crbug.com/507265316): Remove once the minimum supported version is
+  // iOS 27, where UIKit fixes FB22646087.
   if (@available(iOS 26.4, *)) {
-    if (ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET) {
+    if (!@available(iOS 27, *)) {
       UIWindowScene* windowScene = self.sceneState.window.windowScene;
-      if (windowScene) {
+      if (ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET &&
+          windowScene) {
         __weak __typeof(self) weakSelf = self;
+        UITraitChangeHandler handler =
+            ^(id<UITraitEnvironment> env, UITraitCollection* previous) {
+              [weakSelf propagateUserInterfaceStyleToPresentedViewControllers];
+            };
         [windowScene
             registerForTraitChanges:@[ UITraitUserInterfaceStyle.class ]
-                        withHandler:^(id<UITraitEnvironment> env,
-                                      UITraitCollection* previous) {
-                          [weakSelf
-                              propagateUserInterfaceStyleToPresentedViewControllers];
-                        }];
+                        withHandler:handler];
       }
     }
   }
@@ -1775,7 +1791,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
 
   _incognitoWebStateObserver.reset();
   _mainWebStateObserver.reset();
-  _authServiceObserverBridge.reset();
 
   // TODO(crbug.com/40778288): Consider moving this at the beginning of
   // teardownUI to indicate that the UI is about to be torn down and that the
@@ -1891,9 +1906,9 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   }
   self.sceneState.profileState.appState.fullscreenSigninPromoPresentedOnce =
       YES;
-  id<SceneCommands> sceneHandler = HandlerForProtocol(
-      self.mainInterface.browser->GetCommandDispatcher(), SceneCommands);
-  [sceneHandler showFullscreenSigninPromoWithCompletion:nil];
+  id<SceneSignInCommands> sceneSignInHandler = HandlerForProtocol(
+      self.mainInterface.browser->GetCommandDispatcher(), SceneSignInCommands);
+  [sceneSignInHandler showFullscreenSigninPromoWithCompletion:nil];
 }
 
 - (BOOL)canHandleIntents {
@@ -2055,6 +2070,11 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
       PolicyWatcherBrowserAgent::FromBrowser(self.mainInterface.browser);
   policyWatcherAgent->Initialize(policyChangeCommandsHandler);
 
+  if (AccountSwitchingPromoSceneAgent* accountSwitchingPromoAgent =
+          [AccountSwitchingPromoSceneAgent agentWithProfile:profile]) {
+    [sceneState addAgent:accountSwitchingPromoAgent];
+  }
+
   if (ShouldPromoManagerDisplayPromos()) {
     [sceneState addAgent:[[PromosManagerSceneAgent alloc]
                              initWithCommandDispatcher:mainCommandDispatcher]];
@@ -2097,11 +2117,14 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   }
 
   if (base::FeatureList::IsEnabled(switches::kCrossDeviceSignin)) {
+    id<SceneSignInCommands> sceneSignInHandler =
+        HandlerForProtocol(mainCommandDispatcher, SceneSignInCommands);
     [sceneState
         addAgent:[[CrossDeviceSigninSceneAgent alloc]
                      initWithSceneURLLoadingService:_sceneURLLoadingService
                                                         .get()
-                                       sceneHandler:sceneHandler]];
+                                       sceneHandler:sceneHandler
+                                 sceneSignInHandler:sceneSignInHandler]];
   }
 
   // Add Cobalt scene agent if the feature is enabled and the profile management
@@ -2112,6 +2135,10 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
     if (cobaltSceneAgent) {
       [sceneState addAgent:cobaltSceneAgent];
     }
+  }
+
+  if (universal_optout::IsGPCExtensionEnabled(profile)) {
+    [sceneState addAgent:[[WebExtensionErrorSceneAgent alloc] init]];
   }
 }
 
@@ -2124,14 +2151,10 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
 
   [_sceneState addAgent:[[UIBlockerSceneAgent alloc] init]];
   [_sceneState addAgent:[[IncognitoBlockerSceneAgent alloc] init]];
-  [_sceneState
-      addAgent:[[IncognitoReauthSceneAgent alloc]
-                   initWithReauthModule:[[ReauthenticationModule alloc] init]]];
+  [_sceneState addAgent:[[IncognitoReauthSceneAgent alloc] init]];
 
-  if (base::FeatureList::IsEnabled(switches::kBuildExternalPrivacyContext)) {
-    [_sceneState addAgent:[[SigninAccountCapabilitiesSceneAgent alloc]
-                              initWithSceneUIProvider:self]];
-  }
+  [_sceneState addAgent:[[SigninAccountCapabilitiesSceneAgent alloc]
+                            initWithSceneUIProvider:self]];
 
   [_sceneState addAgent:[[StartSurfaceSceneAgent alloc] init]];
   [_sceneState addAgent:[[SessionSavingSceneAgent alloc] init]];
@@ -2145,25 +2168,17 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
 }
 
 // Dismisses modal dialogs via the scene handler and optionally dismisses the
-// omnibox and Gemini.
+// omnibox and controls Gemini dismissal.
 - (void)dismissModalDialogsWithCompletion:(ProceduralBlock)completion
                            dismissOmnibox:(BOOL)dismissOmnibox
-                            dismissGemini:(BOOL)dismissGemini {
+                  geminiDismissalBehavior:
+                      (GeminiDismissalBehavior)geminiDismissalBehavior {
   id<SceneCommands> sceneHandler = HandlerForProtocol(
       self.currentBrowserForURLLoading->GetCommandDispatcher(), SceneCommands);
   [sceneHandler dismissModalDialogsWithCompletion:completion
                                    dismissOmnibox:dismissOmnibox
                                  dismissSnackbars:YES
-                                    dismissGemini:dismissGemini];
-}
-
-// Dismisses modal dialogs via the scene handler and optionally dismisses the
-// omnibox.
-- (void)dismissModalDialogsWithCompletion:(ProceduralBlock)completion
-                           dismissOmnibox:(BOOL)dismissOmnibox {
-  [self dismissModalDialogsWithCompletion:completion
-                           dismissOmnibox:dismissOmnibox
-                            dismissGemini:YES];
+                          geminiDismissalBehavior:geminiDismissalBehavior];
 }
 
 // Begins the process of activating the given current model, switching which BVC
@@ -2494,19 +2509,19 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
     dismissOmnibox = YES;
   }
 
-  BOOL dismissGemini = YES;
+  GeminiDismissalBehavior geminiDismissalBehavior =
+      GeminiDismissalBehavior::kDefault;
   if (targetMode != ApplicationModeForTabOpening::INCOGNITO) {
     TabOpeningPostOpeningAction postOpeningAction =
         self.startupParameters.postOpeningAction;
     if (postOpeningAction == START_GEMINI_AI_SUMMARIZATION ||
         postOpeningAction == TRIGGER_GEMINI_PROMO) {
-      dismissGemini = NO;
+      geminiDismissalBehavior = GeminiDismissalBehavior::kNone;
     }
   }
-
   [self dismissModalDialogsWithCompletion:dismissModalsCompletion
                            dismissOmnibox:dismissOmnibox
-                            dismissGemini:dismissGemini];
+                  geminiDismissalBehavior:geminiDismissalBehavior];
 }
 
 - (void)dismissModalsAndOpenMultipleTabsWithURLs:(const std::vector<GURL>&)URLs
@@ -2533,7 +2548,8 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
                            inIncognitoMode:incognitoMode
                                 completion:completion];
       }
-                         dismissOmnibox:dismissOmnibox];
+                         dismissOmnibox:dismissOmnibox
+                geminiDismissalBehavior:GeminiDismissalBehavior::kDefault];
 }
 
 // Note that the current tab of `browserCoordinator`'s BVC will normally be
@@ -2623,7 +2639,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
                                       }];
 }
 
-
 - (UrlLoadingBrowserAgent*)browserAgentForIncognito:(BOOL)incognito {
   if (incognito) {
     return UrlLoadingBrowserAgent::FromBrowser(self.incognitoInterface.browser);
@@ -2686,7 +2701,6 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
   }
 }
 
-// TODO(crbug.com/526644569): Handle user waiting for page to load.
 // Starts the Gemini flow when an App Switcher intent occurs.
 - (void)startGeminiFlowForAppSwitcherIntent {
   CHECK(IsAppSwitcherAISummarizationEnabled());
@@ -2721,11 +2735,100 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
 
   id<GeminiCommands> geminiHandler =
       HandlerForProtocol(browser->GetCommandDispatcher(), GeminiCommands);
-  [geminiHandler
-      startGeminiEntryFlowWithStartupState:startupState
-                        baseViewController:self.activeViewController
-                  showSnackbarOnCompletion:YES
-                                completion:nil];
+  [geminiHandler startGeminiEntryFlowWithStartupState:startupState
+                                   baseViewController:self.activeViewController
+                             showSnackbarOnCompletion:YES
+                                           completion:nil];
+}
+
+// Consumes and returns the pending Remote Actor request if one is available.
+- (std::optional<RemoteActorRequest>)consumePendingRemoteActorRequest {
+  if (_remoteActorRequest) {
+    return std::exchange(_remoteActorRequest, std::nullopt);
+  }
+  AppStartupParameters* startupParameters = self.startupParameters;
+  if (startupParameters && startupParameters.remoteActorRequest) {
+    return startupParameters.remoteActorRequest;
+  }
+  return std::nullopt;
+}
+
+// Handles a Remote Actor credential sharing request from an external app.
+- (void)handleRemoteActorCredentialSharing {
+  ASSIGN_OR_RETURN(RemoteActorRequest remoteActorRequest,
+                   [self consumePendingRemoteActorRequest], [] {});
+
+  if (remoteActorRequest.request.has_value()) {
+    [self processDecryptedRemoteActorRequest:*remoteActorRequest.request];
+    return;
+  }
+
+  __weak __typeof(self) weakSelf = self;
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
+      base::BindOnce(&DecryptRemoteActorPayload,
+                     std::move(remoteActorRequest.payload),
+                     std::move(remoteActorRequest.nonce)),
+      base::BindOnce(
+          [](SceneController* controller,
+             base::expected<
+                 remote_actor::proto::RemoteActorPasswordUploadRequest,
+                 RemoteActorParsingError> result) {
+            [controller handleParsedRemoteActorPayload:std::move(result)];
+          },
+          weakSelf));
+}
+
+// Handles the result of background decryption for a Remote Actor request.
+- (void)handleParsedRemoteActorPayload:
+    (base::expected<remote_actor::proto::RemoteActorPasswordUploadRequest,
+                    RemoteActorParsingError>)result {
+  ASSIGN_OR_RETURN(
+      remote_actor::proto::RemoteActorPasswordUploadRequest request,
+      std::move(result), [](RemoteActorParsingError) {});
+  [self processDecryptedRemoteActorRequest:request];
+}
+
+// Validates preconditions and presents the Remote Actor credential bottom sheet
+// for a decrypted `request`. Ignores add-password requests when
+// `kRemoteActorCredentialSharingSaveNewCredential` is disabled.
+- (void)processDecryptedRemoteActorRequest:
+    (const remote_actor::proto::RemoteActorPasswordUploadRequest&)request {
+  if (request.has_new_credential_options() &&
+      !password_manager::features::
+          RemoteActorCredentialSharingSaveNewCredentialEnabled()) {
+    return;
+  }
+  if (!self.currentInterface.browser) {
+    RecordRemoteActorPresentationFailed();
+    OpenGeminiCallbackURL(request.task_id(), RemoteActorCallbackStatus::kFailed,
+                          RemoteActorCallbackReason::kUploadFailed,
+                          base::DoNothing());
+    return;
+  }
+
+  base::expected<void, RemoteActorPreconditionError> preconditionResult =
+      CheckRemoteActorPreconditions(self.currentInterface.profile,
+                                    request.gaia_id());
+  if (!preconditionResult.has_value()) {
+    RemoteActorPreconditionCallbackParams callbackParams =
+        GetPreconditionFailureCallbackParams(preconditionResult.error());
+    OpenGeminiCallbackURL(request.task_id(), callbackParams.status,
+                          callbackParams.reason, base::DoNothing());
+    return;
+  }
+
+  CommandDispatcher* dispatcher =
+      self.currentInterface.browser->GetCommandDispatcher();
+  if (![dispatcher dispatchingForProtocol:@protocol(SceneCommands)]) {
+    RecordRemoteActorPresentationFailed();
+    OpenGeminiCallbackURL(request.task_id(), RemoteActorCallbackStatus::kFailed,
+                          RemoteActorCallbackReason::kUploadFailed,
+                          base::DoNothing());
+    return;
+  }
+  [HandlerForProtocol(dispatcher, SceneCommands)
+      showRemoteActorCredentialBottomSheetWithRequest:request];
 }
 
 // Returns the condition to check in order to show the `IncognitoIntertitial`
@@ -2957,38 +3060,50 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
 #pragma mark - Handling of Destroying the Incognito Profile
 
 - (void)willDestroyIncognitoProfile {
+  if (!_browserLifecycleManager) {
+    // Nothing to do if the UI has not yet been created.
+    return;
+  }
+
+  Browser* incognitoBrowser =
+      _browserLifecycleManager.incognitoInterface.browser;
+
   // Clear the Incognito Browser and notify the TabGrid that its otrBrowser
   // will be destroyed.
   self.mainCoordinator.incognitoBrowser = nil;
 
   if (breadcrumbs::IsEnabled(GetApplicationContext()->GetLocalState())) {
-    BreadcrumbManagerBrowserAgent::FromBrowser(self.incognitoInterface.browser)
+    BreadcrumbManagerBrowserAgent::FromBrowser(incognitoBrowser)
         ->SetLoggingEnabled(false);
   }
 
-  _incognitoWebStateObserver.reset();
-  [self.browserLifecycleManager willDestroyIncognitoProfile];
+  _incognitoWebStateObserver->Reset();
+  [_browserLifecycleManager willDestroyIncognitoProfile];
 }
 
 - (void)incognitoProfileCreated {
-  [self.browserLifecycleManager incognitoProfileCreated];
+  if (!_browserLifecycleManager) {
+    // Nothing to do if the UI has not yet been created.
+    return;
+  }
+
+  [_browserLifecycleManager incognitoProfileCreated];
+
+  Browser* incognitoBrowser =
+      _browserLifecycleManager.incognitoInterface.browser;
+  _incognitoWebStateObserver->Observe(incognitoBrowser->GetWebStateList());
 
   // There should be a new URL loading browser agent for the incognito browser,
   // so set the scene URL loading service on it.
-  UrlLoadingBrowserAgent::FromBrowser(self.incognitoInterface.browser)
+  UrlLoadingBrowserAgent::FromBrowser(incognitoBrowser)
       ->SetSceneService(_sceneURLLoadingService.get());
-  _incognitoWebStateObserver = std::make_unique<
-      base::ScopedObservation<WebStateList, WebStateListObserverBridge>>(
-      _webStateListForwardingObserver.get());
-  _incognitoWebStateObserver->Observe(
-      self.incognitoInterface.browser->GetWebStateList());
   if (self.currentInterface.incognito) {
     [self activateBVCAndMakeCurrentBVCPrimary];
   }
 
   // Always set the new otr Browser for the tablet or grid switcher.
   // Notify the TabGrid with the new Incognito Browser.
-  self.mainCoordinator.incognitoBrowser = self.incognitoInterface.browser;
+  self.mainCoordinator.incognitoBrowser = incognitoBrowser;
 }
 
 #pragma mark - iPad Popover Appearance Propagation
@@ -3004,8 +3119,8 @@ UrlLoadParams UpdateParamsForDinoGame(UrlLoadParams params) {
 // overrideUserInterfaceStyle are touched, so that intentional per-VC
 // overrides (e.g. a sheet that wants to stay light) are preserved.
 //
-// TODO(crbug.com/507265316): Remove once UIKit propagates trait changes to
-// popover presentation windows (tracked with Apple as FB22646087).
+// TODO(crbug.com/507265316): Remove once the minimum supported version is
+// iOS 27, where UIKit fixes FB22646087.
 - (void)propagateUserInterfaceStyleToPresentedViewControllers {
   UIWindow* window = self.sceneState.window;
   UIWindowScene* windowScene = window.windowScene;

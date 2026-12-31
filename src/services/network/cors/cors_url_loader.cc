@@ -51,6 +51,7 @@
 #include "services/network/public/cpp/is_potentially_trustworthy.h"
 #include "services/network/public/cpp/record_ontransfersizeupdate_utils.h"
 #include "services/network/public/cpp/request_mode.h"
+#include "services/network/public/cpp/shared_http_cache_util.h"
 #include "services/network/public/cpp/timing_allow_origin_parser.h"
 #include "services/network/public/mojom/device_bound_sessions.mojom-shared.h"
 #include "services/network/public/mojom/devtools_observer.mojom.h"
@@ -104,18 +105,13 @@ std::optional<PreflightRequiredReason> NeedsPreflight(
   if (!IsCorsSafelistedMethod(request.method))
     return PreflightRequiredReason::kDisallowedMethod;
 
-  bool is_ad_auction_trusted_signals_request =
-      request.trusted_params &&
-      request.trusted_params->is_ad_auction_trusted_signals_request;
-
   const bool is_revalidating_for_headers =
       base::FeatureList::IsEnabled(features::kSafeRevalidation)
           ? false
           : request.is_revalidating;
 
   if (!CorsUnsafeNotForbiddenRequestHeaderNames(
-           request.headers.GetHeaderVector(), is_revalidating_for_headers,
-           is_ad_auction_trusted_signals_request)
+           request.headers.GetHeaderVector(), is_revalidating_for_headers)
            .empty()) {
     return PreflightRequiredReason::kDisallowedHeader;
   }
@@ -306,7 +302,17 @@ MaybeCreateHttpResponseInfoForRendererAccessibleCache(
     const mojom::URLResponseHead& response_head,
     const ResourceRequest& request,
     const GURL& last_response_url,
+    int redirect_count,
     SharedResourceChecker& shared_resource_checker) {
+  // Redirected responses must not be cached in the Renderer Accessible HTTP
+  // Cache. Redirects involve multi-hop CORS checks, Timing-Allow-Origin
+  // propagation, tainted origin flags, and URL changes (request.url becomes the
+  // target URL rather than the initial requested URL), which are not preserved
+  // or validated when serving directly from the shared cache.
+  if (redirect_count > 0) {
+    return nullptr;
+  }
+
   const net::NetworkIsolationKey& network_isolation_key =
       isolation_info.network_isolation_key();
 
@@ -317,31 +323,7 @@ MaybeCreateHttpResponseInfoForRendererAccessibleCache(
     return nullptr;
   }
 
-  // Only static subresources (images, scripts, styles, and fonts) are supported
-  // for the initial launch of the Renderer Accessible HTTP Cache. These static
-  // assets represent the majority of cacheable subresources and have simple
-  // lifecycles. Other destinations are currently out of scope:
-  // - Documents: Handled by navigation loader with specific lifecycle and
-  //   security checks.
-  // - Media (audio/video): Frequently use range requests and streaming, which
-  //   are unsupported.
-  // - Workers (Dedicated/Shared/Service Workers): Have separate execution
-  //   lifecycles and update check mechanisms.
-  // - Fetches / XHR: Often contain dynamic, user-specific, or
-  //   authorization-dependent data.
-  if (request.destination != mojom::RequestDestination::kImage &&
-      request.destination != mojom::RequestDestination::kScript &&
-      request.destination != mojom::RequestDestination::kStyle &&
-      request.destination != mojom::RequestDestination::kFont) {
-    return nullptr;
-  }
-
-  // Only GET requests without Range headers can be cached in the Renderer
-  // Accessible HTTP Cache. Non-GET or range requests (which could be sent by a
-  // compromised renderer, or arise from future changes to renderer behavior)
-  // must not be stored.
-  if (request.method != net::HttpRequestHeaders::kGetMethod ||
-      request.headers.HasHeader(net::HttpRequestHeaders::kRange)) {
+  if (!IsRequestEligibleForSharedHttpCacheWrite(request)) {
     return nullptr;
   }
 
@@ -531,8 +513,10 @@ CorsURLLoader::CorsURLLoader(
 CorsURLLoader::~CorsURLLoader() {
   TRACE_EVENT("loading", "CorsURLLoader::~CorsURLLoader",
               net::NetLogWithSourceToFlow(net_log_));
-  // Reset pipes first to ignore possible subsequent callback invocations
-  // caused by `network_loader_`
+  // Must cancel an in-flight preflight before disconnecting pipes, then
+  // disconnect `network_client_receiver_` before `network_loader_` is
+  // destroyed to drop any subsequent callbacks.
+  preflight_check_handle_.reset();
   network_client_receiver_.reset();
 }
 
@@ -934,7 +918,7 @@ void CorsURLLoader::OnReceiveResponse(
     response_info_for_renderer_accessible_cache_ =
         MaybeCreateHttpResponseInfoForRendererAccessibleCache(
             isolation_info_, *response_head, request_, last_response_url_,
-            *context_->GetSharedResourceChecker());
+            redirect_count_, *context_->GetSharedResourceChecker());
   }
 #endif  // BUILDFLAG(ENABLE_DISK_CACHE_SQL_BACKEND)
 
@@ -1158,8 +1142,7 @@ CorsURLLoader::GetStorageAccessStatus() const {
       isolation_info_.top_frame_origin(),
       url_loader_util::CalculateCookieSettingOverrides(
           factory_cookie_setting_overrides_, devtools_cookie_setting_overrides_,
-          request_,
-          /*emit_metrics=*/false),
+          request_),
       /*cookie_partition_key=*/std::nullopt, request_.permissions_policy);
 }
 
@@ -1317,17 +1300,25 @@ bool CorsURLLoader::CheckPreflightRequired() {
 void CorsURLLoader::StartPreflightCheck() {
   mojo::PendingRemote<mojom::URLLoaderNetworkServiceObserver> remote_observer;
 
-  context_->cors_preflight_controller()->PerformPreflightCheck(
-      base::BindOnce(&CorsURLLoader::OnPreflightRequestComplete,
-                     weak_factory_.GetWeakPtr()),
-      request_id_, request_,
-      PreflightController::WithTrustedHeaderClient(
-          options_ & mojom::kURLLoadOptionUseHeaderClient),
-      context_->cors_non_wildcard_request_headers_support(), tainted_,
-      net::NetworkTrafficAnnotationTag(traffic_annotation_),
-      network_loader_factory_, isolation_info_,
-      weak_devtools_observer_factory_.GetWeakPtr(), net_log_,
-      context_->acam_preflight_spec_conformant(), std::move(remote_observer));
+  std::unique_ptr<PreflightController::PreflightCheckHandle> handle =
+      context_->cors_preflight_controller()->PerformPreflightCheck(
+          base::BindOnce(&CorsURLLoader::OnPreflightRequestComplete,
+                         weak_factory_.GetWeakPtr()),
+          request_id_, request_,
+          PreflightController::WithTrustedHeaderClient(
+              options_ & mojom::kURLLoadOptionUseHeaderClient),
+          context_->cors_non_wildcard_request_headers_support(), tainted_,
+          net::NetworkTrafficAnnotationTag(traffic_annotation_),
+          network_loader_factory_, isolation_info_,
+          weak_devtools_observer_factory_.GetWeakPtr(), net_log_,
+          context_->acam_preflight_spec_conformant(),
+          std::move(remote_observer));
+  // On a cache hit, `PerformPreflightCheck()` synchronously runs
+  // `OnPreflightRequestComplete()` (which can destroy `this`), so
+  // `preflight_check_handle_` must only be assigned when `handle` is non-null.
+  if (handle) {
+    preflight_check_handle_ = std::move(handle);
+  }
 }
 
 void CorsURLLoader::ReportCorsErrorToDevTools(const CorsErrorStatus& status,
@@ -1385,6 +1376,8 @@ void CorsURLLoader::OnPreflightRequestComplete(
     int net_error,
     std::optional<CorsErrorStatus> status,
     bool has_authorization_covered_by_wildcard) {
+  preflight_check_handle_.reset();
+
   has_authorization_covered_by_wildcard_ =
       has_authorization_covered_by_wildcard;
 

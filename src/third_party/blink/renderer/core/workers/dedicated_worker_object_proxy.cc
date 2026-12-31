@@ -46,14 +46,13 @@
 #include "third_party/blink/renderer/core/inspector/console_message.h"
 #include "third_party/blink/renderer/core/messaging/blink_transferable_message.h"
 #include "third_party/blink/renderer/core/workers/custom_event_message.h"
+#include "third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h"
 #include "third_party/blink/renderer/core/workers/dedicated_worker_messaging_proxy.h"
 #include "third_party/blink/renderer/core/workers/parent_execution_context_task_runners.h"
 #include "third_party/blink/renderer/core/workers/worker_global_scope.h"
 #include "third_party/blink/renderer/core/workers/worker_thread.h"
 #include "third_party/blink/renderer/platform/bindings/source_location.h"
-#include "third_party/blink/renderer/platform/bindings/source_location_copier.h"
 #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
-#include "third_party/blink/renderer/platform/wtf/cross_thread_copier_std.h"
 #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
 #include "third_party/blink/renderer/platform/wtf/functional.h"
 
@@ -91,16 +90,26 @@ void DedicatedWorkerObjectProxy::ProcessCustomEventFromWorkerObject(
 }
 
 void DedicatedWorkerObjectProxy::ProcessUnhandledException(
-    int exception_id,
+    uint64_t exception_id,
     WorkerThread* worker_thread) {
-  WorkerGlobalScope* global_scope =
-      To<WorkerGlobalScope>(worker_thread->GlobalScope());
+  DedicatedWorkerGlobalScope* global_scope =
+      To<DedicatedWorkerGlobalScope>(worker_thread->GlobalScope());
   global_scope->ExceptionUnhandled(exception_id);
 }
 
-void DedicatedWorkerObjectProxy::ReportException(const String& error_message,
-                                                 const SourceLocation* location,
-                                                 int exception_id) {
+void DedicatedWorkerObjectProxy::ProcessHandledException(
+    uint64_t exception_id,
+    WorkerThread* worker_thread) {
+  DedicatedWorkerGlobalScope* global_scope =
+      To<DedicatedWorkerGlobalScope>(worker_thread->GlobalScope());
+  global_scope->ExceptionHandled(exception_id);
+}
+
+void DedicatedWorkerObjectProxy::ReportExceptionToWorkerObject(
+    const String& error_message,
+    const SourceLocation* location,
+    uint64_t exception_id,
+    SanitizeScriptErrors sanitize_script_errors) {
   CrossThreadSourceLocation cross_thread_location =
       CrossThreadSourceLocation::From(location);
   PostCrossThreadTask(
@@ -108,7 +117,8 @@ void DedicatedWorkerObjectProxy::ReportException(const String& error_message,
       FROM_HERE,
       CrossThreadBindOnce(&DedicatedWorkerMessagingProxy::DispatchErrorEvent,
                           messaging_proxy_weak_ptr_, error_message,
-                          std::move(cross_thread_location), exception_id));
+                          std::move(cross_thread_location), exception_id,
+                          sanitize_script_errors));
 }
 
 void DedicatedWorkerObjectProxy::DidFailToFetchClassicScript() {

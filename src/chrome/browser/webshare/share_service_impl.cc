@@ -36,9 +36,9 @@
 #endif
 
 #if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+#include "chrome/browser/safe_browsing/db/v5_get_hash_protocol_manager_factory.h"
 #include "chrome/browser/safe_browsing/safe_browsing_service.h"
-#include "chrome/browser/safe_browsing/v5_get_hash_protocol_manager_factory.h"
-#include "components/safe_browsing/content/common/file_type_policies.h"
+#include "components/safe_browsing/content/common/file_type_policies/file_type_policies.h"
 #include "components/safe_browsing/core/browser/db/database_manager.h"
 #include "components/safe_browsing/core/browser/db/v5_get_hash_protocol_manager.h"
 #endif
@@ -49,9 +49,11 @@
 
 ShareServiceImpl::ShareServiceImpl(
     content::RenderFrameHost& render_frame_host,
-    mojo::PendingReceiver<blink::mojom::ShareService> receiver)
+    mojo::PendingReceiver<blink::mojom::ShareService> receiver,
+    base::SelfDeletingPassKey key)
     : content::DocumentService<blink::mojom::ShareService>(render_frame_host,
-                                                           std::move(receiver))
+                                                           std::move(receiver),
+                                                           key)
 #if BUILDFLAG(IS_CHROMEOS)
       ,
       sharesheet_client_(
@@ -79,7 +81,8 @@ void ShareServiceImpl::Create(
     return;
   }
 
-  new ShareServiceImpl(*render_frame_host, std::move(receiver));
+  base::MakeSelfDeleting<ShareServiceImpl>(*render_frame_host,
+                                           std::move(receiver));
 }
 
 // static
@@ -200,6 +203,12 @@ void ShareServiceImpl::Share(const std::string& title,
                              ShareCallback callback) {
   UMA_HISTOGRAM_ENUMERATION(kWebShareApiCountMetric, WebShareMethod::kShare);
 
+  if (!render_frame_host().IsActive()) {
+    VLOG(1) << "Cannot share from inactive frame";
+    std::move(callback).Run(blink::mojom::ShareError::PERMISSION_DENIED);
+    return;
+  }
+
   if (!render_frame_host().IsFeatureEnabled(
           network::mojom::PermissionsPolicyFeature::kWebShare)) {
     std::move(callback).Run(blink::mojom::ShareError::PERMISSION_DENIED);
@@ -211,6 +220,18 @@ void ShareServiceImpl::Share(const std::string& title,
     std::move(callback).Run(blink::mojom::ShareError::PERMISSION_DENIED);
     ReportBadMessageAndDeleteThis(
         "Web Share URL scheme must be http or https.");
+    return;
+  }
+
+  // A compromised renderer can call Share() directly, bypassing the check in
+  // NavigatorShare::share(), so the browser enforces user activation itself.
+  // Consume rather than test, so that a single gesture cannot be replayed into
+  // repeated share sheets. NavigatorShare::share() consumes its own copy with
+  // UserActivationUpdateScope::kCurrentRenderer, which leaves the browser-side
+  // state intact for this check.
+  if (!render_frame_host().ConsumeTransientUserActivation()) {
+    VLOG(1) << "Share without transient user activation";
+    std::move(callback).Run(blink::mojom::ShareError::PERMISSION_DENIED);
     return;
   }
 
@@ -264,7 +285,7 @@ void ShareServiceImpl::Share(const std::string& title,
   }
 
 #if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
-  DCHECK(!safe_browsing_request_);
+  CHECK(!safe_browsing_request_, base::NotFatalUntil::M162);
   if (should_check_url && g_browser_process->safe_browsing_service()) {
     auto* v5_manager =
         web_contents->GetBrowserContext()
@@ -274,7 +295,7 @@ void ShareServiceImpl::Share(const std::string& title,
     safe_browsing_request_.emplace(
         g_browser_process->safe_browsing_service()->database_manager(),
         v5_manager ? v5_manager->GetWeakPtr() : nullptr,
-        web_contents->GetLastCommittedURL(),
+        render_frame_host().GetLastCommittedURL(),
         base::BindOnce(&ShareServiceImpl::RunShareOperation,
                        weak_factory_.GetWeakPtr(), title, text, share_url,
                        std::move(files), std::move(callback)));
@@ -297,6 +318,12 @@ void ShareServiceImpl::RunShareOperation(
 #if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
   safe_browsing_request_.reset();
 #endif
+
+  if (!render_frame_host().IsActive()) {
+    VLOG(1) << "Cannot share from inactive frame";
+    std::move(callback).Run(blink::mojom::ShareError::PERMISSION_DENIED);
+    return;
+  }
 
   content::WebContents* web_contents =
       content::WebContents::FromRenderFrameHost(&render_frame_host());

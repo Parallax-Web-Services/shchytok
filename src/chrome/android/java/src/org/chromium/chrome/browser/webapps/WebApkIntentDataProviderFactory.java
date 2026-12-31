@@ -113,14 +113,7 @@ public class WebApkIntentDataProviderFactory {
         if (!TextUtils.isEmpty(shareDataActivityClassName)) {
             String subject = IntentUtils.safeGetStringExtra(intent, Intent.EXTRA_SUBJECT);
             String text = IntentUtils.safeGetStringExtra(intent, Intent.EXTRA_TEXT);
-            List<Uri> files = IntentUtils.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM);
-            if (files == null) {
-                Uri file = IntentUtils.safeGetParcelableExtra(intent, Intent.EXTRA_STREAM);
-                if (file != null) {
-                    files = new ArrayList<>();
-                    files.add(file);
-                }
-            }
+            List<Uri> files = WebappIntentUtils.safeGetStreamUris(intent);
             shareData = new ShareData(subject, text, files);
         }
 
@@ -377,7 +370,7 @@ public class WebApkIntentDataProviderFactory {
             }
         }
 
-        Pair<String, WebApkShareTarget> shareTargetActivityNameAndData =
+        Pair<@Nullable String, @Nullable WebApkShareTarget> shareTargetActivityNameAndData =
                 extractFirstShareTarget(webApkPackageName);
         WebApkShareTarget shareTarget = shareTargetActivityNameAndData.second;
         if (shareDataActivityClassName != null
@@ -507,7 +500,7 @@ public class WebApkIntentDataProviderFactory {
             int webApkVersionCode,
             long lastUpdateTime) {
         if (manifestStartUrl == null || webApkPackageName == null) {
-            Log.e(TAG, "Incomplete data provided: " + manifestStartUrl + ", " + webApkPackageName);
+            Log.e(TAG, "Incomplete data provided: %s, %s", manifestStartUrl, webApkPackageName);
             return null;
         }
 
@@ -717,7 +710,7 @@ public class WebApkIntentDataProviderFactory {
      * Returns the name of activity or activity alias in WebAPK which handles share intents, and the
      * data about the handler.
      */
-    private static Pair<String, WebApkShareTarget> extractFirstShareTarget(
+    private static Pair<@Nullable String, @Nullable WebApkShareTarget> extractFirstShareTarget(
             String webApkPackageName) {
         Intent shareIntent = new Intent();
         shareIntent.setAction(Intent.ACTION_SEND);

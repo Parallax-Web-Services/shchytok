@@ -78,6 +78,7 @@ def ios_builder(*, name, **kwargs):
 ci.builder(
     name = "Mac Builder",
     branch_selector = branches.selector.MAC_BRANCHES,
+    description_html = "Compiles Mac x64 release builds for triggered testers.",
     builder_spec = builder_config.builder_spec(
         gclient_config = builder_config.gclient_config(
             config = "chromium",
@@ -138,6 +139,7 @@ ci.builder(
 ci.builder(
     name = "Mac Builder (dbg)",
     branch_selector = branches.selector.MAC_BRANCHES,
+    description_html = "Compiles Mac x64 debug builds.",
     builder_spec = builder_config.builder_spec(
         gclient_config = builder_config.gclient_config(
             config = "chromium",
@@ -179,6 +181,7 @@ ci.builder(
 
 ci.builder(
     name = "mac-arm64-on-arm64-rel",
+    description_html = "Builds Mac ARM64 release builds natively on ARM64 machines.",
 
     # TODO(crbug.com/40172659): Expand to more branches when all M1 bots are
     # rosettaless.
@@ -265,6 +268,7 @@ ci.builder(
 ci.builder(
     name = "mac-arm64-rel",
     branch_selector = branches.selector.MAC_BRANCHES,
+    description_html = "Compiles Mac ARM64 release builds for triggered testers.",
     builder_spec = builder_config.builder_spec(
         gclient_config = builder_config.gclient_config(
             config = "chromium",
@@ -322,6 +326,7 @@ ci.builder(
 
 ci.builder(
     name = "mac-intel-on-arm64-rel",
+    description_html = "Builds Mac x64 release binaries on ARM64 machines.",
     builder_spec = builder_config.builder_spec(
         gclient_config = builder_config.gclient_config(
             config = "chromium",
@@ -362,6 +367,7 @@ ci.builder(
 ci.thin_tester(
     name = "mac13-arm64-rel-tests",
     branch_selector = branches.selector.MAC_BRANCHES,
+    description_html = "Runs macOS 13 tests on ARM64 machines.",
     parent = "ci/mac-arm64-rel",
     builder_spec = builder_config.builder_spec(
         execution_mode = builder_config.execution_mode.TEST,
@@ -439,7 +445,7 @@ ci.thin_tester(
     ),
     targets = targets.bundle(
         targets = [
-            "chromium_mac_gtests_no_nacl_mac14_arm",
+            "chromium_mac_gtests_no_nacl",
             "chromium_mac_rel_isolated_scripts",
         ],
         mixins = [
@@ -505,67 +511,19 @@ ci.thin_tester(
             "chromium_mac_rel_isolated_scripts",
         ],
         mixins = [
-            "mac_26_vm_optional",
+            "mac_15_arm64",
         ],
         per_test_modifications = {
-            # TODO(crbug.com/436628295): test fails on VM
-            "blink_web_tests": targets.per_test_modification(
-                mixins = "mac_15_arm64",
-                remove_mixins = "mac_26_vm_optional",
-            ),
-            # TODO(crbug.com/436628295): test fails on VM
-            "blink_wpt_tests": targets.per_test_modification(
-                mixins = "mac_15_arm64",
-                remove_mixins = "mac_26_vm_optional",
-            ),
             "browser_tests": targets.remove(
                 reason = "https://crbug.com/1406364",
             ),
-            # TODO(crbug.com/436628295): test fails on VM
-            "chromedriver_py_tests_headless_shell": targets.per_test_modification(
-                mixins = "mac_15_arm64",
-                remove_mixins = "mac_26_vm_optional",
+            "interactive_ui_tests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 8,
+                ),
             ),
-            # TODO(crbug.com/436628295): test fails on VM
-            "chromedriver_py_tests": targets.per_test_modification(
-                mixins = "mac_15_arm64",
-                remove_mixins = "mac_26_vm_optional",
-            ),
-            # https://crbug.com/514242886: Perf tests should not run in VMs
-            "components_perftests": targets.per_test_modification(
-                mixins = "mac_15_arm64",
-                remove_mixins = "mac_26_vm_optional",
-            ),
-            # TODO(crbug.com/436628295): tests are <3x slower on VM
-            "content_browsertests": targets.per_test_modification(
-                mixins = "mac_15_arm64",
-                remove_mixins = "mac_26_vm_optional",
-            ),
-            # TODO(crbug.com/436628295): test fails on VM
-            "headless_shell_wpt_tests": targets.per_test_modification(
-                mixins = "mac_15_arm64",
-                remove_mixins = "mac_26_vm_optional",
-            ),
-            # TODO(crbug.com/436628295): tests fails on VM when host OS
-            # is 26.4 while VM OS is 15.6.1
-            "interactive_ui_tests": targets.per_test_modification(
-                mixins = [
-                    targets.mixin(
-                        swarming = targets.swarming(
-                            shards = 8,
-                        ),
-                    ),
-                    "mac_15_arm64",
-                ],
-                remove_mixins = "mac_26_vm_optional",
-            ),
-            # TODO(crbug.com/500901289): tests are flaky on VM when host OS is 26+ while VM OS is 15.6.1
-            "sync_integration_tests": targets.per_test_modification(
-                mixins = [
-                    "mac_15_arm64",
-                    "ci_only",
-                ],
-                remove_mixins = "mac_26_vm_optional",
+            "sync_integration_tests": targets.mixin(
+                ci_only = True,
             ),
             "telemetry_perf_unittests": targets.mixin(
                 ci_only = True,
@@ -612,6 +570,9 @@ ci.thin_tester(
             "isolate_profile_data",
         ],
         per_test_modifications = {
+            "blink_unittests": targets.mixin(
+                enable_rts_filtering = True,
+            ),
             # TODO(crbug.com/436628295): test fails on VM
             "blink_web_tests": targets.per_test_modification(
                 mixins = "mac_26_arm64",
@@ -619,7 +580,12 @@ ci.thin_tester(
             ),
             # TODO(crbug.com/436628295): test fails on VM
             "blink_wpt_tests": targets.per_test_modification(
-                mixins = "mac_26_arm64",
+                mixins = [
+                    targets.mixin(
+                        enable_rts_filtering = True,
+                    ),
+                    "mac_26_arm64",
+                ],
                 remove_mixins = "mac_26_vm_optional",
             ),
             "browser_tests": targets.per_test_modification(
@@ -637,6 +603,9 @@ ci.thin_tester(
                 ],
                 remove_mixins = "mac_26_vm_optional",
             ),
+            "chrome_wpt_tests": targets.mixin(
+                enable_rts_filtering = True,
+            ),
             # TODO(crbug.com/436628295): test fails on VM
             "chromedriver_py_tests_headless_shell": targets.per_test_modification(
                 mixins = "mac_26_arm64",
@@ -652,28 +621,46 @@ ci.thin_tester(
                 mixins = "mac_26_arm64",
                 remove_mixins = "mac_26_vm_optional",
             ),
+            "components_unittests": targets.mixin(
+                enable_rts_filtering = True,
+            ),
             # TODO(crbug.com/436628295): tests are <3x slower on VM
             "content_browsertests": targets.per_test_modification(
-                mixins = "mac_26_arm64",
+                mixins = [
+                    targets.mixin(
+                        enable_rts_filtering = True,
+                    ),
+                    "mac_26_arm64",
+                ],
                 remove_mixins = "mac_26_vm_optional",
+            ),
+            "content_unittests": targets.mixin(
+                enable_rts_filtering = True,
+                swarming = targets.swarming(
+                    shards = 2,
+                ),
+            ),
+            "extensions_unittests": targets.mixin(
+                enable_rts_filtering = True,
+            ),
+            "headless_browsertests": targets.mixin(
+                enable_rts_filtering = True,
             ),
             # TODO(crbug.com/436628295): test fails on VM
             "headless_shell_wpt_tests": targets.per_test_modification(
                 mixins = "mac_26_arm64",
                 remove_mixins = "mac_26_vm_optional",
             ),
-            # TODO(crbug.com/436628295): tests fails on VM when host OS
-            # is 26.4 while VM OS is 15.6.1
-            "interactive_ui_tests": targets.per_test_modification(
-                mixins = [
-                    targets.mixin(
-                        swarming = targets.swarming(
-                            shards = 8,
-                        ),
-                    ),
-                    "mac_26_arm64",
+            "interactive_ui_tests": targets.mixin(
+                # TODO(b/580867054): Remove filter once Mac VM display size is
+                # increased.
+                args = [
+                    "--test-launcher-filter-file=../../testing/buildbot/filters/mac.mac26-arm64-rel.interactive_ui_tests.filter",
                 ],
-                remove_mixins = "mac_26_vm_optional",
+                enable_rts_filtering = True,
+                swarming = targets.swarming(
+                    shards = 16,
+                ),
             ),
             # TODO(crbug.com/500901289): tests are flaky on VM when host OS is 26+ while VM OS is 15.6.1
             "sync_integration_tests": targets.per_test_modification(
@@ -685,6 +672,9 @@ ci.thin_tester(
             ),
             "telemetry_perf_unittests": targets.mixin(
                 ci_only = True,
+            ),
+            "updater_tests": targets.mixin(
+                enable_rts_filtering = True,
             ),
         },
     ),
@@ -700,6 +690,7 @@ ci.thin_tester(
 ci.thin_tester(
     name = "Mac13 Tests",
     branch_selector = branches.selector.MAC_BRANCHES,
+    description_html = "Runs macOS 13 tests on Intel x64 machines.",
     parent = "ci/Mac Builder",
     builder_spec = builder_config.builder_spec(
         execution_mode = builder_config.execution_mode.TEST,
@@ -745,8 +736,8 @@ ci.thin_tester(
             "browser_tests": targets.mixin(
                 ci_only = True,
                 swarming = targets.swarming(
-                    # crbug.com/1361887, crbug.com/509389281
-                    shards = 40,
+                    # crbug.com/1361887, crbug.com/509389281, crbug.com/563035821
+                    shards = 50,
                 ),
             ),
             "content_browsertests": targets.mixin(
@@ -756,7 +747,7 @@ ci.thin_tester(
             ),
             "interactive_ui_tests": targets.mixin(
                 swarming = targets.swarming(
-                    shards = 8,
+                    shards = 11,
                 ),
             ),
             "sync_integration_tests": targets.mixin(
@@ -1133,7 +1124,7 @@ ci.thin_tester(
                     "--disable-features=InitialWebUI,WebUIReloadButton,SkipIPCChannelPausingForNonGuests,WebUIInProcessResourceLoadingV2,InitialWebUISyncNavStartToCommit",
                 ],
                 swarming = targets.swarming(
-                    shards = 4,
+                    shards = 8,
                 ),
             ),
             "unit_tests": targets.mixin(
@@ -1326,6 +1317,28 @@ ios_builder(
             "xcode_27_main",
             "xctest",
         ],
+        per_test_modifications = {
+            # TODO(crbug.com/583893443): Re-enable on CQ once sharding works
+            # reliably with iOS test runner crash retries.
+            "components_unittests iPad (A16) 27.0": targets.mixin(
+                ci_only = True,
+            ),
+            "components_unittests iPhone 16 26.5": targets.mixin(
+                ci_only = True,
+            ),
+            "components_unittests iPhone 16 27.0": targets.mixin(
+                ci_only = True,
+            ),
+            "ios_chrome_unittests iPad (A16) 27.0": targets.mixin(
+                ci_only = True,
+            ),
+            "ios_chrome_unittests iPhone 16 26.5": targets.mixin(
+                ci_only = True,
+            ),
+            "ios_chrome_unittests iPhone 16 27.0": targets.mixin(
+                ci_only = True,
+            ),
+        },
     ),
     cpu = cpu.ARM64,
     console_view_entry = [
@@ -1483,4 +1496,39 @@ ios_builder(
             short_name = "non",
         ),
     ],
+)
+
+ci.builder(
+    name = "mac-webdriver-bidi-rel",
+    description_html = "Builder for WebDriver BiDi implementation",
+    builder_spec = builder_config.copy_from("ci/mac-arm64-rel"),
+    gn_args = "ci/mac-arm64-rel",
+    targets = targets.bundle(
+        targets = [
+            "webdriver_bidi_e2e_tests",
+            "webdriver_bidi_unittests",
+        ],
+        mixins = [
+            # crbug.com/574161395: The E2E tests start a new browser for each
+            # test. On Mac VMs the browser start stalls for minutes at a time,
+            # and the VMs have no GPU, which breaks screenshot tests. Run on
+            # bare metal only.
+            "mac_26_arm64",
+        ],
+        per_test_modifications = {
+            "webdriver_bidi_e2e_tests": targets.mixin(
+                swarming = targets.swarming(
+                    shards = 8,
+                ),
+            ),
+        },
+    ),
+    builderless = True,
+    cpu = cpu.ARM64,
+    console_view_entry = consoles.console_view_entry(
+        category = "webdriver",
+        short_name = "bidi",
+    ),
+    cq_mirrors_console_view = "mirrors",
+    contact_team_email = "chrome-devtools@google.com",
 )

@@ -17,6 +17,7 @@
 #include "content/browser/code_cache/generated_code_cache_context.h"
 #include "content/browser/devtools/devtools_instrumentation.h"
 #include "content/browser/devtools/shared_worker_devtools_manager.h"
+#include "content/browser/file_system_access/file_system_access_manager_impl.h"
 #include "content/browser/loader/url_loader_factory_utils.h"
 #include "content/browser/network/cross_origin_embedder_policy_reporter.h"
 #include "content/browser/process_lock.h"
@@ -93,20 +94,6 @@ enum class SharedWorkerHostDestructionSource {
 void RecordDestructionSource(SharedWorkerHostDestructionSource source) {
   base::UmaHistogramEnumeration("Content.SharedWorker.Host.DestructionSource",
                                 source);
-}
-
-net::IsolationInfo ComputeIsolationInfoWithPartition(
-    const blink::StorageKey& storage_key,
-    net::NetworkIsolationPartition partition) {
-  net::IsolationInfo isolation_info = storage_key.ToPartialNetIsolationInfo();
-  if (partition != net::NetworkIsolationPartition::kGeneral &&
-      !isolation_info.IsEmpty()) {
-    return net::IsolationInfo::Create(
-        isolation_info.request_type(), *isolation_info.top_frame_origin(),
-        *isolation_info.frame_origin(), isolation_info.site_for_cookies(),
-        isolation_info.nonce(), partition);
-  }
-  return isolation_info;
 }
 
 }  // namespace
@@ -198,8 +185,9 @@ SharedWorkerHost::SharedWorkerHost(
       reporting_source_(base::UnguessableToken::Create()),
       creator_policy_container_host_(std::move(creator_policy_container_host)),
       network_restrictions_id_(base::UnguessableToken::Create()) {
-  DCHECK(GetProcessHost());
-  DCHECK(GetProcessHost()->IsInitializedAndNotDead());
+  CHECK(GetProcessHost(), base::NotFatalUntil::M160);
+  CHECK(GetProcessHost()->IsInitializedAndNotDead(), base::NotFatalUntil::M160);
+  CHECK(creator_policy_container_host_);
 
   GetProcessHost()->AddObserver(this);
 
@@ -256,7 +244,7 @@ SharedWorkerHost::~SharedWorkerHost() {
 }
 
 RenderProcessHost* SharedWorkerHost::GetProcessHost() const {
-  DCHECK(site_instance_->HasProcess());
+  CHECK(site_instance_->HasProcess(), base::NotFatalUntil::M160);
   return site_instance_->GetProcess();
 }
 
@@ -264,13 +252,16 @@ void SharedWorkerHost::Start(
     mojo::PendingRemote<blink::mojom::SharedWorkerFactory> factory,
     blink::mojom::FetchClientSettingsObjectPtr
         outside_fetch_client_settings_object,
+    mojo::PendingRemote<blink::mojom::OutsideContextCSPViolationReporter>
+        outside_settings_reporter,
     ContentBrowserClient* client,
     WorkerScriptFetcherResult result) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
-  DCHECK(!started_);
-  DCHECK(result.main_script_load_params);
-  DCHECK(result.subresource_loader_factories);
-  DCHECK(!result.subresource_loader_factories->pending_default_factory());
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+  CHECK(!started_, base::NotFatalUntil::M160);
+  CHECK(result.main_script_load_params, base::NotFatalUntil::M160);
+  CHECK(result.subresource_loader_factories, base::NotFatalUntil::M160);
+  CHECK(!result.subresource_loader_factories->pending_default_factory(),
+        base::NotFatalUntil::M160);
 
   started_ = true;
   final_response_url_ = result.final_response_url;
@@ -286,25 +277,10 @@ void SharedWorkerHost::Start(
   if (result.final_response_url.SchemeIsLocal()) {
     // TODO(crbug.com/40053797): Inherit from the file creator instead
     // once creator policies are persisted through the filesystem store.
-    if (creator_policy_container_host_) {
-      worker_client_security_state_ =
-          DeriveClientSecurityState(creator_policy_container_host_->policies(),
-                                    LocalNetworkAccessRequestContext::kWorker);
-    } else {
-      // Create a maximally restricted client security state if the policy
-      // container is missing.
-      worker_client_security_state_ = network::mojom::ClientSecurityState::New(
-          network::CrossOriginEmbedderPolicy(
-              network::mojom::CrossOriginEmbedderPolicyValue::kRequireCorp),
-          /*is_web_secure_context=*/false,
-          network::mojom::IPAddressSpace::kUnknown,
-          network::mojom::LocalNetworkAccessRequestPolicy::kBlock,
-          network::DocumentIsolationPolicy(
-              network::mojom::DocumentIsolationPolicyValue::
-                  kIsolateAndRequireCorp));
-    }
-
-    policy_container_host = std::move(creator_policy_container_host_);
+    worker_client_security_state_ =
+        DeriveClientSecurityState(creator_policy_container_host_->policies(),
+                                  LocalNetworkAccessRequestContext::kWorker);
+    policy_container_host = creator_policy_container_host_;
   } else {
     CHECK(result.main_script_load_params->response_head);
 
@@ -316,18 +292,8 @@ void SharedWorkerHost::Start(
           /*frame_tree_node=*/std::nullopt);
     }
 
-    PolicyContainerPolicies policies;
-    if (base::FeatureList::IsEnabled(
-            features::kServiceWorkerDropHandleForCSPSandboxedWorker)) {
-      policies = std::move(result.policy_container_policies);
-    } else {
-      // https://html.spec.whatwg.org/C/#creating-a-policy-container-from-a-fetch-response
-      // This does not parse the referrer policy, which will be updated in
-      // `SharedWorkerGlobalScope::Initialize()`.
-      policies = PolicyContainerPolicies(
-          result.final_response_url,
-          result.main_script_load_params->response_head.get(), nullptr);
-    }
+    PolicyContainerPolicies policies =
+        std::move(result.policy_container_policies);
 
     // A worker context can only be secure if its creator also is.
     if (!creator_policy_container_host_->policies().is_web_secure_context) {
@@ -404,7 +370,8 @@ void SharedWorkerHost::Start(
       instance_.url(), std::move(options),
       mojo::Clone(content_security_policies_),
       std::move(outside_fetch_client_settings_object),
-      instance_.same_site_cookies(), instance_.extended_lifetime()));
+      std::move(outside_settings_reporter), instance_.same_site_cookies(),
+      instance_.extended_lifetime(), instance_.permissions_policy()));
 
   auto renderer_preferences = blink::RendererPreferences();
   UpdateRendererPreferencesForWorkerHelper(
@@ -438,15 +405,27 @@ void SharedWorkerHost::Start(
   result.subresource_loader_factories->set_bypass_redirect_checks(
       bypass_redirect_checks);
 
-  // A worker sandboxed without `allow-same-origin` has an opaque origin and
-  // is not eligible to use service workers (mirroring
-  // `NavigationRequest::CommitNavigation()`).
-  if (base::FeatureList::IsEnabled(
-          features::kServiceWorkerDropHandleForCSPSandboxedWorker) &&
-      service_worker_handle_ &&
-      (policy_container_host->policies().sandbox_flags &
-       network::mojom::WebSandboxFlags::kOrigin) ==
-          network::mojom::WebSandboxFlags::kOrigin) {
+  // A worker sandboxed without `allow-same-origin`, or created by an
+  // opaque-origin context, runs with an opaque origin and must never receive
+  // the CacheStorageSideDataWriter for its precursor origin's CacheStorage
+  // entry. This is a security fix with no web-observable behavior and is not
+  // behind a kill switch.
+  const bool is_csp_sandboxed =
+      IsSandboxedToOpaqueOrigin(policy_container_host->policies());
+  const bool has_opaque_storage_key = GetWorkerStorageKey().origin().opaque();
+  if (is_csp_sandboxed || has_opaque_storage_key) {
+    result.main_script_load_params->response_head
+        ->cache_storage_side_data_writer.reset();
+  }
+  // An opaque-origin worker is not eligible to use service workers (mirroring
+  // `NavigationRequest::CommitNavigation()`). For an opaque StorageKey the
+  // interceptor never created a ServiceWorkerClient, so dropping the handle is
+  // unconditional; only the CSP-sandbox-derived drop is web-observable and
+  // guarded by the kill switch.
+  if (has_opaque_storage_key ||
+      (is_csp_sandboxed &&
+       base::FeatureList::IsEnabled(
+           features::kServiceWorkerDropHandleForCSPSandboxedWorker))) {
     service_worker_handle_.reset();
   }
 
@@ -467,11 +446,7 @@ void SharedWorkerHost::Start(
     std::tie(container_info, controller) =
         service_worker_handle_->scoped_service_worker_client()
             ->CommitResponseAndRelease(
-                /*rfh_id=*/std::nullopt,
-                base::FeatureList::IsEnabled(
-                    features::kServiceWorkerDropHandleForCSPSandboxedWorker)
-                    ? policy_container_host->policies()
-                    : result.policy_container_policies,
+                /*rfh_id=*/std::nullopt, policy_container_host->policies(),
                 std::move(coep_reporter), std::move(dip_reporter),
                 ukm_source_id());
   }
@@ -508,8 +483,7 @@ void SharedWorkerHost::Start(
   factory_->CreateSharedWorker(
       std::move(info), token_, instance_.creator_storage_key(),
       instance_.worker_storage_key().origin(),
-      creator_policy_container_host_ &&
-          creator_policy_container_host_->policies().is_web_secure_context,
+      creator_policy_container_host_->policies().is_web_secure_context,
       GetContentClient()->browser()->GetUserAgent(),
       GetContentClient()->browser()->GetUserAgentMetadata(),
       devtools_handle_->pause_on_start(), devtools_handle_->dev_tools_token(),
@@ -540,8 +514,8 @@ void SharedWorkerHost::Start(
 mojo::PendingRemote<network::mojom::URLLoaderFactory>
 SharedWorkerHost::CreateNetworkFactoryForSubresources(
     bool* bypass_redirect_checks) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
-  DCHECK(bypass_redirect_checks);
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+  CHECK(bypass_redirect_checks, base::NotFatalUntil::M160);
 
   network::mojom::URLLoaderFactoryParamsPtr factory_params =
       CreateNetworkFactoryParamsForSubresources();
@@ -557,7 +531,7 @@ SharedWorkerHost::CreateNetworkFactoryForSubresources(
       url_loader_factory::ContentClientParams(
           GetProcessHost()->GetBrowserContext(),
           /*frame=*/nullptr, GetProcessHost()->GetDeprecatedID(), origin,
-          GetWorkerStorageKey().ToPartialNetIsolationInfo(),
+          ComputeIsolationInfoForNetworkRequest(/*is_websocket_request=*/false),
           ukm::SourceIdObj::FromInt64(ukm_source_id_), bypass_redirect_checks),
       devtools_instrumentation::WillCreateURLLoaderFactoryParams::
           ForSharedWorker(this));
@@ -583,7 +557,7 @@ SharedWorkerHost::CreateNetworkFactoryParamsForSubresources() {
   network::mojom::URLLoaderFactoryParamsPtr factory_params =
       URLLoaderFactoryParamsHelper::CreateForWorker(
           GetProcessHost(), origin_lock,
-          GetWorkerStorageKey().ToPartialNetIsolationInfo(),
+          ComputeIsolationInfoForNetworkRequest(/*is_websocket_request=*/false),
           std::move(coep_reporter), std::move(dip_reporter),
           GetStoragePartitionImpl()
               ->CreateURLLoaderNetworkObserverForServiceOrSharedWorker(
@@ -616,7 +590,7 @@ blink::mojom::PermissionStatus SharedWorkerHost::GetPermissionStatus(
 void SharedWorkerHost::BindCacheStorageForBucket(
     const storage::BucketInfo& bucket,
     mojo::PendingReceiver<blink::mojom::CacheStorage> receiver) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   BindCacheStorageInternal(std::move(receiver), bucket.ToBucketLocator());
 }
 
@@ -721,7 +695,7 @@ void SharedWorkerHost::AllowWebLocks(const GURL& url,
 
 void SharedWorkerHost::CreateWebTransportConnector(
     mojo::PendingReceiver<blink::mojom::WebTransportConnector> receiver) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   const url::Origin origin = GetWorkerStorageKey().origin();
   mojo::MakeSelfOwnedReceiver(
       std::make_unique<WebTransportConnectorImpl>(
@@ -733,7 +707,7 @@ void SharedWorkerHost::CreateWebTransportConnector(
 
 void SharedWorkerHost::CreateWebSocketConnector(
     mojo::PendingReceiver<blink::mojom::WebSocketConnector> receiver) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   const blink::StorageKey& storage_key = GetWorkerStorageKey();
 
   mojo::MakeSelfOwnedReceiver(
@@ -741,42 +715,42 @@ void SharedWorkerHost::CreateWebSocketConnector(
           GlobalRenderFrameHostId(GetProcessHost()->GetID(),
                                   IPC::mojom::kRoutingIdNone),
           WeakDocumentPtr(), storage_key.origin(),
-          ComputeIsolationInfoForWebSocket(),
+          ComputeIsolationInfoForNetworkRequest(/*is_websocket_request=*/true),
           worker_client_security_state_->Clone(),
           net::StorageAccessApiStatus::kNone, network_restrictions_id_,
           GetDevToolsToken()),
       std::move(receiver));
 }
 
-net::IsolationInfo SharedWorkerHost::ComputeIsolationInfoForWebSocket() const {
+net::IsolationInfo SharedWorkerHost::ComputeIsolationInfoForNetworkRequest(
+    bool is_websocket_request) const {
   const blink::StorageKey& storage_key = GetWorkerStorageKey();
   net::IsolationInfo isolation_info = storage_key.ToPartialNetIsolationInfo();
 
-  base::UmaHistogramBoolean(
-      "Content.SharedWorker.WebSocket.DoesRequireCrossSiteRequestForCookies",
-      instance_.DoesRequireCrossSiteRequestForCookies());
+  if (is_websocket_request) {
+    base::UmaHistogramBoolean(
+        "Content.SharedWorker.WebSocket.DoesRequireCrossSiteRequestForCookies",
+        instance_.DoesRequireCrossSiteRequestForCookies());
+  }
 
   if (instance_.DoesRequireCrossSiteRequestForCookies()) {
-    if (base::FeatureList::IsEnabled(
-            features::kRestrictSharedWorkerWebSocketCrossSiteCookies)) {
-      // If the worker requires cross-site cookie semantics (e.g. a worker in a
-      // third-party context or created via the Storage Access API), we must
-      // ensure that the SiteForCookies is null. This prevents the network
-      // service from incorrectly attaching SameSite=Strict/Lax cookies to the
-      // WebSocket handshake.
-      CHECK(!isolation_info.IsEmpty());
-      isolation_info = net::IsolationInfo::Create(
-          isolation_info.request_type(), *isolation_info.top_frame_origin(),
-          *isolation_info.frame_origin(), net::SiteForCookies(),
-          isolation_info.nonce());
-    }
+    // If the worker requires cross-site cookie semantics (e.g. a worker in a
+    // third-party context or created via the Storage Access API), we must
+    // ensure that the SiteForCookies is null. This prevents the network service
+    // from incorrectly attaching SameSite=Strict/Lax or first-party CHIPS
+    // cookies to the request.
+    CHECK(!isolation_info.IsEmpty());
+    isolation_info = net::IsolationInfo::Create(
+        isolation_info.request_type(), *isolation_info.top_frame_origin(),
+        *isolation_info.frame_origin(), net::SiteForCookies(),
+        isolation_info.nonce(), GetNetworkIsolationPartition());
   }
   return isolation_info;
 }
 
 void SharedWorkerHost::BindCacheStorage(
     mojo::PendingReceiver<blink::mojom::CacheStorage> receiver) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   BindCacheStorageInternal(
       std::move(receiver),
       storage::BucketLocator::ForDefaultBucket(GetWorkerStorageKey()));
@@ -784,7 +758,7 @@ void SharedWorkerHost::BindCacheStorage(
 
 void SharedWorkerHost::CreateBroadcastChannelProvider(
     mojo::PendingReceiver<blink::mojom::BroadcastChannelProvider> receiver) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
 
   auto* storage_partition_impl = GetStoragePartitionImpl();
 
@@ -798,12 +772,17 @@ void SharedWorkerHost::CreateBroadcastChannelProvider(
 
 void SharedWorkerHost::CreateBlobUrlStoreProvider(
     mojo::PendingReceiver<blink::mojom::BlobURLStore> receiver) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
 
   auto* storage_partition_impl = GetStoragePartitionImpl();
 
+  // Pass `instance().renderer_origin()` rather than
+  // `instance().worker_storage_key().origin()` because when
+  // `kDataUrlWorkerOpaqueOrigin` is disabled, a data: URL shared worker's
+  // `worker_storage_key_.origin()` remains non-opaque while its renderer-side
+  // origin is opaque. We must use the origin actually used by the renderer.
   storage_partition_impl->GetBlobUrlRegistry()->AddReceiver(
-      GetWorkerStorageKey(), instance().worker_storage_key().origin(),
+      GetWorkerStorageKey(), instance().renderer_origin(),
       GetProcessHost()->GetDeprecatedID(), std::move(receiver),
       /*context_type_for_debugging=*/"Shared Worker",
       base::BindRepeating(
@@ -818,10 +797,12 @@ void SharedWorkerHost::CreateBlobUrlStoreProvider(
       base::BindRepeating([]() -> bool { return false; }),
       !(GetContentClient()->browser()->IsBlobUrlPartitioningEnabled(
           GetProcessHost()->GetBrowserContext())),
-      base::FeatureList::IsEnabled(blink::features::kDataUrlWorkerOpaqueOrigin)
-          ? storage::BlobURLValidityCheckBehavior::DEFAULT
-          : storage::BlobURLValidityCheckBehavior::
-                ALLOW_OPAQUE_ORIGIN_STORAGE_KEY_MISMATCH);
+      (!base::FeatureList::IsEnabled(
+           blink::features::kDataUrlWorkerOpaqueOrigin) &&
+       instance().renderer_origin().opaque())
+          ? storage::BlobURLValidityCheckBehavior::
+                ALLOW_OPAQUE_ORIGIN_STORAGE_KEY_MISMATCH
+          : storage::BlobURLValidityCheckBehavior::DEFAULT);
 }
 
 void SharedWorkerHost::CreateBucketManagerHost(
@@ -829,10 +810,29 @@ void SharedWorkerHost::CreateBucketManagerHost(
   GetProcessHost()->BindBucketManagerHost(AsWeakPtr(), std::move(receiver));
 }
 
+void SharedWorkerHost::CreateFileSystemAccessManager(
+    mojo::PendingReceiver<blink::mojom::FileSystemAccessManager> receiver) {
+  CHECK_CURRENTLY_ON(BrowserThread::UI);
+  GetStoragePartitionImpl()->GetFileSystemAccessManager()->BindReceiver(
+      FileSystemAccessManagerImpl::BindingContext(
+          GetWorkerStorageKey(),
+          // TODO(crbug.com/41473757): Obtain and use a better URL for workers
+          // instead of the origin as source url. This URL will be used for
+          // SafeBrowsing checks and for the Quarantine Service.
+          GetWorkerStorageKey().origin().GetURL(),
+          GetProcessHost()->GetDeprecatedID(),
+          // SharedWorkers created via StorageAccessHandle.SharedWorker() or
+          // with `sameSiteCookies: 'none'` (which cross-site SAA iframes can
+          // attach to) have a first-party StorageKey, but are not fully
+          // first-party contexts.
+          instance().DoesRequireCrossSiteRequestForCookies()),
+      std::move(receiver));
+}
+
 #if BUILDFLAG(ENABLE_COMPUTE_PRESSURE)
 void SharedWorkerHost::BindPressureService(
     mojo::PendingReceiver<blink::mojom::WebPressureManager> receiver) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
 
   if (!network::IsOriginPotentiallyTrustworthy(
           GetWorkerStorageKey().origin())) {
@@ -918,7 +918,7 @@ void SharedWorkerHost::OnConnected(int connection_request_id) {
 void SharedWorkerHost::OnContextClosed() {
   // Not possible: there is no Mojo connection on which OnContextClosed can
   // be called.
-  DCHECK(started_);
+  CHECK(started_, base::NotFatalUntil::M160);
 
   RecordDestructionSource(SharedWorkerHostDestructionSource::kOnContextClosed);
   Destruct();
@@ -1011,10 +1011,13 @@ base::WeakPtr<SharedWorkerHost> SharedWorkerHost::AsWeakPtr() {
 
 net::NetworkIsolationPartition SharedWorkerHost::GetNetworkIsolationPartition()
     const {
-  return instance_.same_site_cookies() ==
-                 blink::mojom::SharedWorkerSameSiteCookies::kNone
-             ? net::NetworkIsolationPartition::kSharedWorkerSameSiteCookiesNone
-             : net::NetworkIsolationPartition::kGeneral;
+  if (instance_.same_site_cookies() ==
+          blink::mojom::SharedWorkerSameSiteCookies::kNone &&
+      GetWorkerStorageKey().top_level_site().IsSameSiteWith(
+          GetWorkerStorageKey().origin())) {
+    return net::NetworkIsolationPartition::kSharedWorkerSameSiteCookiesNone;
+  }
+  return net::NetworkIsolationPartition::kGeneral;
 }
 
 net::NetworkIsolationKey SharedWorkerHost::GetNetworkIsolationKey() const {
@@ -1024,15 +1027,13 @@ net::NetworkIsolationKey SharedWorkerHost::GetNetworkIsolationKey() const {
   // different top-level sites will be able to share the same shared worker, so
   // it doesn't make sense to incorporate the top-level site into the NIK in
   // that case either.
-  return ComputeIsolationInfoWithPartition(GetWorkerStorageKey(),
-                                           GetNetworkIsolationPartition())
+  return ComputeIsolationInfoForNetworkRequest(/*is_websocket_request=*/false)
       .network_isolation_key();
 }
 
 net::NetworkAnonymizationKey SharedWorkerHost::GetNetworkAnonymizationKey()
     const {
-  return ComputeIsolationInfoWithPartition(GetWorkerStorageKey(),
-                                           GetNetworkIsolationPartition())
+  return ComputeIsolationInfoForNetworkRequest(/*is_websocket_request=*/false)
       .network_anonymization_key();
 }
 
@@ -1109,12 +1110,12 @@ void SharedWorkerHost::AddClient(
 
 void SharedWorkerHost::SetServiceWorkerHandle(
     std::unique_ptr<ServiceWorkerMainResourceHandle> service_worker_handle) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   service_worker_handle_ = std::move(service_worker_handle);
 }
 
 void SharedWorkerHost::PruneNonExistentClients() {
-  DCHECK(!started_);
+  CHECK(!started_, base::NotFatalUntil::M160);
 
   auto it = clients_.begin();
   auto end = clients_.end();

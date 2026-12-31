@@ -56,7 +56,7 @@ class ScrollbarThemeWithMockInvalidation : public ScrollbarThemeOverlayMock {
  public:
   MOCK_CONST_METHOD0(ShouldRepaintAllPartsOnInvalidation, bool());
   MOCK_CONST_METHOD3(PartsToInvalidateOnThumbPositionChange,
-                     ScrollbarPart(const Scrollbar&, float, float));
+                     int(const Scrollbar&, float, float));
 };
 
 }  // namespace
@@ -332,9 +332,9 @@ TEST_P(ScrollableAreaTest, FilterIncomingScrollDuringSmoothUserScroll) {
 }
 
 class ScrollableAreaOverscrollTest : public testing::Test,
-                                     ScopedOverscrollGesturesForTest {
+                                     ScopedOverscrollAreasForTest {
  public:
-  ScrollableAreaOverscrollTest() : ScopedOverscrollGesturesForTest(true) {}
+  ScrollableAreaOverscrollTest() : ScopedOverscrollAreasForTest(true) {}
 
   void SetUp() override {
     dummy_page_holder_ =

@@ -8,8 +8,10 @@
 #include <string>
 #include <string_view>
 
+#include "base/check_op.h"
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
+#include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
@@ -45,6 +47,11 @@
 #include <windows.h>
 
 #include <excpt.h>
+
+#include "base/process/launch.h"
+#include "base/test/multiprocess_test.h"
+#include "base/test/test_timeouts.h"
+#include "testing/multiprocess_func_list.h"
 #endif  // BUILDFLAG(IS_WIN)
 
 #if BUILDFLAG(IS_FUCHSIA)
@@ -236,6 +243,17 @@ TEST_F(LoggingTest, LogToStdErrFlag) {
   LOG(INFO) << mock_log_source_stderr.Log();
 }
 
+TEST_F(LoggingTest, GetLoggingDestination) {
+  LoggingSettings settings;
+  settings.logging_dest = LOG_NONE;
+  InitLogging(settings);
+  EXPECT_EQ(LOG_NONE, GetLoggingDestination());
+
+  settings.logging_dest = LOG_TO_STDERR | LOG_TO_SYSTEM_DEBUG_LOG;
+  InitLogging(settings);
+  EXPECT_EQ(LOG_TO_STDERR | LOG_TO_SYSTEM_DEBUG_LOG, GetLoggingDestination());
+}
+
 // Check that messages with severity ERROR or higher are always logged to
 // stderr if no log-destinations are set, other than LOG_TO_FILE.
 // This test is currently only POSIX-compatible.
@@ -371,6 +389,25 @@ TEST_F(LoggingTest, DuplicateLogFile) {
   fclose(log_file_dup);
 }
 #endif  // BUILDFLAG(IS_CHROMEOS)
+
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CHROMEOS)
+TEST_F(LoggingTest, GetLogFileFullPath) {
+  base::ScopedTempDir temp_dir;
+  ASSERT_TRUE(temp_dir.CreateUniqueTempDir());
+  base::FilePath file_log_path =
+      temp_dir.GetPath().Append(FILE_PATH_LITERAL("file.log"));
+
+  LoggingSettings settings;
+  settings.logging_dest = LOG_TO_FILE;
+  settings.log_file_path = file_log_path.value();
+  ASSERT_TRUE(InitLogging(settings));
+
+  EXPECT_EQ(file_log_path.value(), GetLogFileFullPath());
+
+  // Close the log file, so that `temp_dir` can be deleted on Windows.
+  CloseLogFile();
+}
+#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CHROMEOS)
 
 #if !CHECK_WILL_STREAM() && BUILDFLAG(IS_WIN)
 // Tell clang to not optimize this function or else it will remove the CHECKs.
@@ -1009,6 +1046,63 @@ TEST_F(LoggingTest, CorrectSystemErrorUsed) {
     EXPECT_NE(std::string::npos, log_string->find(kExpectedSystemErrorMsg));
   }
 }
+
+#if BUILDFLAG(IS_WIN)
+MULTIPROCESS_TEST_MAIN(FallbackToCurrentDirectoryDebugLogChild) {
+  base::FilePath current_dir;
+  CHECK(base::GetCurrentDirectory(&current_dir));
+
+  const base::FilePath nonexistent_log_path =
+      current_dir.Append(FILE_PATH_LITERAL("nonexistent_dir"))
+          .Append(FILE_PATH_LITERAL("test.log"));
+  const base::FilePath fallback_path =
+      current_dir.Append(FILE_PATH_LITERAL("debug.log"));
+
+  SetMinLogLevel(LOGGING_INFO);
+  SetLogMessageHandler(nullptr);
+
+  LoggingSettings settings;
+  settings.logging_dest = LOG_TO_FILE;
+  settings.log_file_path = nonexistent_log_path.value();
+
+  // Block `<cwd>\debug.log` with a directory so both primary and fallback fail.
+  CHECK(base::CreateDirectory(fallback_path));
+  CHECK(!InitLogging(settings));
+  LOG(INFO) << "dropped log message";
+  CHECK_EQ(nonexistent_log_path.value(), GetLogFileFullPath());
+  CHECK(!DuplicateLogFileHandle());
+
+  // Unblock `<cwd>\debug.log` so fallback succeeds on the next log message.
+  CHECK(base::DeleteFile(fallback_path));
+  LOG(INFO) << "fallback debug log message";
+  CHECK_EQ(fallback_path.value(), GetLogFileFullPath());
+  CloseLogFile();
+  return 0;
+}
+
+TEST_F(LoggingTest, FallbackToCurrentDirectoryDebugLog) {
+  base::ScopedTempDir temp_dir;
+  ASSERT_TRUE(temp_dir.CreateUniqueTempDir());
+
+  base::LaunchOptions options;
+  options.current_directory = temp_dir.GetPath();
+  options.start_hidden = true;
+  base::Process child = base::SpawnMultiProcessTestChild(
+      "FallbackToCurrentDirectoryDebugLogChild",
+      base::GetMultiProcessTestChildBaseCommandLine(), options);
+  ASSERT_TRUE(child.IsValid());
+
+  int exit_code = -1;
+  ASSERT_TRUE(base::WaitForMultiprocessTestChildExit(
+      child, TestTimeouts::action_timeout(), &exit_code));
+  EXPECT_EQ(0, exit_code);
+
+  std::string contents;
+  ASSERT_TRUE(base::ReadFileToString(
+      temp_dir.GetPath().Append(FILE_PATH_LITERAL("debug.log")), &contents));
+  EXPECT_NE(contents.find("fallback debug log message"), std::string::npos);
+}
+#endif  // BUILDFLAG(IS_WIN)
 
 TEST_F(LoggingTest, BuildTimeVLOG) {
   // Use a static because only captureless lambdas can be converted to a

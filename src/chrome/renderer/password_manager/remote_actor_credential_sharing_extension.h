@@ -10,10 +10,15 @@
 #include "content/public/renderer/render_frame_observer.h"
 #include "mojo/public/cpp/bindings/associated_remote.h"
 #include "v8/include/v8-forward.h"
+#include "v8/include/v8-promise.h"
 
 namespace content {
 class RenderFrame;
 }  // namespace content
+
+namespace gin {
+class Arguments;
+}  // namespace gin
 
 // Exposes the `chrome.requestAgentAuthentication` JavaScript API to
 // authorized main frame origins.
@@ -31,6 +36,7 @@ class RemoteActorCredentialSharingExtension
       const RemoteActorCredentialSharingExtension&) = delete;
 
   // content::RenderFrameObserver:
+  void DidCreateNewDocument() override;
   void DidCreateScriptContext(v8::Local<v8::Context> context,
                               int32_t world_id) override;
   void OnDestruct() override;
@@ -40,17 +46,26 @@ class RemoteActorCredentialSharingExtension
   void Install(v8::Local<v8::Context> context);
 
   // Handles the Javascript call to requestAgentAuthentication.
-  void RequestAgentAuthentication(const std::string& gaia_id,
-                                  const std::string& domain,
-                                  const std::string& task_id,
-                                  v8::Local<v8::Function> callback_function);
+  void RequestAgentAuthentication(gin::Arguments* args);
+
+  // Handles the Javascript call to saveAgentPassword.
+  void SaveAgentPassword(gin::Arguments* args);
 
   // Runs the Javascript callback on completion.
   void RunCompletionCallback(std::unique_ptr<v8::Global<v8::Function>> callback,
                              bool success);
 
+  // Resolves the Javascript Promise returned by saveAgentPassword.
+  void OnSaveAgentPasswordCompleted(
+      std::unique_ptr<v8::Global<v8::Promise::Resolver>> resolver,
+      chrome::mojom::SaveAgentPasswordResult result);
+
   // Helper method to retrieve the remote mojo interface host.
   chrome::mojom::RemoteActorCredentialSharing& GetRemoteInterface();
+
+  // Whether this document was loaded in an opened window/popup via a
+  // user-activated navigation and has not yet consumed that initial activation.
+  bool has_unconsumed_popup_activation_ = false;
 
   mojo::AssociatedRemote<chrome::mojom::RemoteActorCredentialSharing>
       remote_interface_;

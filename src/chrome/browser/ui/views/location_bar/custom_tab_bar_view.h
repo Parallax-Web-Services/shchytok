@@ -14,6 +14,7 @@
 #include "chrome/browser/ui/web_applications/app_browser_controller.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/base/mojom/menu_source_type.mojom-forward.h"
+#include "ui/gfx/text_constants.h"
 #include "ui/menus/simple_menu_model.h"
 #include "ui/views/accessible_pane_view.h"
 #include "ui/views/context_menu_controller.h"
@@ -24,8 +25,9 @@ class Rect;
 
 namespace views {
 class FlexLayout;
-class MenuRunner;
 class ImageButton;
+class Label;
+class MenuRunner;
 }  // namespace views
 
 class BrowserView;
@@ -53,6 +55,13 @@ class CustomTabBarView : public views::AccessiblePaneView,
   ~CustomTabBarView() override;
 
   LocationIconView* location_icon_view() { return location_icon_view_; }
+
+  // Returns true if the custom tab bar's security state does not match
+  // the currently visible state.
+  bool HasSecurityStateChanged() const;
+
+  // Populates child elements with page details from the current WebContents.
+  void UpdateContents();
 
   // views::AccessiblePaneView:
   gfx::Rect GetAnchorBoundsInScreen() const override;
@@ -92,6 +101,7 @@ class CustomTabBarView : public views::AccessiblePaneView,
   // Methods for testing.
   std::u16string title_for_testing() const { return last_title_; }
   std::u16string location_for_testing() const { return last_location_; }
+  views::Label* title_label_for_testing() const;
   views::ImageButton* close_button_for_testing() const { return close_button_; }
   ui::SimpleMenuModel* context_menu_for_testing() const {
     return context_menu_model_.get();
@@ -99,6 +109,7 @@ class CustomTabBarView : public views::AccessiblePaneView,
   void GoBackToAppForTesting();
   bool IsShowingOriginForTesting() const;
   bool IsShowingCloseButtonForTesting() const;
+  gfx::ElideBehavior GetLocationElideBehaviorForTesting() const;
 
  private:
   // Takes the web contents for the custom tab bar back to the app scope.
@@ -122,9 +133,6 @@ class CustomTabBarView : public views::AccessiblePaneView,
   web_app::AppBrowserController* app_controller() const {
     return web_app::AppBrowserController::From(browser_);
   }
-
-  // Populates child elements with page details from the current WebContents.
-  void UpdateContents();
 
   bool GetShowTitle() const;
 

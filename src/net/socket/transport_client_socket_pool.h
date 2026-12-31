@@ -17,8 +17,8 @@
 #include <utility>
 #include <vector>
 
-#include "base/memory/advanced_memory_safety_checks.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/sanitized_object.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
@@ -90,7 +90,7 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
 
   class NET_EXPORT_PRIVATE Request {
     // TODO(crbug.com/422046500): Remove this macro once the bug gets fixed.
-    ADVANCED_MEMORY_SAFETY_CHECKS();
+    SANITIZED_OBJECT();
 
    public:
     // If |proxy_auth_callback| is null, proxy auth challenges will
@@ -391,9 +391,11 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
     bool TryToUseNeverAssignedConnectJob();
 
     void AddJob(std::unique_ptr<ConnectJob> job, bool is_preconnect);
-    // Remove |job| from this group, which must already own |job|. Returns the
+    // Remove `job` from this group, which must already own `job`. Returns the
     // removed ConnectJob.
     std::unique_ptr<ConnectJob> RemoveUnboundJob(ConnectJob* job);
+    // Removes all unbound ConnectJobs, and passes them to the pool's
+    // DestroyConnectJobLater().
     void RemoveAllUnboundJobs();
 
     bool has_unbound_requests() const { return !unbound_requests_.empty(); }
@@ -436,14 +438,16 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
     // callback, returns nullptr.
     const Request* BindRequestToConnectJob(ConnectJob* connect_job);
 
-    // Finds the request, if any, bound to |connect_job|, and returns the
-    // BoundRequest or std::nullopt if there was none.
+    // Finds the request, if any, bound to `connect_job`, and returns the
+    // BoundRequest or std::nullopt if there was none. Passes `connect_job` to
+    // the pool's DestroyConnectJobLater(), so the returned BoundRequest's
+    // `connect_job` is null.
     std::optional<BoundRequest> FindAndRemoveBoundRequestForConnectJob(
         ConnectJob* connect_job);
 
-    // Finds the bound request, if any, corresponding to |client_socket_handle|
-    // and returns it. Destroys the ConnectJob bound to the request, if there
-    // was one.
+    // Finds the bound request, if any, corresponding to `client_socket_handle`
+    // and returns it. Passes the ConnectJob bound to the request to the pool's
+    // DestroyConnectJobLater().
     std::unique_ptr<Request> FindAndRemoveBoundRequest(
         ClientSocketHandle* client_socket_handle);
 
@@ -655,8 +659,21 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
   // by `this`.
   bool FindTopStalledGroup(Group** group, GroupId* group_id);
 
-  // Removes |job| from |group|, which must already own |job|.
+  // Removes |job| from |group|, which must already own |job|, and queues it for
+  // destruction with DestroyConnectJobLater().
   void RemoveConnectJob(ConnectJob* job, Group* group);
+
+  // Destroying a ConnectJob may synchronously re-enter `this`. For example,
+  // destroying a TCP ConnectJob waiting on a DNS-over-HTTPS lookup may cancel
+  // the DoH request, which may be waiting on a socket from `this`.
+  //
+  // To avoid this, ConnectJobs removed from Groups are detached from their
+  // delegate and queued. They're destroyed when the outermost
+  // ScopedDeferConnectJobDestruction goes away, once nothing is iterating over
+  // `group_map_` or holding Group pointers. Public methods and
+  // ConnectJob::Delegate callbacks that may remove ConnectJobs must create one.
+  class ScopedDeferConnectJobDestruction;
+  void DestroyConnectJobLater(std::unique_ptr<ConnectJob> job);
 
   // Tries to see if we can handle any more requests for |group|.
   void OnAvailableSocketSlot(const GroupId& group_id, Group* group);
@@ -751,7 +768,7 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
   // Closes all idle sockets and cancels all unbound ConnectJobs associated with
   // |it->second|. Also increments the group's generation number, ensuring any
   // currently existing handed out socket will be silently closed when it is
-  // returned to the socket pool. Bound ConnectJobs will only be destroyed on
+  // returned to the socket pool. Bound ConnectJobs will only be destroyed
   // once they complete, as they may be waiting on user input. No request
   // (including bound ones) will be failed as a result of this call - instead,
   // new ConnectJobs will be created.
@@ -814,6 +831,11 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
   const raw_ptr<SSLClientContext> ssl_client_context_;
 
   std::vector<std::unique_ptr<StreamSocket>> sockets_queued_for_destruction_;
+
+  // ConnectJobs waiting to be destroyed. See DestroyConnectJobLater().
+  std::vector<std::unique_ptr<ConnectJob>> connect_jobs_to_destroy_;
+  // Number of live ScopedDeferConnectJobDestructions.
+  size_t defer_connect_job_destruction_depth_ = 0;
 
 #if DCHECK_IS_ON()
   // Reentrancy guard for RequestSocketInternal().

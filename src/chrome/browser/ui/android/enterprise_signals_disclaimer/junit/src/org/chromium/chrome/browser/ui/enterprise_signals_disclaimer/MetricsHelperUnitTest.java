@@ -12,8 +12,8 @@ import org.junit.runner.RunWith;
 import org.chromium.base.FakeTimeTestRule;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.HistogramWatcher;
+import org.chromium.chrome.browser.ui.enterprise_signals_disclaimer.EnterpriseSignalsDisclaimerController.ShownOn;
 import org.chromium.chrome.browser.ui.enterprise_signals_disclaimer.EnterpriseSignalsDisclaimerHost.DismissalCause;
-import org.chromium.chrome.browser.ui.enterprise_signals_disclaimer.MetricsHelper.ShownOn;
 
 import java.util.concurrent.TimeUnit;
 
@@ -27,6 +27,28 @@ public class MetricsHelperUnitTest {
     @Before
     public void setUp() {
         mMetricsHelper = new MetricsHelper();
+    }
+
+    @Test
+    public void testRecordShownRequested_startup() {
+        var histogramWatcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        MetricsHelper.HISTOGRAM_SHOWN_REQUESTED, ShownOn.STARTUP);
+
+        MetricsHelper.recordShownRequested(ShownOn.STARTUP);
+
+        histogramWatcher.assertExpected();
+    }
+
+    @Test
+    public void testRecordShownRequested_signIn() {
+        var histogramWatcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        MetricsHelper.HISTOGRAM_SHOWN_REQUESTED, ShownOn.SIGN_IN);
+
+        MetricsHelper.recordShownRequested(ShownOn.SIGN_IN);
+
+        histogramWatcher.assertExpected();
     }
 
     @Test

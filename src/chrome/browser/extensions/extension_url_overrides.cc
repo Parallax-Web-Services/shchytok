@@ -20,6 +20,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/values.h"
+#include "chrome/browser/extensions/chrome_content_browser_client_extensions_part.h"
 #include "chrome/browser/extensions/extension_tab_util.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/common/chrome_switches.h"
@@ -142,9 +143,20 @@ void AddOverridesToList(base::ListValue& list, const GURL& override_url) {
   list.Insert(list.begin(), base::Value(std::move(dict)));
 }
 
+// Returns true if `extension` currently declares an override for `page` in its
+// parsed manifest. Entries in the overrides pref may outlive the declaration,
+// e.g. if the extension registered the override with an older browser version
+// that still allowed the extension to override `page`.
+bool ExtensionDeclaresOverride(const Extension& extension,
+                               const std::string& page) {
+  return URLOverrides::GetChromeURLOverrides(&extension).contains(page);
+}
+
 // Validates that each entry in |list| contains a valid url and points to an
-// extension contained in |all_extensions| (and, if not, removes it).
+// extension contained in |all_extensions| that still declares an override for
+// |page| (and, if not, removes it).
 void ValidateOverridesList(const extensions::ExtensionSet* all_extensions,
+                           const std::string& page,
                            base::ListValue& list) {
   base::ListValue migrated;
   std::set<std::string> seen_hosts;
@@ -161,7 +173,9 @@ void ValidateOverridesList(const extensions::ExtensionSet* all_extensions,
       continue;
     }
 
-    if (!all_extensions->GetByID(override_url.GetHost())) {
+    const Extension* extension =
+        all_extensions->GetByID(override_url.GetHost());
+    if (!extension || !ExtensionDeclaresOverride(*extension, page)) {
       continue;
     }
 
@@ -260,7 +274,8 @@ void UpdateOverridesLists(Profile* profile,
       // uninstalling an externally loaded extension, which has not been enabled
       // once.
       // But if it's being deactivated, it should already be in the list.
-      DCHECK_NE(behavior, UpdateBehavior::kDeactivate);
+      CHECK_NE(behavior, UpdateBehavior::kDeactivate,
+               base::NotFatalUntil::M161);
       continue;
     }
     if (UpdateOverridesList(*page_overrides, page_override_pair.second.spec(),
@@ -330,13 +345,23 @@ const Extension* ValidateOverrideURL(const base::Value* override_url_value,
   if (!override_url->is_valid()) {
     return nullptr;
   }
-  return extensions.GetByID(override_url->GetHost());
+  const Extension* extension = extensions.GetByID(override_url->GetHost());
+  // Only honor the entry if the extension still declares an override for the
+  // page. Stale entries are removed by ValidateChromeURLOverrides(), but they
+  // may still be present until then.
+  if (!extension ||
+      !ExtensionDeclaresOverride(*extension, source_url.GetHost())) {
+    return nullptr;
+  }
+  return extension;
 }
 
-// Fetches each list in the overrides dictionary and runs |callback| on it.
+// Fetches each list in the overrides dictionary and runs |callback| on it,
+// along with the page (key) the list is associated with.
 void ForEachOverrideList(
     Profile* profile,
-    base::RepeatingCallback<void(base::ListValue&)> callback) {
+    base::RepeatingCallback<void(const std::string&, base::ListValue&)>
+        callback) {
   PrefService* prefs = profile->GetPrefs();
   ScopedDictPrefUpdate update(prefs,
                               ExtensionUrlOverrides::kExtensionURLOverrides);
@@ -357,7 +382,7 @@ void ForEachOverrideList(
       all_overrides.Remove(key);
       continue;
     }
-    callback.Run(*list);
+    callback.Run(key, *list);
   }
 }
 
@@ -370,7 +395,7 @@ std::vector<GURL> GetOverridesForChromeURL(
     content::BrowserContext* browser_context,
     bool get_all) {
   // Only chrome: URLs can be overridden like this.
-  DCHECK(url.SchemeIs(content::kChromeUIScheme));
+  CHECK(url.SchemeIs(content::kChromeUIScheme), base::NotFatalUntil::M161);
 
   Profile* profile = Profile::FromBrowserContext(browser_context);
   const base::DictValue& overrides = profile->GetPrefs()->GetDict(
@@ -417,7 +442,7 @@ std::vector<GURL> GetOverridesForChromeURL(
     } else {
       override_urls.push_back(override_url);
       if (!get_all) {  // Early out, since the highest-priority was found.
-        DCHECK_EQ(1u, override_urls.size());
+        CHECK_EQ(1u, override_urls.size(), base::NotFatalUntil::M161);
         return override_urls;
       }
     }
@@ -426,7 +451,7 @@ std::vector<GURL> GetOverridesForChromeURL(
   if (!get_all) {
     // Since component overrides are lower priority, we should only get here if
     // there are no non-component overrides.
-    DCHECK(override_urls.empty());
+    CHECK(override_urls.empty(), base::NotFatalUntil::M161);
     // Return the highest-priority component override, if any.
     if (component_overrides.size() > 1) {
       component_overrides.resize(1);
@@ -455,6 +480,11 @@ void ExtensionUrlOverrides::RegisterProfilePrefs(
 bool ExtensionUrlOverrides::HandleChromeURLOverride(
     GURL* url,
     content::BrowserContext* browser_context) {
+  if (extensions::ChromeContentBrowserClientExtensionsPart::
+          AreExtensionsDisabledForProfile(browser_context)) {
+    return false;
+  }
+
   if (!url->SchemeIs(content::kChromeUIScheme)) {
     return false;
   }
@@ -473,6 +503,11 @@ bool ExtensionUrlOverrides::HandleChromeURLOverride(
 bool ExtensionUrlOverrides::HandleChromeURLOverrideReverse(
     GURL* url,
     content::BrowserContext* browser_context) {
+  if (extensions::ChromeContentBrowserClientExtensionsPart::
+          AreExtensionsDisabledForProfile(browser_context)) {
+    return false;
+  }
+
   Profile* profile = Profile::FromBrowserContext(browser_context);
   const base::DictValue& overrides =
       profile->GetPrefs()->GetDict(kExtensionURLOverrides);
@@ -517,14 +552,15 @@ const extensions::Extension* ExtensionUrlOverrides::GetExtensionControllingURL(
     return nullptr;
   }
 
-  DCHECK_NE(url, mutable_url);
-  DCHECK(mutable_url.SchemeIs(extensions::kExtensionScheme));
+  CHECK_NE(url, mutable_url, base::NotFatalUntil::M161);
+  CHECK(mutable_url.SchemeIs(extensions::kExtensionScheme),
+        base::NotFatalUntil::M161);
 
   const extensions::Extension* extension =
       extensions::ExtensionRegistry::Get(browser_context)
           ->enabled_extensions()
           .GetByID(mutable_url.GetHost());
-  DCHECK(extension);
+  CHECK(extension, base::NotFatalUntil::M161);
 
   return extension;
 }
@@ -543,7 +579,10 @@ size_t ExtensionUrlOverrides::GetNumberOfExtensionsOverridingURL(
 
 // static
 void ExtensionUrlOverrides::InitializeChromeURLOverrides(Profile* profile) {
-  ForEachOverrideList(profile, base::BindRepeating(&InitializeOverridesList));
+  ForEachOverrideList(profile, base::BindRepeating([](const std::string& page,
+                                                      base::ListValue& list) {
+                        InitializeOverridesList(list);
+                      }));
 }
 
 // static

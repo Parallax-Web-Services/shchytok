@@ -53,19 +53,15 @@ export type ScriptingMessage =
     DocumentLoadedScriptingMessage|ViewportScriptingMessage|
     SendKeyEventScriptingMessage|SimpleScriptingMessage|SelectedTextData;
 
+// LINT.IfChange(ScrollbarWidth)
 /** @return Width of a scrollbar in pixels */
 function getScrollbarWidth(): number {
-  const div = document.createElement('div');
-  div.style.visibility = 'hidden';
-  div.style.overflow = 'scroll';
-  div.style.width = '50px';
-  div.style.height = '50px';
-  div.style.position = 'absolute';
-  document.body.appendChild(div);
-  const result = div.offsetWidth - div.clientWidth;
-  div.parentNode!.removeChild(div);
-  return result;
+  return 14;
 }
+// LINT.ThenChange(
+//   //components/pdf/browser/plugin_response_writer.cc:CPPScrollbarCSS,
+//   //chrome/browser/resources/pdf/elements/scrollbar.css
+// )
 
 const HelpBubbleCrLitElementBase = HelpBubbleMixinLit(CrLitElement);
 
@@ -92,7 +88,6 @@ export abstract class PdfViewerBaseElement extends HelpBubbleCrLitElementBase {
   private initialLoadComplete_: boolean = false;
   private loaded_: PromiseResolver<void>|null = null;
   private loadState_: LoadState = LoadState.LOADING;
-  private overrideSendScriptingMessageForTest_: boolean = false;
   private parentOrigin_: string|null = null;
   private parentWindow_: WindowProxy|null = null;
   private plugin_: HTMLEmbedElement|null = null;
@@ -107,11 +102,6 @@ export abstract class PdfViewerBaseElement extends HelpBubbleCrLitElementBase {
 
   override createHelpBubbleProxy() {
     return PdfHelpBubbleProxyImpl.getInstance();
-  }
-
-  /** Whether to enable the new UI. */
-  protected isNewUiEnabled(): boolean {
-    return true;
   }
 
   abstract getBackgroundColor(): number;
@@ -144,10 +134,6 @@ export abstract class PdfViewerBaseElement extends HelpBubbleCrLitElementBase {
           'top-level-url', this.browserApi!.getStreamInfo().tabUrl!);
     } else {
       plugin.toggleAttribute('full-frame', true);
-    }
-
-    if (this.isNewUiEnabled()) {
-      plugin.toggleAttribute('pdf-viewer-update-enabled', true);
     }
 
     // Pass the attributes for loading PDF plugin through the `pdfViewerPrivate`
@@ -238,12 +224,6 @@ export abstract class PdfViewerBaseElement extends HelpBubbleCrLitElementBase {
         pluginController.getEventTarget(),
         PluginControllerEventType.PLUGIN_MESSAGE,
         (e: Event) => this.handlePluginMessage(e as CustomEvent<MessageData>));
-
-    document.body.addEventListener('change-page-and-xy', e => {
-      const point =
-          this.viewport_!.convertPageToScreen(e.detail.page, e.detail);
-      this.viewport_!.goToPageAndXy(e.detail.page, point.x, point.y);
-    });
 
     // Setup the keyboard event listener.
     document.addEventListener('keydown', this.handleKeyEvent.bind(this));
@@ -357,6 +337,10 @@ export abstract class PdfViewerBaseElement extends HelpBubbleCrLitElementBase {
       return true;
     }
 
+    if (!this.shouldHandleScriptingMessage(message)) {
+      return false;
+    }
+
     if (this.parentWindow_ !== message.source) {
       this.parentWindow_ = message.source as WindowProxy;
       this.parentOrigin_ = message.origin;
@@ -365,8 +349,26 @@ export abstract class PdfViewerBaseElement extends HelpBubbleCrLitElementBase {
         this.sendDocumentLoadedMessage();
       }
     }
-    return false;
+
+    return this.handleAuthorizedScriptingMessage(message);
   }
+
+  /**
+   * Returns whether `message` comes from a sender allowed to dispatch the
+   * requested scripting command. Defaults to allowing only same-origin
+   * messages; subclasses may override to allow additional senders.
+   */
+  protected shouldHandleScriptingMessage(message: MessageEvent): boolean {
+    return message.origin === window.location.origin;
+  }
+
+  /**
+   * Dispatches a scripting message that has already passed
+   * `shouldHandleScriptingMessage()`.
+   * @return Whether the message was handled.
+   */
+  protected abstract handleAuthorizedScriptingMessage(message: MessageEvent):
+      boolean;
 
   /**
    * @return Whether the message was delayed and added to the queue.
@@ -485,23 +487,23 @@ export abstract class PdfViewerBaseElement extends HelpBubbleCrLitElementBase {
 
     if (params.position) {
       this.viewport_.goToPageAndXy(
-          params.page || 0, params.position.x, params.position.y);
+          params.pageIndex || 0, params.position.x, params.position.y);
     }
 
     if (params.view) {
       this.isUserInitiatedEvent = false;
       const fittingTypeParams = {
         boundingBox: params.boundingBox,
-        page: params.page || 0,
+        pageIndex: params.pageIndex || 0,
         viewPosition: params.viewPosition,
         fitToWidth: params.view === FittingType.FIT_TO_BOUNDING_BOX_WIDTH,
       };
       this.viewport_.setFittingType(params.view, fittingTypeParams);
       this.forceFit(params.view);
       this.isUserInitiatedEvent = true;
-    } else if (!params.position && params.page !== undefined) {
+    } else if (!params.position && params.pageIndex !== undefined) {
       // No fitting type provided, so just go to page.
-      this.viewport_.goToPage(params.page);
+      this.viewport_.goToPage(params.pageIndex);
     }
   }
 
@@ -512,10 +514,6 @@ export abstract class PdfViewerBaseElement extends HelpBubbleCrLitElementBase {
   private setUserInitiated_(userInitiated: boolean) {
     assert(this.isUserInitiatedEvent !== userInitiated);
     this.isUserInitiatedEvent = userInitiated;
-  }
-
-  overrideSendScriptingMessageForTest() {
-    this.overrideSendScriptingMessageForTest_ = true;
   }
 
   /**
@@ -535,7 +533,13 @@ export abstract class PdfViewerBaseElement extends HelpBubbleCrLitElementBase {
           'type' in message &&
           (message.type === 'documentLoaded' ||
            message.type === 'passwordPrompted')) {
-        targetOrigin = '*';
+        // Address these to the origin the embedder had when it contacted the
+        // viewer, so that they are not delivered to a different origin if the
+        // embedder has since navigated away. An embedder with an opaque
+        // origin, such as one loaded from a data: or file: URL, reports its
+        // origin as 'null', which cannot be named as a target origin, so the
+        // wildcard remains the only way to reach it.
+        targetOrigin = this.parentOrigin_ === 'null' ? '*' : this.parentOrigin_;
       } else {
         targetOrigin = this.originalUrl;
       }
@@ -567,20 +571,6 @@ export abstract class PdfViewerBaseElement extends HelpBubbleCrLitElementBase {
   protected onZoomOut() {
     this.viewport_!.zoomOut();
     record(UserAction.ZOOM_OUT);
-  }
-
-  /** Handles a selected text reply from the current controller. */
-  protected handleSelectedTextReply(message: SelectedTextData) {
-    if (this.overrideSendScriptingMessageForTest_) {
-      this.overrideSendScriptingMessageForTest_ = false;
-      try {
-        this.sendScriptingMessage(message);
-      } finally {
-        this.parentWindow_!.postMessage('flush', '*');
-      }
-      return;
-    }
-    this.sendScriptingMessage(message);
   }
 
   protected rotateClockwise() {

@@ -4,7 +4,7 @@ include_rules = [
   "+components/browser_ui/device_lock/android",
   "+components/consent_auditor",
   "+components/content_settings/core/common",
-  "+components/device_reauth/device_authenticator.h",
+  "+components/device_reauth",
   "+components/facilitated_payments/core/features",
   "+components/feature_engagement",
   "+components/google/core/common/google_util.h",
@@ -101,10 +101,6 @@ specific_include_rules = {
   "test_autofill_driver\\.h": [
     "+components/autofill/content/browser/content_autofill_driver.h",
     "+components/autofill/core/browser/autofill_driver_router.h",
-  ],
-  "credit_card_access_manager(_unittest)?\\.cc": [
-    "+components/device_reauth",
-    "+content/public/test",
   ],
   "credit_card_save_manager_unittest\\.cc": [
     "+components/ukm",

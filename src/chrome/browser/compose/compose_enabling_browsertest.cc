@@ -22,16 +22,15 @@
 #include "chrome/test/base/ui_test_utils.h"
 #include "components/autofill/core/common/autofill_features.h"
 #include "components/compose/core/browser/compose_features.h"
+#include "components/optimization_guide/core/feature_registry/feature_keys.h"
 #include "components/optimization_guide/core/model_execution/model_execution_features.h"
 #include "components/optimization_guide/core/optimization_guide_features.h"
-#include "components/optimization_guide/core/optimization_guide_prefs.h"
 #include "components/prefs/pref_service.h"
 #include "components/signin/public/identity_manager/identity_test_utils.h"
 #include "components/unified_consent/pref_names.h"
 #include "components/variations/service/variations_service.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
-#include "content/public/test/fenced_frame_test_util.h"
 #include "content/public/test/test_host_resolver.h"
 #include "net/dns/mock_host_resolver.h"
 #include "net/test/embedded_test_server/default_handlers.h"
@@ -114,10 +113,8 @@ class ComposeEnablingBrowserTest : public ComposeEnablingBrowserTestBase {
         {
             optimization_guide::features::internal::kComposeGraduated,
 #if BUILDFLAG(IS_CHROMEOS)
-            // All of these flags must be disabled for Compose to be enabled on
-            // ChromeOS.
             chromeos::features::kFeatureManagementDisableChromeCompose,
-            chromeos::features::kOrca,
+            chromeos::features::kFeatureManagementOrca,
             chromeos::features::kOrcaDogfood,
 #endif  // BUILDFLAG(IS_CHROMEOS)
         });
@@ -155,10 +152,8 @@ class GraduatedComposeEnablingBrowserTest
         {
             optimization_guide::features::internal::kComposeSettingsVisibility,
 #if BUILDFLAG(IS_CHROMEOS)
-            // All of these flags must be disabled for Compose to be enabled on
-            // ChromeOS.
             chromeos::features::kFeatureManagementDisableChromeCompose,
-            chromeos::features::kOrca,
+            chromeos::features::kFeatureManagementOrca,
             chromeos::features::kOrcaDogfood,
 #endif  // BUILDFLAG(IS_CHROMEOS)
         });
@@ -191,7 +186,7 @@ class ComposeOnChromeOS : public ComposeEnablingBrowserTestBase {
         },
         /*disabled_features=*/{
             optimization_guide::features::internal::kComposeGraduated,
-            chromeos::features::kOrca,
+            chromeos::features::kFeatureManagementOrca,
             chromeos::features::kOrcaDogfood,
         });
   }
@@ -231,7 +226,7 @@ class GraduatedComposeOnChromeOS : public ComposeEnablingBrowserTestBase {
         },
         /*disabled_features=*/{
             optimization_guide::features::internal::kComposeSettingsVisibility,
-            chromeos::features::kOrca,
+            chromeos::features::kFeatureManagementOrca,
             chromeos::features::kOrcaDogfood,
         });
   }

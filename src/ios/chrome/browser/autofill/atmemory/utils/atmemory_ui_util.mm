@@ -4,16 +4,55 @@
 
 #import "ios/chrome/browser/autofill/atmemory/utils/atmemory_ui_util.h"
 
+#import <UIKit/UIKit.h>
+
 #import <variant>
 
 #import "base/strings/sys_string_conversions.h"
 #import "components/autofill/core/browser/suggestions/suggestion.h"
 #import "components/autofill/core/browser/suggestions/suggestion_type.h"
+#import "components/autofill/ios/browser/autofill_client_ios.h"
 #import "ios/chrome/browser/autofill/atmemory/public/at_memory_constants.h"
 #import "ios/chrome/browser/autofill/atmemory/ui/at_memory_granular_fill_item.h"
+#import "ios/chrome/browser/shared/model/browser/browser.h"
+#import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
+#import "ios/web/public/web_state.h"
 
+namespace {
+// Duration of the crossfade transition when updating subtitle messages.
+constexpr NSTimeInterval kMessageCrossfadeDuration = 0.15;
+}  // namespace
+
+using autofill::AutofillClientIOS;
 using autofill::Suggestion;
 using autofill::SuggestionType;
+
+AtMemoryFailedToOpenReason GetAtMemoryFailedToOpenReason(Browser* browser) {
+  if (!browser || !browser->GetWebStateList()) {
+    return AtMemoryFailedToOpenReason::kNoBrowser;
+  }
+
+  web::WebState* web_state = browser->GetWebStateList()->GetActiveWebState();
+  if (!web_state) {
+    return AtMemoryFailedToOpenReason::kNoActiveWebState;
+  }
+
+  AutofillClientIOS* autofill_client =
+      AutofillClientIOS::FromWebState(web_state);
+  if (!autofill_client) {
+    return AtMemoryFailedToOpenReason::kNoAutofillClient;
+  }
+
+  if (!autofill_client->GetAtMemoryManager()) {
+    return AtMemoryFailedToOpenReason::kNoAtMemoryManager;
+  }
+
+  if (!autofill_client->GetAutofillManagerForPrimaryMainFrame()) {
+    return AtMemoryFailedToOpenReason::kNoAutofillManager;
+  }
+
+  return AtMemoryFailedToOpenReason::kNone;
+}
 
 NSString* GetAtMemoryGranularFillTitle(const Suggestion& suggestion) {
   const Suggestion::AtMemoryPayload* payload =
@@ -88,4 +127,19 @@ NSString* GetAtMemorySearchResultInfoButtonAccessibilityIdentifier(
       stringWithFormat:
           @"%@%@", kAtMemorySearchResultInfoButtonAccessibilityIdentifierPrefix,
           title];
+}
+
+void PerformCrossfadeTransition(UIView* view, void (^animations)(void)) {
+  if (!animations) {
+    return;
+  }
+  if (!view) {
+    animations();
+    return;
+  }
+  [UIView transitionWithView:view
+                    duration:kMessageCrossfadeDuration
+                     options:UIViewAnimationOptionTransitionCrossDissolve
+                  animations:animations
+                  completion:nil];
 }

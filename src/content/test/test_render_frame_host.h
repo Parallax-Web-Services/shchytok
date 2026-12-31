@@ -9,9 +9,11 @@
 
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
+#include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/common/navigation_client.mojom-forward.h"
@@ -26,6 +28,7 @@
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "services/network/public/cpp/permissions_policy/permissions_policy_declaration.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
+#include "third_party/blink/public/mojom/devtools/inspector_issue.mojom-forward.h"
 #include "third_party/blink/public/mojom/loader/transferrable_url_loader.mojom.h"
 #include "third_party/blink/public/mojom/navigation/navigation_params.mojom-forward.h"
 #include "third_party/blink/public/mojom/security_context/insecure_request_policy.mojom-forward.h"
@@ -181,6 +184,15 @@ class TestRenderFrameHost : public RenderFrameHostImpl,
   int GetEmailVerificationRequestIssueCount(
       std::optional<blink::mojom::EmailVerificationRequestResult> status_type);
 
+  using ReportInspectorIssueCallback =
+      base::RepeatingCallback<void(const blink::mojom::InspectorIssueInfoPtr&)>;
+
+  // Sets a callback to be called when ReportInspectorIssue is invoked.
+  void set_report_inspector_issue_callback(
+      ReportInspectorIssueCallback callback) {
+    report_inspector_issue_callback_ = std::move(callback);
+  }
+
   // If set, navigations will appear to have cleared the history list in the
   // RenderFrame (DidCommitProvisionalLoadParams::history_list_was_cleared).
   // False by default.
@@ -268,6 +280,12 @@ class TestRenderFrameHost : public RenderFrameHostImpl,
   // Expose this for testing.
   using RenderFrameHostImpl::SetPolicyContainerHost;
 
+  // Returns the schemes of the scheme-specific URLLoaderFactories that were
+  // sent with the last cross-document CommitNavigation for this frame.
+  const std::set<std::string>& last_commit_scheme_specific_factories() const {
+    return last_commit_scheme_specific_factories_;
+  }
+
  protected:
   void SendCommitNavigation(
       NavigationRequest* navigation_request,
@@ -352,6 +370,8 @@ class TestRenderFrameHost : public RenderFrameHostImpl,
   std::unordered_map<blink::mojom::EmailVerificationRequestResult, int>
       email_verification_request_counts_;
 
+  ReportInspectorIssueCallback report_inspector_issue_callback_;
+
   TestRenderFrameHostCreationObserver child_creation_observer_;
 
   // See set_simulate_history_list_was_cleared() above.
@@ -359,6 +379,9 @@ class TestRenderFrameHost : public RenderFrameHostImpl,
 
   // The last commit was for an error page.
   bool last_commit_was_error_page_;
+
+  // See last_commit_scheme_specific_factories() above.
+  std::set<std::string> last_commit_scheme_specific_factories_;
 
   std::map<NavigationRequest*,
            mojom::NavigationClient::CommitNavigationCallback>

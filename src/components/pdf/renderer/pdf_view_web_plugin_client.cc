@@ -10,6 +10,9 @@
 #include <vector>
 
 #include "base/check_op.h"
+#include "base/functional/bind.h"
+#include "base/location.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/values.h"
 #include "components/pdf/renderer/pdf_accessibility_tree.h"
 #include "content/public/renderer/render_frame.h"
@@ -30,13 +33,12 @@
 #include "third_party/blink/public/web/web_local_frame.h"
 #include "third_party/blink/public/web/web_local_frame_client.h"
 #include "third_party/blink/public/web/web_plugin_container.h"
-#include "third_party/blink/public/web/web_plugin_script_forbidden_scope.h"
+#include "third_party/blink/public/web/web_script_forbidden_scope.h"
 #include "third_party/blink/public/web/web_serialized_script_value.h"
-#include "third_party/blink/public/web/web_widget.h"
 #include "ui/accessibility/ax_features.mojom-features.h"
-#include "ui/display/screen_info.h"
 #include "ui/gfx/geometry/point_f.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/range/range.h"
 #include "v8/include/v8-context.h"
 #include "v8/include/v8-isolate.h"
 #include "v8/include/v8-local-handle.h"
@@ -93,14 +95,8 @@ blink::WebURL PdfViewWebPluginClient::CompleteURL(
 }
 
 void PdfViewWebPluginClient::PostMessage(base::DictValue message) {
-  if (!HasFrame() || blink::WebPluginScriptForbiddenScope::IsForbidden()) {
-    return;
-  }
-
-  // During Document::Shutdown(), script execution is forbidden but the frame
-  // still exists. Avoid entering V8 in this state to prevent CHECK failures in
-  // ScriptForbiddenScope.
-  if (!plugin_container_->GetDocument().IsActive()) {
+  if (!HasFrame() || !plugin_container_->GetDocument().IsActive() ||
+      blink::WebScriptForbiddenScope::IsForbidden()) {
     return;
   }
 
@@ -155,9 +151,9 @@ void PdfViewWebPluginClient::ReportFindInPageTickmarks(
 float PdfViewWebPluginClient::DeviceScaleFactor() {
   // Do not rely on `blink::WebPluginContainer::DeviceScaleFactor()`, since it
   // doesn't always reflect the real screen's device scale. Instead, get the
-  // device scale from the top-level frame's `display::ScreenInfo`.
-  blink::WebWidget* widget = GetFrame()->LocalRoot()->FrameWidget();
-  return widget->GetOriginalScreenInfo().device_scale_factor;
+  // device scale from the top-level frame's `blink::WebFrameWidget`.
+  blink::WebFrameWidget* widget = GetFrame()->LocalRoot()->FrameWidget();
+  return widget->GetOriginalDeviceScaleFactor();
 }
 
 gfx::PointF PdfViewWebPluginClient::GetScrollPosition() {
@@ -198,7 +194,11 @@ void PdfViewWebPluginClient::TextSelectionChanged(
     const blink::WebString& selection_text,
     uint32_t offset,
     const gfx::Range& range) {
-  GetFrame()->TextSelectionChanged(selection_text, offset, range);
+  // Defer to avoid synchronously triggering layout and plugin destruction.
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(&PdfViewWebPluginClient::DoTextSelectionChanged,
+                                weak_factory_.GetWeakPtr(), selection_text,
+                                offset, range));
 }
 
 std::unique_ptr<blink::WebAssociatedURLLoader>
@@ -249,17 +249,18 @@ void PdfViewWebPluginClient::ConnectOcrIfNeeded() {
 #endif  // BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
 
 void PdfViewWebPluginClient::UpdateTextInputState() {
-  // `widget` is null in Print Preview.
-  auto* widget = GetFrame()->FrameWidget();
-  if (widget)
-    widget->UpdateTextInputState();
+  // Defer to avoid synchronously triggering layout and plugin destruction.
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(&PdfViewWebPluginClient::DoUpdateTextInputState,
+                                weak_factory_.GetWeakPtr()));
 }
 
 void PdfViewWebPluginClient::UpdateSelectionBounds() {
-  // `widget` is null in Print Preview.
-  auto* widget = GetFrame()->FrameWidget();
-  if (widget)
-    widget->UpdateSelectionBounds();
+  // Defer to avoid synchronously triggering layout and plugin destruction.
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&PdfViewWebPluginClient::DoUpdateSelectionBounds,
+                     weak_factory_.GetWeakPtr()));
 }
 
 std::string PdfViewWebPluginClient::GetEmbedderOriginString() {
@@ -275,11 +276,12 @@ std::string PdfViewWebPluginClient::GetEmbedderOriginString() {
 }
 
 bool PdfViewWebPluginClient::HasFrame() const {
-  return plugin_container_ && GetFrame();
+  return GetFrame() != nullptr;
 }
 
 blink::WebLocalFrame* PdfViewWebPluginClient::GetFrame() const {
-  return plugin_container_->GetDocument().GetFrame();
+  return plugin_container_ ? plugin_container_->GetDocument().GetFrame()
+                           : nullptr;
 }
 
 void PdfViewWebPluginClient::DidStartLoading() {
@@ -316,6 +318,33 @@ PdfViewWebPluginClient::CreateAccessibilityDataHandler(
     blink::WebPluginContainer* plugin_container) {
   return std::make_unique<PdfAccessibilityTree>(render_frame_, action_handler,
                                                 plugin_container);
+}
+
+void PdfViewWebPluginClient::DoTextSelectionChanged(
+    const blink::WebString& selection_text,
+    uint32_t offset,
+    const gfx::Range& range) {
+  if (blink::WebLocalFrame* frame = GetFrame()) {
+    frame->TextSelectionChanged(selection_text, offset, range);
+  }
+}
+
+void PdfViewWebPluginClient::DoUpdateTextInputState() {
+  // `FrameWidget()` is null in Print Preview.
+  blink::WebLocalFrame* frame = GetFrame();
+  blink::WebFrameWidget* widget = frame ? frame->FrameWidget() : nullptr;
+  if (widget) {
+    widget->UpdateTextInputState();
+  }
+}
+
+void PdfViewWebPluginClient::DoUpdateSelectionBounds() {
+  // `FrameWidget()` is null in Print Preview.
+  blink::WebLocalFrame* frame = GetFrame();
+  blink::WebFrameWidget* widget = frame ? frame->FrameWidget() : nullptr;
+  if (widget) {
+    widget->UpdateSelectionBounds();
+  }
 }
 
 }  // namespace pdf

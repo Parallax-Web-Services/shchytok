@@ -437,26 +437,6 @@ TEST_F(LayerTest, LayerPropertyChangedForSubtree) {
       child2->PushPropertiesTo(child2_impl.get(), *commit_state);
       grand_child->PushPropertiesTo(grand_child_impl.get(), *commit_state));
 
-  EXPECT_CALL_MOCK_DELEGATE(*layer_tree_host_, SetNeedsCommit(_)).Times(1);
-  EXECUTE_AND_VERIFY_SUBTREE_CHANGED(top->SetTrilinearFiltering(true));
-  layer_tree_host_->VerifyAndClearExpectations();
-
-  EXECUTE_AND_VERIFY_SUBTREE_CHANGES_RESET_IN_COMMIT(
-      top->PushPropertiesTo(top_impl.get(), *commit_state);
-      child->PushPropertiesTo(child_impl.get(), *commit_state);
-      child2->PushPropertiesTo(child2_impl.get(), *commit_state);
-      grand_child->PushPropertiesTo(grand_child_impl.get(), *commit_state));
-
-  EXPECT_CALL_MOCK_DELEGATE(*layer_tree_host_, SetNeedsCommit(_)).Times(1);
-  EXECUTE_AND_VERIFY_SUBTREE_CHANGED(top->SetTrilinearFiltering(false));
-  layer_tree_host_->VerifyAndClearExpectations();
-
-  EXECUTE_AND_VERIFY_SUBTREE_CHANGES_RESET_IN_COMMIT(
-      top->PushPropertiesTo(top_impl.get(), *commit_state);
-      child->PushPropertiesTo(child_impl.get(), *commit_state);
-      child2->PushPropertiesTo(child2_impl.get(), *commit_state);
-      grand_child->PushPropertiesTo(grand_child_impl.get(), *commit_state));
-
   EXPECT_CALL_MOCK_DELEGATE(*layer_tree_host_, SetNeedsCommit(_)).Times(2);
   top->SetRoundedCorner({1, 2, 3, 4});
   EXECUTE_AND_VERIFY_SUBTREE_CHANGED(top->SetIsFastRoundedCorner(true));
@@ -1859,7 +1839,7 @@ TEST_F(LayerTest, UpdatingCaptureBounds) {
   EXPECT_TRUE(layer->subtree_property_changed());
 }
 
-TEST_F(LayerTest, PushCanvasChildId) {
+TEST_F(LayerTest, PushCanvasDrawableId) {
   scoped_refptr<Layer> layer = Layer::Create();
   std::unique_ptr<LayerImpl> layer_impl =
       LayerImpl::Create(host_impl_.active_tree(), layer->id());
@@ -1872,19 +1852,19 @@ TEST_F(LayerTest, PushCanvasChildId) {
   layer->SetLayerTreeHost(layer_tree_host_.get());
 
   ElementId id(123);
-  layer->SetCanvasChildId(id);
-  EXPECT_EQ(id, layer->canvas_child_id());
-  EXPECT_EQ(ElementId(), layer_impl->canvas_child_id());
+  layer->SetCanvasDrawableId(id);
+  EXPECT_EQ(id, layer->canvas_drawable_id());
+  EXPECT_EQ(ElementId(), layer_impl->canvas_drawable_id());
 
   CommitAndPushProperties(layer.get(), layer_impl.get());
-  EXPECT_EQ(id, layer_impl->canvas_child_id());
+  EXPECT_EQ(id, layer_impl->canvas_drawable_id());
 
   // Reset to invalid
-  layer->SetCanvasChildId(ElementId());
-  EXPECT_EQ(ElementId(), layer->canvas_child_id());
+  layer->SetCanvasDrawableId(ElementId());
+  EXPECT_EQ(ElementId(), layer->canvas_drawable_id());
 
   CommitAndPushProperties(layer.get(), layer_impl.get());
-  EXPECT_EQ(ElementId(), layer_impl->canvas_child_id());
+  EXPECT_EQ(ElementId(), layer_impl->canvas_drawable_id());
 
   layer->SetLayerTreeHost(nullptr);
 }

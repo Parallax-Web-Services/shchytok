@@ -29,7 +29,6 @@
 #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
 #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
 #include "third_party/blink/renderer/platform/web_test_support.h"
-#include "third_party/blink/renderer/platform/wtf/cross_thread_copier_mojo.h"
 #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
 #include "third_party/blink/renderer/platform/wtf/text/string_utf8_adaptor.h"
 #include "third_party/inspector_protocol/crdtp/cbor.h"
@@ -357,7 +356,7 @@ void DevToolsSession::DidStartProvisionalLoad(LocalFrame* frame) {
 
 void DevToolsSession::DidFailProvisionalLoad(LocalFrame* frame) {
   if (v8_session_ && agent_->inspected_frames_->Root() == frame) {
-    v8_session_->setSkipAllPauses(false);
+    v8_session_->setSkipAllPausesForInternalUse(false);
   }
 }
 
@@ -366,13 +365,13 @@ void DevToolsSession::DidCommitLoad(LocalFrame* frame, DocumentLoader*) {
     agents_[i]->DidCommitLoadForLocalFrame(frame);
   }
   if (v8_session_ && agent_->inspected_frames_->Root() == frame) {
-    v8_session_->setSkipAllPauses(false);
+    v8_session_->setSkipAllPausesForInternalUse(false);
   }
 }
 
 void DevToolsSession::PaintTiming(Document* document,
                                   const char* name,
-                                  double timestamp) {
+                                  base::TimeTicks) {
   if (v8_session_ &&
       agent_->inspected_frames_->Root()->GetDocument() == document) {
     v8_session_->triggerPreciseCoverageDeltaUpdate(
@@ -453,6 +452,14 @@ void DevToolsSession::FlushProtocolNotifications() {
   if (IsDetached()) {
     return;
   }
+  // Only a handful of commands can be interrupting, and these generally
+  // do not generate protocol notifications. However, flushing notifications
+  // while interrupting may cause some undesired consequences, in particular
+  // in case of CSS agent that performs non-trivial work upon flushing, so
+  // defer it until handling a top-level command.
+  if (agent_->IsInterruptingExecution()) {
+    return;
+  }
   for (wtf_size_t i = 0; i < agents_.size(); i++) {
     agents_[i]->FlushPendingProtocolNotifications();
   }
@@ -515,7 +522,7 @@ void DevToolsSession::UnpauseAndTerminate() {
   if (!v8_session_) {
     return;
   }
-  v8_session_->setSkipAllPauses(true);
+  v8_session_->setSkipAllPausesForInternalUse(true);
   v8_session_->resume(true /* terminate on resume */);
 }
 

@@ -13,7 +13,7 @@ OmniboxPopupView::OmniboxPopupView(OmniboxController* controller)
 
 OmniboxPopupView::~OmniboxPopupView() = default;
 
-OmniboxPopupPresenterBase* OmniboxPopupView::presenter() {
+OmniboxPopupHost* OmniboxPopupView::popup_host() const {
   return nullptr;
 }
 
@@ -44,3 +44,9 @@ bool OmniboxPopupView::IsReverting() const {
 }
 
 void OmniboxPopupView::SetIsReverting(bool reverting) {}
+
+bool OmniboxPopupView::RequestWebUIContextMenu(
+    const gfx::Point& screen_point,
+    ui::mojom::MenuSourceType source_type) {
+  return false;
+}

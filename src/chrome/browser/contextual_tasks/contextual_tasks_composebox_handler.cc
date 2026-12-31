@@ -4,6 +4,7 @@
 #include "chrome/browser/contextual_tasks/contextual_tasks_composebox_handler.h"
 
 #include <algorithm>
+#include <optional>
 #include <set>
 
 #include "base/barrier_closure.h"
@@ -18,6 +19,7 @@
 #include "base/task/thread_pool.h"
 #include "base/types/expected.h"
 #include "base/unguessable_token.h"
+#include "base/uuid.h"
 #include "chrome/browser/contextual_search/contextual_search_web_contents_helper.h"
 #include "chrome/browser/contextual_tasks/active_task_context_provider.h"
 #include "chrome/browser/contextual_tasks/contextual_tasks.mojom.h"
@@ -57,7 +59,6 @@
 #include "components/omnibox/common/input_state.h"
 #include "components/sessions/content/session_tab_helper.h"
 #include "components/sessions/core/session_id.h"
-#include "components/tabs/public/tab_handle_factory.h"
 #include "components/tabs/public/tab_interface.h"
 #include "components/url_deduplication/url_deduplication_helper.h"
 #include "content/public/browser/navigation_controller.h"
@@ -66,8 +67,8 @@
 #include "net/base/url_util.h"
 #include "third_party/lens_server_proto/aim_communication.pb.h"
 #include "third_party/lens_server_proto/aim_query.pb.h"
+#include "ui/base/mojom/window_open_disposition.mojom.h"
 #include "ui/base/page_transition_types.h"
-#include "ui/base/window_open_disposition.h"
 #include "ui/gfx/skia_util.h"
 #include "ui/shell_dialogs/select_file_dialog.h"
 
@@ -139,9 +140,9 @@ class ContextualTasksOmniboxClient : public ContextualOmniboxClient {
   void OnAutocompleteAccept(
       const GURL& destination_url,
       TemplateURLRef::PostContent* post_content,
-      WindowOpenDisposition disposition,
+      ui::mojom::WindowOpenDisposition disposition,
       ui::PageTransition transition,
-      AutocompleteMatchType::Type match_type,
+      omnibox::AutocompleteMatchType match_type,
       base::TimeTicks match_selection_timestamp,
       bool destination_url_entered_without_scheme,
       bool destination_url_entered_with_http_scheme,
@@ -166,9 +167,9 @@ ContextualTasksOmniboxClient::GetLensOverlaySuggestInputs() const {
 void ContextualTasksOmniboxClient::OnAutocompleteAccept(
     const GURL& destination_url,
     TemplateURLRef::PostContent* post_content,
-    WindowOpenDisposition disposition,
+    ui::mojom::WindowOpenDisposition disposition,
     ui::PageTransition transition,
-    AutocompleteMatchType::Type match_type,
+    omnibox::AutocompleteMatchType match_type,
     base::TimeTicks match_selection_timestamp,
     bool destination_url_entered_without_scheme,
     bool destination_url_entered_with_http_scheme,
@@ -197,6 +198,23 @@ lens::LensOverlayDismissalSource ToLensOverlayDismissalSource(
                << static_cast<int>(dismissal_source);
 }
 #endif
+
+// Tells the window's contextual tasks panel that a query was submitted, if
+// `webui_contents` is the panel's active `WebContents`. A query submitted from
+// a Contextual Tasks UI shown in a tab isn't counted for the panel's session.
+void NotifyPanelOfQuerySubmitted(content::WebContents* webui_contents) {
+  BrowserWindowInterface* browser_window_interface =
+      webui::GetBrowserWindowInterface(webui_contents);
+  if (!browser_window_interface) {
+    return;
+  }
+  auto* controller = contextual_tasks::ContextualTasksPanelController::From(
+      browser_window_interface);
+  if (controller && controller->IsPanelOpenForContextualTask() &&
+      controller->GetActiveWebContents() == webui_contents) {
+    controller->OnQuerySubmitted();
+  }
+}
 
 }  // namespace
 
@@ -229,6 +247,7 @@ ContextualTasksComposeboxHandler::ContextualTasksComposeboxHandler(
               profile)),
       desktop_delegate_(std::make_unique<
                         contextual_tasks::DesktopQueryContextualizerDelegate>(
+          profile,
           base::BindRepeating(
               &ContextualTasksComposeboxHandler::GetContextualSessionHandle,
               base::Unretained(this)),
@@ -242,6 +261,9 @@ ContextualTasksComposeboxHandler::ContextualTasksComposeboxHandler(
       recontextualizer_(std::make_unique<contextual_tasks::QueryContextualizer>(
           contextual_tasks_service_,
           desktop_delegate_.get())) {
+  if (contextual_tasks_service_) {
+    contextual_tasks_service_observation_.Observe(contextual_tasks_service_);
+  }
   // Set the callback for getting suggest inputs from the session.
   // The session is owned by WebUI controller and accessed via callback.
   // It is safe to use Unretained because omnibox client is owned by `this`.
@@ -267,6 +289,7 @@ ContextualTasksComposeboxHandler::~ContextualTasksComposeboxHandler() {
 void ContextualTasksComposeboxHandler::MarkContextUploadFinished(
     const base::UnguessableToken& token) {
   pending_context_uploads_.erase(token);
+  UpdateHasUnsubmittedQuery();
   MaybeSendPendingQuery();
 }
 
@@ -327,7 +350,9 @@ void ContextualTasksComposeboxHandler::OnContextUploadStatusChanged(
       }
     }
   }
-  if (context_upload_status == ContextUploadStatus::kUploadSuccessful) {
+  if (context_upload_status == ContextUploadStatus::kUploadSuccessful ||
+      context_upload_status == ContextUploadStatus::kUploadFailed ||
+      context_upload_status == ContextUploadStatus::kValidationFailed) {
     auto* contextual_session_handle = GetContextualSessionHandle();
     if (!contextual_session_handle) {
       return;
@@ -342,8 +367,13 @@ void ContextualTasksComposeboxHandler::OnContextUploadStatusChanged(
 
     auto task_id = web_ui_interface_->GetTaskId();
     if (task_id.has_value() && contextual_tasks_service_) {
-      contextual_tasks_service_->AssociateTabWithTask(
-          task_id.value(), file_info->tab_session_id.value());
+      if (context_upload_status == ContextUploadStatus::kUploadSuccessful) {
+        contextual_tasks_service_->AssociateTabWithTask(
+            task_id.value(), file_info->tab_session_id.value());
+      } else {
+        contextual_tasks_service_->DisassociateTabFromTask(
+            task_id.value(), file_info->tab_session_id.value());
+      }
     }
   }
 }
@@ -408,6 +438,7 @@ void ContextualTasksComposeboxHandler::CreateAndSendQueryMessage(
   }
   base::RecordAction(base::UserMetricsAction(
       "ContextualTasks.Composebox.UserAction.QuerySubmitted"));
+  NotifyPanelOfQuerySubmitted(web_ui_interface_->GetWebUIWebContents());
   auto* session_handle = GetContextualSessionHandle();
 
   // Retrieve the overlay token before closing the overlay, as the controller
@@ -425,6 +456,17 @@ void ContextualTasksComposeboxHandler::CreateAndSendQueryMessage(
 #endif
   std::optional<base::Uuid> task_id = web_ui_interface_->GetTaskId();
   auto* contextual_tasks_service = GetContextualTasksService();
+
+  // Drop any delayed tabs that closed or do not belong to `profile_` before
+  // checking `IsAnyContextUploading()` or taking the early-return path below.
+  std::erase_if(delayed_tabs_, [this](const auto& pair) {
+    tabs::TabInterface* const tab = GetTabForProfile(pair.second);
+    if (!tab || !tab->GetContents()) {
+      pending_delayed_tab_ids_.erase(pair.second);
+      return true;
+    }
+    return false;
+  });
 
   bool is_only_visual_selection =
       has_visual_selection && !IsAnyContextUploading() && session_handle &&
@@ -451,7 +493,8 @@ void ContextualTasksComposeboxHandler::CreateAndSendQueryMessage(
       active_tab = tab_list->GetActiveTab();
       if (active_tab && !has_visual_selection) {
         bool should_block_recontextualize = false;
-        if (omnibox::IsTabDeselectionInComposeboxEnabled()) {
+        if (omnibox::IsTabDeselectionInComposeboxEnabled() &&
+            !IsSmartTabSharingActive()) {
           if (session_handle) {
             SessionID session_id =
                 sessions::SessionTabHelper::IdForTab(active_tab->GetContents());
@@ -479,6 +522,7 @@ void ContextualTasksComposeboxHandler::CreateAndSendQueryMessage(
 
   std::vector<contextual_tasks::QueryContextualizer::TabId>
       tabs_to_force_contextualize;
+  tabs_to_force_contextualize.reserve(delayed_tabs_.size());
   for (const auto& [token, tab_id] : delayed_tabs_) {
     tabs_to_force_contextualize.push_back(tab_id);
   }
@@ -538,9 +582,39 @@ void ContextualTasksComposeboxHandler::UpdateStateFromUrl(const GURL& url) {
 }
 
 void ContextualTasksComposeboxHandler::OnTaskChanged() {
+  if (base::FeatureList::IsEnabled(omnibox::kContextManagementInComposebox)) {
+    // The session handle can be carried over from the side panel WebContents
+    // (via UpdateContextualSearchWebContentsHelperForTask) and still hold the
+    // tabs submitted/persisted in the previous thread. Clear them before
+    // ClearFiles() runs so ClearFiles() does not retain the previous thread's
+    // submitted tabs in selected_tabs, and rather than relying on
+    // SetSmartTabSharingActive(false), which is a no-op when Smart Tab Sharing
+    // is disabled or already inactive.
+    if (auto* session_handle = GetContextualSessionHandle()) {
+      session_handle->ClearSubmittedContextTokens();
+      session_handle->SetPersistedTabs({});
+      session_handle->set_deselected_tabs_urls({});
+      session_handle->SetRestoredTabs({});
+    }
+  }
   ClearFiles(/*should_block_auto_suggested_tabs=*/false);
   SetSmartTabSharingActive(false);
+  if (base::FeatureList::IsEnabled(omnibox::kContextManagementInComposebox)) {
+    if (auto* browser = web_ui_interface_->GetBrowser()) {
+      if (auto* provider =
+              contextual_tasks::ActiveTaskContextProvider::From(browser)) {
+        provider->ClearAllLocalTabUnderlines();
+        provider->RefreshContext();
+      }
+    }
+  }
   InitializeInputStateModel();
+  if (base::FeatureList::IsEnabled(omnibox::kContextManagementInComposebox)) {
+    // Clear any restored tabs on the page for the new thread; the new thread's
+    // restored tabs are populated from the server once its context loads (see
+    // ContextualTasksUI::OnRestoredTabsFetched()).
+    SetAimThreadRestoredTabs({});
+  }
 }
 
 std::vector<int32_t> ContextualTasksComposeboxHandler::GetSelectedTabIds()
@@ -548,9 +622,130 @@ std::vector<int32_t> ContextualTasksComposeboxHandler::GetSelectedTabIds()
   std::vector<int32_t> tab_ids =
       ContextualSearchboxHandler::GetSelectedTabIds();
   for (const auto& [token, tab_id] : delayed_tabs_) {
+    tabs::TabInterface* const tab =
+        contextual_tasks::GetTabForProfile(tab_id, profile_);
+    if (!tab || !tab->GetContents()) {
+      continue;
+    }
     tab_ids.push_back(tab_id);
   }
   return tab_ids;
+}
+
+bool ContextualTasksComposeboxHandler::HasUnsubmittedQuery() {
+  // Intentionally calls the base class GetSelectedTabIds() rather than the
+  // override, which also includes `delayed_tabs_`.
+  if (!pending_context_uploads_.empty() ||
+      !ContextualSearchboxHandler::GetSelectedTabIds().empty()) {
+    return true;
+  }
+#if !BUILDFLAG(IS_ANDROID)
+  // Has visual selection.
+  if (visual_selection_token_.has_value()) {
+    return true;
+  }
+#endif
+  // Check if there are any uploaded tabs in the session handle.
+  return !GetUploadedContextTokens().empty();
+}
+
+void ContextualTasksComposeboxHandler::UpdateHasUnsubmittedQuery() {
+  if (!web_ui_interface_) {
+    return;
+  }
+  content::WebContents* web_contents = web_ui_interface_->GetWebUIWebContents();
+  if (!web_contents) {
+    return;
+  }
+  contextual_tasks::ContextualTasksWebContentsUserData::
+      GetOrCreateForWebContents(web_contents)
+          ->set_has_unsubmitted_query(HasUnsubmittedQuery());
+}
+
+void ContextualTasksComposeboxHandler::OnWillBeDestroyed() {
+  contextual_tasks_service_observation_.Reset();
+  contextual_tasks_service_ = nullptr;
+}
+
+void ContextualTasksComposeboxHandler::OnTaskDisassociatedFromTab(
+    const base::Uuid& task_id,
+    SessionID tab_id) {
+  if (!web_ui_interface_ || web_ui_interface_->GetTaskId() != task_id) {
+    return;
+  }
+
+  std::optional<int32_t> tab_handle_id;
+  if (BrowserWindowInterface* browser = web_ui_interface_->GetBrowser()) {
+    if (TabListInterface* tab_list = TabListInterface::From(browser)) {
+      for (tabs::TabInterface* tab : tab_list->GetAllTabs()) {
+        if (tab && tab->GetContents() &&
+            sessions::SessionTabHelper::IdForTab(tab->GetContents()) ==
+                tab_id) {
+          tab_handle_id = tab->GetHandle().raw_value();
+          break;
+        }
+      }
+    }
+  }
+
+  if (tab_handle_id.has_value()) {
+    if (auto* auto_suggestion_manager =
+            web_ui_interface_->GetAutoSuggestionManager();
+        auto_suggestion_manager &&
+        auto_suggestion_manager->GetCurrentSuggestion() &&
+        auto_suggestion_manager->GetCurrentSuggestion()->tab_id ==
+            *tab_handle_id) {
+      auto_suggestion_manager->SetCurrentSuggestion(nullptr);
+      UpdateSuggestedTabContext(nullptr);
+    }
+  }
+
+  OnTabDisassociated(tab_id, tab_handle_id);
+}
+
+void ContextualTasksComposeboxHandler::OnTabDisassociated(
+    SessionID tab_session_id,
+    std::optional<int32_t> tab_handle_id) {
+  std::set<base::UnguessableToken> tokens_to_delete;
+  if (tab_handle_id.has_value()) {
+    for (const auto& [token, tab_id] : delayed_tabs_) {
+      if (tab_id == *tab_handle_id) {
+        tokens_to_delete.insert(token);
+      }
+    }
+    for (const auto& [token, tab_id] : selected_tabs) {
+      if (tab_id == *tab_handle_id) {
+        tokens_to_delete.insert(token);
+      }
+    }
+  }
+  auto* session_handle = GetContextualSessionHandle();
+  const bool had_submitted_tabs =
+      session_handle && !session_handle->GetSubmittedContextFileInfos().empty();
+  if (session_handle && tab_session_id.is_valid()) {
+    base::UnguessableToken token =
+        session_handle->GetTokenForTab(tab_session_id);
+    if (!token.is_empty()) {
+      tokens_to_delete.insert(token);
+    }
+  }
+
+  for (const auto& token : tokens_to_delete) {
+    DeleteContextFromBrowser(token, /*from_automatic_chip=*/false);
+  }
+
+  if (had_submitted_tabs &&
+      base::FeatureList::IsEnabled(omnibox::kContextManagementInComposebox)) {
+    CacheSubmittedTabsFromSessionHandle();
+    if (session_handle &&
+        session_handle->GetSubmittedContextFileInfos().empty()) {
+      SetAimThreadRestoredTabs({});
+    }
+  }
+
+  if (SearchboxHandler::page_) {
+    SearchboxHandler::page_->OnTabStripChanged();
+  }
 }
 
 void ContextualTasksComposeboxHandler::InitializeInputStateModel() {
@@ -583,7 +778,7 @@ void ContextualTasksComposeboxHandler::InitializeInputStateModel() {
       }
 
       input_state_subscription_ =
-          input_state_model_->subscribe(base::BindRepeating(
+          input_state_model_->Subscribe(base::BindRepeating(
               &ContextualTasksComposeboxHandler::OnInputStateChanged,
               weak_ptr_factory_.GetWeakPtr()));
 
@@ -603,52 +798,12 @@ void ContextualTasksComposeboxHandler::InitializeInputStateModel() {
   }
 
   if (base::FeatureList::IsEnabled(omnibox::kContextManagementInComposebox)) {
-    std::vector<int32_t> restored_tab_ids =
+    const std::vector<int32_t>& restored_tab_ids =
         web_ui_interface_->GetRestoredTabIds();
     SearchboxHandler::page_->SetRestoredTabIds(restored_tab_ids);
     // Set cached submitted tabs so they show up before thread loading is
     // complete and after submission.
-    if (auto* session_handle = GetContextualSessionHandle()) {
-      std::vector<searchbox::mojom::TabInfoPtr> submitted_tabs;
-      std::vector<contextual_search::FileInfo> file_infos =
-          session_handle->GetSubmittedContextFileInfos();
-      // Ensures the tabs are ordered by their selection time.
-      std::sort(file_infos.begin(), file_infos.end(),
-                [](const contextual_search::FileInfo& a,
-                   const contextual_search::FileInfo& b) {
-                  return a.selection_time < b.selection_time;
-                });
-      for (const contextual_search::FileInfo& file_info : file_infos) {
-        if ((file_info.mime_type == lens::MimeType::kHtml ||
-             file_info.mime_type == lens::MimeType::kAnnotatedPageContent) &&
-            (file_info.tab_url.has_value() ||
-             file_info.tab_title.has_value())) {
-          searchbox::mojom::TabInfoPtr tab_info =
-              searchbox::mojom::TabInfo::New();
-          int32_t tab_id = 0;
-          if (file_info.tab_session_id.has_value()) {
-            tab_id = tabs::SessionMappedTabHandleFactory::GetInstance()
-                         .GetHandleForSessionId(
-                             file_info.tab_session_id.value().id());
-            // In case the tab is not mapped.
-            if (tab_id == tabs::TabHandle::NullValue &&
-                SessionID::IsValidValue(
-                    file_info.tab_session_id.value().id())) {
-              tab_id = file_info.tab_session_id.value().id();
-            }
-          }
-          tab_info->tab_id = SessionID::IsValidValue(tab_id)
-                                 ? tab_id
-                                 : tabs::TabHandle::NullValue;
-          tab_info->title = file_info.tab_title.value_or("");
-          tab_info->url = file_info.tab_url.value_or(GURL());
-          submitted_tabs.push_back(std::move(tab_info));
-        }
-      }
-      if (!submitted_tabs.empty()) {
-        SetAimThreadRestoredTabs(std::move(submitted_tabs));
-      }
-    }
+    CacheSubmittedTabsFromSessionHandle();
   }
 
   if (input_state_model_) {
@@ -719,6 +874,69 @@ void ContextualTasksComposeboxHandler::SetAimThreadRestoredTabs(
 
   if (SearchboxHandler::page_) {
     SearchboxHandler::page_->SetAimThreadRestoredTabs(std::move(tabs));
+  }
+}
+
+void ContextualTasksComposeboxHandler::CacheSubmittedTabsFromSessionHandle() {
+  if (!base::FeatureList::IsEnabled(omnibox::kContextManagementInComposebox) ||
+      !IsContextualSearchTabSharingEligible()) {
+    return;
+  }
+#if !BUILDFLAG(IS_ANDROID)
+  if (visual_selection_token_.has_value()) {
+    return;
+  }
+  if (auto* controller = GetLensSearchController()) {
+    if (controller->lens_overlay_controller()->HasRegionSelection() &&
+        controller->query_router() &&
+        controller->query_router()
+            ->overlay_tab_context_file_token()
+            .has_value()) {
+      return;
+    }
+  }
+#endif
+  auto* session_handle = GetContextualSessionHandle();
+  if (!session_handle) {
+    return;
+  }
+  std::vector<searchbox::mojom::TabInfoPtr> submitted_tabs;
+  std::vector<contextual_search::FileInfo> file_infos =
+      session_handle->GetSubmittedContextFileInfos();
+  // Ensures the tabs are ordered by their selection time.
+  std::sort(file_infos.begin(), file_infos.end(),
+            [](const contextual_search::FileInfo& a,
+               const contextual_search::FileInfo& b) {
+              return a.selection_time < b.selection_time;
+            });
+  for (const contextual_search::FileInfo& file_info : file_infos) {
+    if ((file_info.mime_type == lens::MimeType::kHtml ||
+         file_info.mime_type == lens::MimeType::kAnnotatedPageContent) &&
+        (file_info.tab_url.has_value() || file_info.tab_title.has_value())) {
+      searchbox::mojom::TabInfoPtr tab_info = searchbox::mojom::TabInfo::New();
+      int32_t tab_id = tabs::TabHandle::NullValue;
+      if (file_info.tab_session_id.has_value()) {
+        tab_id = contextual_tasks::ResolveRestoredTabIdForProfile(
+            file_info.tab_session_id.value().id(), profile_);
+      }
+      tab_info->tab_id = tab_id;
+      tab_info->title = file_info.tab_title.value_or("");
+      tab_info->url = file_info.tab_url.value_or(GURL());
+
+      // Remove any existing entry for the same tab so it moves to the most
+      // recent position with its updated title and URL.
+      std::erase_if(submitted_tabs, [&](const auto& existing) {
+        if (tab_info->tab_id != tabs::TabHandle::NullValue &&
+            existing->tab_id != tabs::TabHandle::NullValue) {
+          return existing->tab_id == tab_info->tab_id;
+        }
+        return !tab_info->url.is_empty() && existing->url == tab_info->url;
+      });
+      submitted_tabs.push_back(std::move(tab_info));
+    }
+  }
+  if (!submitted_tabs.empty()) {
+    SetAimThreadRestoredTabs(std::move(submitted_tabs));
   }
 }
 
@@ -795,6 +1013,7 @@ void ContextualTasksComposeboxHandler::ContinueCreateAndSendQueryMessage(
     contextual_tasks::FinalizeAndSendAimQuery(
         std::move(create_client_to_aim_request_info), session_handle,
         web_ui_interface_);
+    CacheSubmittedTabsFromSessionHandle();
   }
 }
 
@@ -879,6 +1098,17 @@ void ContextualTasksComposeboxHandler::MultiFilesSelected(
   file_dialog_.reset();
 }
 
+void ContextualTasksComposeboxHandler::AddFileContextFromBytes(
+    std::string file_name,
+    std::string mime_type,
+    std::string bytes) {
+  auto file_data = std::make_unique<FileData>();
+  file_data->name = std::move(file_name);
+  file_data->mime_type = std::move(mime_type);
+  file_data->bytes = std::move(bytes);
+  OnFileRead(std::move(file_data));
+}
+
 void ContextualTasksComposeboxHandler::OnFileRead(
     std::unique_ptr<FileData> file_data) {
   if (file_data->bytes.empty()) {
@@ -942,6 +1172,7 @@ void ContextualTasksComposeboxHandler::AddFileContext(
   }
   auto token = session_handle->CreateContextToken();
   pending_context_uploads_.insert(token);
+  UpdateHasUnsubmittedQuery();
   std::string mime_type = file_info->mime_type;
   std::string file_name = file_info->file_name;
   ContextualSearchboxHandler::page_->AddFileContext(token,
@@ -969,15 +1200,20 @@ void ContextualTasksComposeboxHandler::AddTabContext(
     return;
   }
 
-  if (!contextual_search::ContextualSearchService::IsContextSharingEnabled(
+  if (!profile_ ||
+      !contextual_search::ContextualSearchService::IsContextSharingEnabled(
           profile_->GetPrefs())) {
     std::move(callback).Run(base::unexpected(
         contextual_search::ContextUploadErrorType::kBrowserProcessingError));
     return;
   }
 
-  const tabs::TabHandle handle = tabs::TabHandle(tab_id);
-  tabs::TabInterface* const tab = handle.Get();
+  tabs::TabInterface* const tab = GetTabForProfile(tab_id);
+  if (!tab || !tab->GetContents()) {
+    std::move(callback).Run(base::unexpected(
+        contextual_search::ContextUploadErrorType::kBrowserProcessingError));
+    return;
+  }
 
   // The delay_upload flag is used to indicate that the tab was auto-added
   // via the composebox. In the contextual-tasks case, added tabs should be
@@ -988,9 +1224,7 @@ void ContextualTasksComposeboxHandler::AddTabContext(
   if (delay_upload) {
     // Because the superclass method is not called if delay_upload is true,
     // RecordTabAddedMetric() needs to be called here explicitly.
-    if (tab) {
-      RecordTabAddedMetric(tab, /*is_tab_suggestion_chip=*/true);
-    }
+    RecordTabAddedMetric(tab, /*is_tab_suggestion_chip=*/true);
 
     // Create a new token for the tab and add it to the `delayed_tabs_` map.
     // Do not use session handle's CreateContextToken() since the tab context
@@ -1002,11 +1236,10 @@ void ContextualTasksComposeboxHandler::AddTabContext(
     return;
   }
 
-  // The tab was explicitly added by the user. Hence remove the URL from the
-  // blocklist.
-  if (tab) {
-    web_ui_interface_->GetAutoSuggestionManager()->OnTabContextAdded(
-        tab->GetContents()->GetLastCommittedURL(), tab->IsActivated());
+  if (!lens::TabContextualizationController::From(tab)) {
+    std::move(callback).Run(base::unexpected(
+        contextual_search::ContextUploadErrorType::kBrowserProcessingError));
+    return;
   }
 
   auto* contextual_session_handle = GetContextualSessionHandle();
@@ -1015,9 +1248,23 @@ void ContextualTasksComposeboxHandler::AddTabContext(
         contextual_search::ContextUploadErrorType::kBrowserProcessingError));
     return;
   }
+
+  // The tab was explicitly added by the user. Hence remove the URL from the
+  // blocklist.
+  web_ui_interface_->GetAutoSuggestionManager()->OnTabContextAdded(
+      tab->GetContents()->GetLastCommittedURL(), tab->IsActivated());
+
+  // Associate the tab with the task as soon as it is attached as context.
+  auto task_id = web_ui_interface_->GetTaskId();
+  if (task_id.has_value() && contextual_tasks_service_) {
+    contextual_tasks_service_->AssociateTabWithTask(
+        task_id.value(),
+        sessions::SessionTabHelper::IdForTab(tab->GetContents()));
+  }
   auto token = contextual_session_handle->CreateContextToken();
 
   pending_context_uploads_.insert(token);
+  UpdateHasUnsubmittedQuery();
 
   ContextualSearchboxHandler::ContinueAddTabContext(
       tab_id, delay_upload, token,
@@ -1038,22 +1285,32 @@ void ContextualTasksComposeboxHandler::ForwardTabContextResult(
 
 void ContextualTasksComposeboxHandler::ClearFiles(
     bool should_block_auto_suggested_tabs) {
-  // Clear all files from the UI.
-  ComposeboxHandler::ClearFiles(should_block_auto_suggested_tabs);
-  // Clear any delayed tabs.
+  // Clear delayed tabs and dismiss any auto-suggested tab chip before calling
+  // the base class, which triggers ActiveTaskContextProvider::RefreshContext()
+  // to recompute tab strip underlines.
   delayed_tabs_.clear();
-
   pending_delayed_tab_ids_.clear();
   pending_context_uploads_.clear();
   pending_query_request_info_.reset();
-#if !BUILDFLAG(IS_ANDROID)
-  visual_selection_token_.reset();
-  visual_selection_overlay_token_.reset();
-#endif
-
   if (should_block_auto_suggested_tabs) {
     web_ui_interface_->GetAutoSuggestionManager()->OnAutoSuggestionDismissed();
   }
+
+  // Clear all files from the UI.
+  ComposeboxHandler::ClearFiles(should_block_auto_suggested_tabs);
+
+#if !BUILDFLAG(IS_ANDROID)
+  if (visual_selection_token_.has_value()) {
+    if (auto* controller = GetLensSearchController()) {
+      if (controller->lens_overlay_controller()) {
+        controller->lens_overlay_controller()->ClearRegionSelection();
+      }
+    }
+  }
+  visual_selection_token_.reset();
+  visual_selection_overlay_token_.reset();
+#endif
+  UpdateHasUnsubmittedQuery();
 }
 
 #if !BUILDFLAG(IS_ANDROID)
@@ -1158,6 +1415,7 @@ void ContextualTasksComposeboxHandler::OnVisualSelectionAdded(
     visual_selection_token_ = std::nullopt;
     visual_selection_overlay_token_ = std::nullopt;
   }
+  UpdateHasUnsubmittedQuery();
 }
 #endif  // !BUILDFLAG(IS_ANDROID)
 
@@ -1185,9 +1443,10 @@ void ContextualTasksComposeboxHandler::DeleteContext(
 
   auto it = delayed_tabs_.find(file_token);
   bool was_delayed = it != delayed_tabs_.end();
-  if (was_delayed) {                           // Delayed tab:
-    MarkDelayedTabUploadFinished(it->second);  // tab id.
+  if (was_delayed) {  // Delayed tab:
+    const int32_t tab_id = it->second;
     delayed_tabs_.erase(it);
+    MarkDelayedTabUploadFinished(tab_id);
   } else {  // File/normal context:
     ComposeboxHandler::DeleteContext(file_token, from_automatic_chip);
     MarkContextUploadFinished(file_token);
@@ -1236,6 +1495,7 @@ void ContextualTasksComposeboxHandler::DeleteContext(
   } else if (deleted_tab_url.has_value()) {
     auto_suggestion_manager->OnTabContextRemoved(deleted_tab_url.value());
   }
+  UpdateHasUnsubmittedQuery();
 }
 
 bool ContextualTasksComposeboxHandler::HasAutoSuggestedTab() {
@@ -1266,7 +1526,8 @@ void ContextualTasksComposeboxHandler::UpdateSuggestedTabContext(
   // in the contextual task, do not suggest it again as an uncommitted chip.
   if (base::FeatureList::IsEnabled(omnibox::kContextManagementInComposebox) &&
       suggested_tab) {
-    std::vector<int32_t> restored_ids = web_ui_interface_->GetRestoredTabIds();
+    const std::vector<int32_t>& restored_ids =
+        web_ui_interface_->GetRestoredTabIds();
     if (std::find(restored_ids.begin(), restored_ids.end(),
                   suggested_tab->tab_id) != restored_ids.end()) {
       SearchboxHandler::page_->UpdateAutoSuggestedTabContext(nullptr,
@@ -1420,6 +1681,7 @@ void ContextualTasksComposeboxHandler::MaybeSendPendingQuery() {
       contextual_tasks::FinalizeAndSendAimQuery(
           std::move(pending_query_request_info_), session_handle,
           web_ui_interface_);
+      CacheSubmittedTabsFromSessionHandle();
     }
     pending_query_request_info_.reset();
   }
@@ -1442,6 +1704,7 @@ void ContextualTasksComposeboxHandler::DeactivateSmartTabSharing() {
     input_state_model_->SetSmartTabSharingActive(false);
   }
 #if !BUILDFLAG(IS_ANDROID)
+  last_sent_smart_tab_sharing_active_ = false;
   if (SearchboxHandler::page_) {
     SearchboxHandler::page_->UpdateSmartTabSharingActive(false);
   }

@@ -34,6 +34,7 @@
 #include <optional>
 #include <utility>
 
+#include "base/no_destructor.h"
 #include "base/notreached.h"
 #include "third_party/blink/public/platform/web_isolated_world_info.h"
 #include "third_party/blink/renderer/platform/bindings/dom_data_store.h"
@@ -41,6 +42,7 @@
 #include "third_party/blink/renderer/platform/heap/disallow_new_wrapper.h"
 #include "third_party/blink/renderer/platform/weborigin/security_origin.h"
 #include "third_party/blink/renderer/platform/wtf/hash_map.h"
+#include "third_party/blink/renderer/platform/wtf/hash_set.h"
 #include "third_party/blink/renderer/platform/wtf/hash_traits.h"
 #include "third_party/blink/renderer/platform/wtf/std_lib_extras.h"
 #include "third_party/blink/renderer/platform/wtf/text/string_hash.h"
@@ -229,6 +231,40 @@ void DOMWrapperWorld::SetIsolatedWorldSecurityOrigin(
     IsolatedWorldSecurityOrigins().erase(world_id);
 }
 
+using RestrictedIsolatedWorldIdSet = HashSet<int>;
+static RestrictedIsolatedWorldIdSet& RestrictedIsolatedWorldIds() {
+  DCHECK(IsMainThread());
+  static base::NoDestructor<RestrictedIsolatedWorldIdSet> set;
+  return *set;
+}
+
+bool DOMWrapperWorld::IsRestrictedIsolatedWorld() const {
+  return IsIsolatedWorld() &&
+         RestrictedIsolatedWorldIds().Contains(GetWorldId());
+}
+
+// static
+void DOMWrapperWorld::RestrictIsolatedWorld(int32_t world_id) {
+  DCHECK(IsIsolatedWorldId(world_id));
+  RestrictedIsolatedWorldIds().insert(world_id);
+}
+
+// static
+void DOMWrapperWorld::ClearIsolatedWorldRestrictionForTesting(
+    int32_t world_id) {
+  DCHECK(IsIsolatedWorldId(world_id));
+  RestrictedIsolatedWorldIds().erase(world_id);
+}
+
+// static
+bool DOMWrapperWorld::IsInRestrictedIsolatedWorld(v8::Isolate* isolate) {
+  if (RestrictedIsolatedWorldIds().empty() || !isolate->InContext()) {
+    return false;
+  }
+  v8::HandleScope handle_scope(isolate);
+  return Current(isolate).IsRestrictedIsolatedWorld();
+}
+
 typedef HashMap<int, String> IsolatedWorldStableIdMap;
 static IsolatedWorldStableIdMap& IsolatedWorldStableIds() {
   DCHECK(IsMainThread());
@@ -268,6 +304,27 @@ void DOMWrapperWorld::SetNonMainWorldHumanReadableName(
     const String& human_readable_name) {
   DCHECK(!IsMainWorldId(world_id));
   IsolatedWorldHumanReadableNames().Set(world_id, human_readable_name);
+}
+
+typedef HashMap<int, String> IsolatedWorldEmbedderWorldIdMap;
+static IsolatedWorldEmbedderWorldIdMap& IsolatedWorldEmbedderWorldIds() {
+  DCHECK(IsMainThread());
+  DEFINE_STATIC_LOCAL(IsolatedWorldEmbedderWorldIdMap, map, ());
+  return map;
+}
+
+String DOMWrapperWorld::NonMainWorldEmbedderWorldId() const {
+  DCHECK(!IsMainWorld());
+  const auto& map = IsolatedWorldEmbedderWorldIds();
+  const auto it = map.find(GetWorldId());
+  return it != map.end() ? it->value : String();
+}
+
+void DOMWrapperWorld::SetNonMainWorldEmbedderWorldId(
+    int32_t world_id,
+    const String& embedder_world_id) {
+  DCHECK(!IsMainWorldId(world_id));
+  IsolatedWorldEmbedderWorldIds().Set(world_id, embedder_world_id);
 }
 
 constinit thread_local int next_world_id =

@@ -239,6 +239,11 @@ static const MimeInfo kSecondaryMappings[] = {
      "docx"},
     {"application/x-gzip", "gz,tgz"},
     {"application/x-mpegurl", "m3u8"},
+#if BUILDFLAG(IS_CHROMEOS)
+    // ChromeOS builds without the XDG shared-mime-info database (USE="-mime")
+    // to save rootfs space, so the platform lookup cannot resolve .p12/.pfx.
+    {"application/x-pkcs12", "p12,pfx"},
+#endif
     {"application/x-shockwave-flash", "swf,swl"},
     {"application/x-tar", "tar"},
     {"application/x-x509-ca-cert", "cer,crt"},
@@ -661,9 +666,16 @@ bool MimeUtil::IsValidTopLevelMimeType(std::string_view type_string) const {
     }
   }
 
-  return type_string.size() > 2 &&
-         base::StartsWith(type_string, "x-",
-                          base::CompareCase::INSENSITIVE_ASCII);
+  // FreeDesktop pseudo-MIME types (such as "x-scheme-handler", "x-content",
+  // "x-directory", and "x-special") are used for non-file OS associations
+  // (e.g. URL schemes, removable media autorun, directory opening, or special
+  // device nodes), not IANA media types.
+  if (lower_type == "x-scheme-handler" || lower_type == "x-content" ||
+      lower_type == "x-directory" || lower_type == "x-special") {
+    return false;
+  }
+
+  return lower_type.size() > 2 && lower_type.starts_with("x-");
 }
 
 //----------------------------------------------------------------------------

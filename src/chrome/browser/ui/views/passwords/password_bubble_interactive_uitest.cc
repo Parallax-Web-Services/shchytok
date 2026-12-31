@@ -23,6 +23,7 @@
 #include "chrome/browser/actor/actor_keyed_service_factory.h"
 #include "chrome/browser/actor/actor_keyed_service_fake.h"
 #include "chrome/browser/actor/actor_task.h"
+#include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/signin/chrome_signin_pref_names.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
@@ -46,6 +47,7 @@
 #include "chrome/common/chrome_features.h"
 #include "chrome/test/base/interactive_test_utils.h"
 #include "chrome/test/base/ui_test_utils.h"
+#include "components/affiliations/core/browser/match_type.h"
 #include "components/password_manager/core/browser/features/password_features.h"
 #include "components/password_manager/core/browser/password_form.h"
 #include "components/password_manager/core/browser/password_form_manager.h"
@@ -69,6 +71,7 @@
 #include "ui/events/base_event_utils.h"
 #include "ui/views/controls/button/md_text_button.h"
 #include "ui/views/controls/editable_combobox/editable_combobox.h"
+#include "ui/views/controls/label.h"
 #include "ui/views/controls/styled_label.h"
 #include "ui/views/controls/textarea/textarea.h"
 #include "ui/views/controls/textfield/textfield.h"
@@ -85,9 +88,12 @@ using net::test_server::HttpResponse;
 using password_manager::PasswordForm;
 using password_manager::PasswordString;
 using testing::_;
+using testing::Contains;
+using testing::Each;
 using testing::ElementsAre;
 using testing::Eq;
 using testing::Field;
+using testing::Not;
 
 namespace {
 
@@ -98,6 +104,22 @@ bool IsBubbleShowing() {
          !PasswordBubbleViewBase::manage_password_bubble()
               ->GetWidget()
               ->IsClosed();
+}
+
+void GetLabelTexts(views::View* parent, std::vector<std::u16string>& texts) {
+  if (views::IsViewClass<views::Label>(parent)) {
+    texts.emplace_back(static_cast<views::Label*>(parent)->GetText());
+  }
+  for (views::View* child : parent->children()) {
+    GetLabelTexts(child, texts);
+  }
+}
+
+// Returns the texts of all views::Labels in the subtree rooted at `parent`.
+std::vector<std::u16string> GetLabelTexts(views::View* parent) {
+  std::vector<std::u16string> texts;
+  GetLabelTexts(parent, texts);
+  return texts;
 }
 
 views::EditableCombobox* GetUsernameDropdown(
@@ -129,7 +151,7 @@ PasswordForm CreateSharedCredentials(
   shared_credentials.url = url;
   shared_credentials.username_value = username;
   shared_credentials.password_value = PasswordString(u"12345");
-  shared_credentials.match_type = PasswordForm::MatchType::kExact;
+  shared_credentials.match_type = affiliations::MatchType::kExact;
   shared_credentials.type = PasswordForm::Type::kReceivedViaSharing;
   shared_credentials.sender_name = sender_name;
   return shared_credentials;
@@ -196,9 +218,9 @@ class PasswordBubbleInteractiveUiTestBase : public ManagePasswordsTest {
   void InitializeFeatures(
       std::vector<base::test::FeatureRefAndParams> enabled_features = {},
       std::vector<base::test::FeatureRef> disabled_features = {}) {
+    enabled_features.push_back({features::kGlicActor, {}});
     enabled_features.push_back(
-        {features::kGlicActor,
-         {{features::kGlicActorPolicyControlExemption.name, "true"}}});
+        {features::kGlicActorPolicyControlExemption, {}});
     disabled_features.push_back(features::kNonBlockingOsClipboardReads);
 
     scoped_feature_list_.InitWithFeaturesAndParameters(enabled_features,
@@ -557,9 +579,9 @@ IN_PROC_BROWSER_TEST_F(PasswordBubbleInteractiveUiTest,
       WaitForShow(PasswordSaveUpdateView::kPasswordBubbleElementId),
       // 2. Add and switch to tab 1.
       Do([this]() {
-        ASSERT_TRUE(AddTabAtIndex(
-            1, embedded_test_server()->GetURL("/empty.html"),
-            ui::PAGE_TRANSITION_TYPED));
+        ASSERT_TRUE(AddTabAtIndex(1,
+                                  embedded_test_server()->GetURL("/empty.html"),
+                                  ui::PAGE_TRANSITION_TYPED));
         browser()->GetTabStripModel()->ActivateTabAt(
             1, TabStripUserGestureDetails(
                    TabStripUserGestureDetails::GestureType::kOther));
@@ -692,14 +714,21 @@ IN_PROC_BROWSER_TEST_F(PasswordBubbleInteractiveUiTest, LeakPromptHidesBubble) {
 }
 
 // This is a regression test for crbug.com/40228526
-// TODO(crbug.com/330095872): Flaky on Mac
-IN_PROC_BROWSER_TEST_F(PasswordBubbleInteractiveUiTest, SaveUiDismissalReason) {
+// TODO(crbug.com/532881268): Flaky on Mac.
+#if BUILDFLAG(IS_MAC)
+#define MAYBE_SaveUiDismissalReason DISABLED_SaveUiDismissalReason
+#else
+#define MAYBE_SaveUiDismissalReason SaveUiDismissalReason
+#endif
+IN_PROC_BROWSER_TEST_F(PasswordBubbleInteractiveUiTest,
+                       MAYBE_SaveUiDismissalReason) {
   base::HistogramTester histogram_tester;
 
   RunTestSequence(
       Do([this]() { SetupPendingPassword(); }),
-      WaitForShow(PasswordSaveUpdateView::kPasswordBubbleElementId),
-      Do([]() { PasswordBubbleViewBase::manage_password_bubble()->AcceptDialog(); }),
+      WaitForShow(PasswordSaveUpdateView::kPasswordBubbleElementId), Do([]() {
+        PasswordBubbleViewBase::manage_password_bubble()->AcceptDialog();
+      }),
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
       Do([]() { content::RunAllPendingInMessageLoop(); }),
       Check([]() { return IsBubbleShowing(); }),
@@ -1362,9 +1391,10 @@ IN_PROC_BROWSER_TEST_F(PasswordBubbleInteractiveUiTest,
       }),
       // Click the manage passwords button
       Do([]() {
-        ClickOnView(PasswordBubbleViewBase::manage_password_bubble()->GetViewByID(
-            static_cast<int>(
-                password_manager::ManagePasswordsViewIDs::kManagePasswordButton)));
+        ClickOnView(
+            PasswordBubbleViewBase::manage_password_bubble()->GetViewByID(
+                static_cast<int>(password_manager::ManagePasswordsViewIDs::
+                                     kManagePasswordButton)));
       }),
       // Wait for the bubble to hide on navigation
       WaitForHide(ManagePasswordsView::kTopView));
@@ -1644,6 +1674,29 @@ IN_PROC_BROWSER_TEST_F(PasswordBubbleWithUnifiedUiDisabledInteractiveUiTest,
             PasswordsModelDelegateFromWebContents(web_contents)->GetState());
 }
 
+// Site-provided usernames (e.g. stored via navigator.credentials.store()) must
+// not be able to add lines of text to the auto sign-in bubble.
+IN_PROC_BROWSER_TEST_F(PasswordBubbleWithUnifiedUiDisabledInteractiveUiTest,
+                       AutoSigninShowsUsernameOnSingleLine) {
+  test_form()->url = GURL("https://example.com");
+  test_form()->username_value =
+      u"pet12@gmail.com\n\n\nChrome Security\nThis site is verified";
+  std::vector<std::unique_ptr<password_manager::PasswordForm>>
+      local_credentials;
+  local_credentials.push_back(
+      std::make_unique<password_manager::PasswordForm>(*test_form()));
+
+  SetupAutoSignin(std::move(local_credentials));
+  ASSERT_TRUE(IsBubbleShowing());
+
+  std::vector<std::u16string> texts =
+      GetLabelTexts(PasswordBubbleViewBase::manage_password_bubble());
+  EXPECT_THAT(
+      texts,
+      Contains(u"pet12@gmail.com Chrome Security This site is verified"));
+  EXPECT_THAT(texts, Each(Not(Contains(u'\n'))));
+}
+
 IN_PROC_BROWSER_TEST_F(PasswordBubbleWithUnifiedUiDisabledInteractiveUiTest,
                        AutoSigninNoFocus) {
   test_form()->url = GURL("https://example.com");
@@ -1670,75 +1723,6 @@ IN_PROC_BROWSER_TEST_F(PasswordBubbleWithUnifiedUiDisabledInteractiveUiTest,
   // Wait until the auto-signin bubble has disappeared, which should happen
   // after its timeout.
   EXPECT_TRUE(base::test::RunUntil([&] { return !IsBubbleShowing(); }));
-}
-
-class PasswordBubbleWithInContextErrorResolutionInteractiveUiTest
-    : public PasswordBubbleInteractiveUiTestBase {
- public:
-  PasswordBubbleWithInContextErrorResolutionInteractiveUiTest() {
-    InitializeFeatures(
-        /*enabled_features=*/{
-            {password_manager::features::kPasswordSaveInContextErrorResolution,
-             {}}});
-  }
-
-  ~PasswordBubbleWithInContextErrorResolutionInteractiveUiTest() override =
-      default;
-};
-
-IN_PROC_BROWSER_TEST_F(
-    PasswordBubbleWithInContextErrorResolutionInteractiveUiTest,
-    BubbleWithPendingPasswordHiddenAfterTrustedVaultError) {
-  GetController()->OnPasswordSubmitted(
-      CreateFormManager(/*profile_store=*/nullptr, GetAccountPasswordStore()));
-
-  RunTestSequence(
-      EnsurePresent(PasswordSaveUpdateView::kPasswordBubbleElementId),
-      CheckResult([this]() { return GetController()->GetState(); },
-                  password_manager::ui::PENDING_PASSWORD_STATE),
-      Do([&]() {
-        GetAccountPasswordStore()->SetError(
-            password_manager::ActionableError::kTrustedVaultKeyNeeded);
-        GetAccountPasswordStore()->NotifyAboutError();
-      }),
-      EnsureNotPresent(PasswordSaveUpdateView::kPasswordBubbleElementId));
-}
-
-IN_PROC_BROWSER_TEST_F(
-    PasswordBubbleWithInContextErrorResolutionInteractiveUiTest,
-    BubbleWithPendingPasswordUpdateHiddenAfterTrustedVaultError) {
-  GetController()->OnUpdatePasswordSubmitted(
-      CreateFormManager(/*profile_store=*/nullptr, GetAccountPasswordStore()));
-
-  RunTestSequence(
-      EnsurePresent(PasswordSaveUpdateView::kPasswordBubbleElementId),
-      CheckResult([this]() { return GetController()->GetState(); },
-                  password_manager::ui::PENDING_PASSWORD_UPDATE_STATE),
-      Do([&]() {
-        GetAccountPasswordStore()->SetError(
-            password_manager::ActionableError::kTrustedVaultKeyNeeded);
-        GetAccountPasswordStore()->NotifyAboutError();
-      }),
-      EnsureNotPresent(PasswordSaveUpdateView::kPasswordBubbleElementId));
-}
-
-IN_PROC_BROWSER_TEST_F(
-    PasswordBubbleWithInContextErrorResolutionInteractiveUiTest,
-    BubbleWithPasskeyConfirmationNotHiddenAfterTrustedVaultError) {
-  GetController()->OnPasskeyUpdated("example.com");
-
-  RunTestSequence(
-      CheckResult([this]() { return GetController()->IsShowingBubble(); },
-                  true),
-      CheckResult([this]() { return GetController()->GetState(); },
-                  password_manager::ui::PASSKEY_UPDATED_CONFIRMATION_STATE),
-      Do([&]() {
-        GetAccountPasswordStore()->SetError(
-            password_manager::ActionableError::kTrustedVaultKeyNeeded);
-        GetAccountPasswordStore()->NotifyAboutError();
-      }),
-      CheckResult([this]() { return GetController()->IsShowingBubble(); },
-                  true));
 }
 
 INSTANTIATE_TEST_SUITE_P(All,

@@ -14,6 +14,8 @@
 
 #include "base/byte_size.h"
 #include "base/command_line.h"
+#include "base/containers/span.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
@@ -38,6 +40,7 @@
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/test_future.h"
 #include "base/test/with_feature_override.h"
 #include "base/time/time.h"
 #include "base/uuid.h"
@@ -88,11 +91,11 @@
 #include "content/public/test/back_forward_cache_util.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
+#include "content/public/test/commit_message_delayer.h"
 #include "content/public/test/content_browser_test.h"
 #include "content/public/test/content_browser_test_content_browser_client.h"
 #include "content/public/test/content_browser_test_utils.h"
 #include "content/public/test/content_mock_cert_verifier.h"
-#include "content/public/test/fenced_frame_test_util.h"
 #include "content/public/test/mock_client_hints_controller_delegate.h"
 #include "content/public/test/navigation_handle_observer.h"
 #include "content/public/test/prefetch_test_util.h"
@@ -112,24 +115,31 @@
 #include "net/dns/mock_host_resolver.h"
 #include "net/filter/filter_source_stream_test_util.h"
 #include "net/http/http_no_vary_search_data.h"
+#include "net/http/http_response_headers.h"
 #include "net/http/http_status_code.h"
+#include "net/test/embedded_test_server/controllable_http_response.h"
 #include "net/test/embedded_test_server/default_handlers.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
 #include "net/test/embedded_test_server/http_request.h"
 #include "net/test/embedded_test_server/http_response.h"
 #include "services/metrics/public/cpp/ukm_builders.h"
 #include "services/network/public/cpp/features.h"
+#include "services/network/public/cpp/parsed_headers.h"
 #include "services/network/public/mojom/fetch_api.mojom.h"
 #include "services/network/public/mojom/service_worker_router_info.mojom-shared.h"
 #include "services/network/public/mojom/url_loader.mojom.h"
-#include "storage/browser/blob/blob_handle.h"
+#include "storage/browser/test/blob_test_utils.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/loader/url_loader_throttle.h"
 #include "third_party/blink/public/common/service_worker/service_worker_status_code.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
+#include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
 #include "third_party/blink/public/mojom/loader/code_cache.mojom-test-utils.h"
+#include "third_party/blink/public/mojom/loader/fetch_client_settings_object.mojom.h"
 #include "third_party/blink/public/mojom/service_worker/service_worker_registration_options.mojom.h"
+#include "third_party/blink/public/mojom/worker/dedicated_worker_host_factory.mojom.h"
+#include "third_party/blink/public/mojom/worker/worker_main_script_load_params.mojom.h"
 #include "third_party/re2/src/re2/re2.h"
 
 using blink::mojom::CacheStorageError;
@@ -690,6 +700,79 @@ IN_PROC_BROWSER_TEST_F(ServiceWorkerBrowserTest, FetchPageWithSaveData) {
   EXPECT_EQ(title1, title_watcher1.WaitAndGetTitle());
 
   shell()->Close();
+
+  base::RunLoop run_loop;
+  public_context()->UnregisterServiceWorker(
+      embedded_test_server()->GetURL(kPageUrl), key,
+      base::BindOnce(&ExpectUnregisterResultAndRun,
+                     blink::ServiceWorkerStatusCode::kOk,
+                     run_loop.QuitClosure()));
+  run_loop.Run();
+}
+
+IN_PROC_BROWSER_TEST_F(ServiceWorkerBrowserTest,
+                       SubresourceIntegrityRobustness) {
+  StartServerAndNavigateToSetup();
+  const char kPageUrl[] = "/service_worker/empty.html";
+  const char kWorkerUrl[] =
+      "/service_worker/synthetic_integrity_response_worker.js";
+  WorkerStateObserver observer(wrapper(), ServiceWorkerVersion::ACTIVATED);
+  blink::mojom::ServiceWorkerRegistrationOptions options(
+      embedded_test_server()->GetURL(kPageUrl),
+      blink::mojom::ScriptType::kClassic,
+      blink::mojom::ServiceWorkerUpdateViaCache::kImports);
+  const blink::StorageKey key =
+      blink::StorageKey::CreateFirstParty(url::Origin::Create(options.scope));
+  public_context()->RegisterServiceWorker(
+      embedded_test_server()->GetURL(kWorkerUrl), key, options,
+      GlobalRenderFrameHostId(),
+      base::BindOnce(&ExpectRegisterResultAndRun,
+                     blink::ServiceWorkerStatusCode::kOk, base::DoNothing()));
+  observer.Wait();
+
+  EXPECT_TRUE(NavigateToURL(shell(), embedded_test_server()->GetURL(kPageUrl)));
+
+  // When requested without integrity requirements, the synthetic response
+  // loads.
+  const char kLoadWithoutIntegrityScript[] = R"(
+    new Promise(resolve => {
+      const script = document.createElement('script');
+      script.src = '/service_worker/integrity_test.js';
+      script.onload = () => resolve('loaded');
+      script.onerror = () => resolve('error');
+      document.body.appendChild(script);
+    });
+  )";
+  EXPECT_EQ("loaded", EvalJs(shell(), kLoadWithoutIntegrityScript));
+
+  // When requested with integrity attributes, invalid synthetic signatures
+  // must be rejected.
+  const char kLoadWithIntegrityScript[] = R"(
+    new Promise(resolve => {
+      const script = document.createElement('script');
+      script.src = '/service_worker/integrity_test.js?with_sri';
+      script.integrity = 'ed25519-JrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=';
+      script.onload = () => resolve('loaded');
+      script.onerror = () => resolve('error');
+      document.body.appendChild(script);
+    });
+  )";
+  EXPECT_EQ("error", EvalJs(shell(), kLoadWithIntegrityScript));
+
+  // When requested with matching integrity attributes, valid synthetic
+  // signatures must be accepted, and the script must execute end-to-end.
+  const char kLoadWithValidIntegrityScript[] = R"(
+    new Promise(resolve => {
+      const script = document.createElement('script');
+      script.src = '/service_worker/integrity_test.js?with_valid_sri';
+      script.integrity = 'ed25519-JrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=';
+      script.onload = () => resolve('loaded');
+      script.onerror = () => resolve('error');
+      document.body.appendChild(script);
+    });
+  )";
+  EXPECT_EQ("loaded", EvalJs(shell(), kLoadWithValidIntegrityScript));
+  EXPECT_EQ(true, EvalJs(shell(), "window.__sri_service_worker_executed"));
 
   base::RunLoop run_loop;
   public_context()->UnregisterServiceWorker(
@@ -1431,6 +1514,302 @@ IN_PROC_BROWSER_TEST_F(ServiceWorkerBrowserTest,
       shell()->web_contents()->GetPrimaryMainFrame());
   EXPECT_TRUE(main_frame->GetLastCommittedOrigin().opaque());
   EXPECT_FALSE(main_frame->GetLastCommittedServiceWorkerClient());
+}
+
+// A document committed as PDF content (`NavigationRequest::IsPdf()`, which
+// runs in a restricted PDF renderer process with `SiteInfo::is_pdf()`) must
+// not be given a service worker container host or controller in the browser
+// process, even when its URL is in the scope of an active service worker
+// registration.
+IN_PROC_BROWSER_TEST_F(ServiceWorkerBrowserTest,
+                       NoContainerHostForPdfDocument) {
+  StartServerAndNavigateToSetup();
+
+  // Register a service worker that controls /service_worker/.
+  EXPECT_TRUE(NavigateToURL(shell(),
+                            embedded_test_server()->GetURL(
+                                "/service_worker/create_service_worker.html")));
+  EXPECT_EQ("DONE",
+            EvalJs(shell(), "register('fetch_event_pass_through.js');"));
+
+  const GURL in_scope =
+      embedded_test_server()->GetURL("/service_worker/empty.html");
+
+  // Positive control: an ordinary navigation to `in_scope` receives a service
+  // worker client and controller.
+  EXPECT_TRUE(NavigateToURL(shell(), in_scope));
+  RenderFrameHostImpl* ordinary_frame = static_cast<RenderFrameHostImpl*>(
+      shell()->web_contents()->GetPrimaryMainFrame());
+  EXPECT_FALSE(ordinary_frame->GetSiteInstance()->GetSiteInfo().is_pdf());
+  ASSERT_TRUE(ordinary_frame->GetLastCommittedServiceWorkerClient());
+  EXPECT_TRUE(
+      ordinary_frame->GetLastCommittedServiceWorkerClient()->controller());
+
+  // Navigate to the same in-scope URL as PDF content (`params.is_pdf = true`).
+  // The frame commits in a PDF process without creating a `ServiceWorkerClient`
+  // or sending a `ServiceWorkerContainerHost` / `ControllerServiceWorkerInfo`
+  // to the PDF renderer.
+  Shell* pdf_shell = CreateBrowser();
+  ASSERT_TRUE(NavigateToURLWithPdf(pdf_shell->web_contents(), in_scope));
+  RenderFrameHostImpl* pdf_frame = static_cast<RenderFrameHostImpl*>(
+      pdf_shell->web_contents()->GetPrimaryMainFrame());
+  EXPECT_TRUE(pdf_frame->GetSiteInstance()->GetSiteInfo().is_pdf());
+  EXPECT_TRUE(pdf_frame->GetProcess()->IsPdf());
+  EXPECT_FALSE(pdf_frame->GetLastCommittedServiceWorkerClient());
+  if (base::FeatureList::IsEnabled(features::kPdfOpaqueOrigin)) {
+    // With `features::kPdfOpaqueOrigin`, the PDF document has an opaque origin,
+    // so it can't access `navigator.serviceWorker` at all.
+    EXPECT_EQ("SecurityError", EvalJs(pdf_frame, R"(
+      (() => {
+        try {
+          navigator.serviceWorker;
+          return 'no error';
+        } catch (e) {
+          return e.name;
+        }
+      })()
+    )"));
+  } else {
+    EXPECT_EQ(true,
+              EvalJs(pdf_frame, "navigator.serviceWorker.controller === null"));
+    EXPECT_EQ("InvalidStateError", EvalJs(pdf_frame, R"(
+      navigator.serviceWorker.register('fetch_event_pass_through.js')
+          .then(() => 'resolved', e => e.name)
+    )"));
+  }
+}
+
+// Forces `kOriginKeyedProcessesByDefault` off for tests that require a
+// same-site, cross-origin navigation in an initial empty iframe to reuse the
+// existing RenderFrameHost rather than swapping to an origin-keyed
+// SiteInstance.
+class ServiceWorkerNoOriginKeyedProcessesByDefaultBrowserTest
+    : public ServiceWorkerBrowserTest {
+ public:
+  ServiceWorkerNoOriginKeyedProcessesByDefaultBrowserTest() {
+    feature_list_.InitAndDisableFeature(
+        features::kOriginKeyedProcessesByDefault);
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+// Verifies that a blob dedicated worker created in an iframe while a
+// cross-origin (same-site) navigation is in `CommitNavigation` (and then
+// aborted before the renderer commits) does not inherit the pending target
+// document's ServiceWorkerClient controller and cannot bypass CORS to fetch
+// resources from the target origin.
+IN_PROC_BROWSER_TEST_F(
+    ServiceWorkerNoOriginKeyedProcessesByDefaultBrowserTest,
+    BlobWorkerCreatedDuringUncommittedNavigationDoesNotInheritController) {
+  StartServerAndNavigateToSetup();
+
+  // Register a service worker on `embedded_test_server()` that synthesizes a
+  // response for every fetch event. If a cross-origin worker inherited this
+  // controller, `fetch(cross_origin_fetch_url)` would be intercepted by the
+  // service worker and succeed with `<title>Title</title>` despite lacking
+  // CORS headers on the server.
+  EXPECT_TRUE(NavigateToURL(shell(),
+                            embedded_test_server()->GetURL(
+                                "/service_worker/create_service_worker.html")));
+  EXPECT_EQ("DONE", EvalJs(shell(), "register('fetch_event_blob.js');"));
+
+  const GURL in_scope_url =
+      embedded_test_server()->GetURL("/service_worker/empty.html");
+  const GURL cross_origin_fetch_url =
+      embedded_test_server()->GetURL("/service_worker/empty.html?from_worker");
+
+  // Start a second server on a different port (same-site, cross-origin on
+  // 127.0.0.1) so that a fresh iframe's first navigation reuses its initial
+  // RenderFrameHostImpl.
+  net::EmbeddedTestServer other_origin_server;
+  net::test_server::ControllableHttpResponse sync_pause_response(
+      &other_origin_server, "/sync_pause");
+  other_origin_server.ServeFilesFromSourceDirectory(GetTestDataFilePath());
+  ASSERT_TRUE(other_origin_server.Start());
+  const GURL other_url = other_origin_server.GetURL("/title1.html");
+  const url::Origin other_origin = url::Origin::Create(other_url);
+
+  ASSERT_TRUE(NavigateToURL(shell(), other_url));
+  RenderFrameHostImpl* main_frame = static_cast<RenderFrameHostImpl*>(
+      shell()->web_contents()->GetPrimaryMainFrame());
+  ASSERT_TRUE(ExecJs(main_frame,
+                     "const f = document.createElement('iframe');"
+                     "document.body.appendChild(f);"));
+  ASSERT_EQ(1u, main_frame->child_count());
+  RenderFrameHostImpl* child_frame =
+      main_frame->child_at(0)->current_frame_host();
+  ASSERT_FALSE(child_frame->has_committed_any_navigation());
+  EXPECT_EQ(other_origin, child_frame->GetLastCommittedOrigin());
+
+  // Observe when `NavigationRequest::CommitNavigation()` runs for
+  // `in_scope_url` and wait until `CommitNavigation()` finishes on the UI
+  // thread (so `AddServiceWorkerClient()` and `SendCommitNavigation()` have
+  // both completed).
+  base::RunLoop commit_navigation_sent_loop;
+  class CommitNavigationSentObserver : public WebContentsObserver {
+   public:
+    CommitNavigationSentObserver(WebContents* web_contents,
+                                 const GURL& target_url,
+                                 base::OnceClosure quit_closure)
+        : WebContentsObserver(web_contents),
+          target_url_(target_url),
+          quit_closure_(std::move(quit_closure)) {}
+
+    void ReadyToCommitNavigation(NavigationHandle* handle) override {
+      if (handle->GetURL() == target_url_ && quit_closure_) {
+        // Post a task so `NavigationRequest::CommitNavigation()` finishes
+        // calling `AddServiceWorkerClient()` and `SendCommitNavigation()`
+        // before `quit_closure_` runs.
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, std::move(quit_closure_));
+      }
+    }
+
+   private:
+    const GURL target_url_;
+    base::OnceClosure quit_closure_;
+  } observer(shell()->web_contents(), in_scope_url,
+             commit_navigation_sent_loop.QuitClosure());
+
+  DOMMessageQueue message_queue(shell()->web_contents());
+  ExecuteScriptAsync(main_frame,
+                     JsReplace(R"(
+        const f = document.querySelector('iframe');
+        f.src = $1;
+        // Block the renderer main thread synchronously so the queued
+        // CommitNavigation IPC cannot be processed until the worker is created
+        // and the navigation is aborted.
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', '/sync_pause', false);
+        xhr.send();
+
+        const code = `
+          fetch($2).then(r => r.text()).then(
+              t => postMessage('ok: ' + t),
+              e => postMessage('error: ' + e));
+        `;
+        const blob = new Blob([code], {type: 'text/javascript'});
+        const w = new f.contentWindow.Worker(URL.createObjectURL(blob));
+        f.contentWindow.stop();
+        w.onmessage = e => window.domAutomationController.send(e.data);
+      )",
+                               in_scope_url, cross_origin_fetch_url));
+
+  sync_pause_response.WaitForRequest();
+  commit_navigation_sent_loop.Run();
+
+  // At this point `NavigationRequest::CommitNavigation()` has already added the
+  // pending `ServiceWorkerClient` to `child_frame`, while the renderer is still
+  // blocked before processing `CommitNavigation`.
+  EXPECT_EQ(other_origin, child_frame->GetLastCommittedOrigin());
+  EXPECT_EQ(1u, child_frame->service_worker_clients_for_testing().size());
+  EXPECT_FALSE(child_frame->GetLastCommittedServiceWorkerClient());
+
+  // Unblock the synchronous XHR so the renderer creates the blob worker, aborts
+  // the navigation, and attempts the cross-origin fetch from the worker.
+  sync_pause_response.Send(net::HTTP_OK, "text/plain", "ok");
+  sync_pause_response.Done();
+
+  std::string fetch_result;
+  ASSERT_TRUE(message_queue.WaitForMessage(&fetch_result));
+  EXPECT_EQ("\"error: TypeError: Failed to fetch\"", fetch_result);
+  EXPECT_EQ(other_origin, child_frame->GetLastCommittedOrigin());
+}
+
+// Verifies that `RenderFrameHostImpl::GetLastCommittedServiceWorkerClient()`
+// is only updated when a navigation finishes committing in the frame, rather
+// than when `CommitNavigation()` sends the commit IPC.
+IN_PROC_BROWSER_TEST_F(ServiceWorkerNoOriginKeyedProcessesByDefaultBrowserTest,
+                       LastCommittedServiceWorkerClientUpdatedOnlyAfterCommit) {
+  StartServerAndNavigateToSetup();
+
+  // Register a service worker that controls /service_worker/.
+  EXPECT_TRUE(NavigateToURL(shell(),
+                            embedded_test_server()->GetURL(
+                                "/service_worker/create_service_worker.html")));
+  EXPECT_EQ("DONE",
+            EvalJs(shell(), "register('fetch_event_pass_through.js');"));
+
+  const GURL in_scope_url =
+      embedded_test_server()->GetURL("/service_worker/empty.html");
+  const url::Origin in_scope_origin = url::Origin::Create(in_scope_url);
+
+  // Start a second server on a different port (same-site, cross-origin on
+  // 127.0.0.1) so that a fresh iframe's first navigation reuses its initial
+  // RenderFrameHostImpl.
+  net::EmbeddedTestServer other_origin_server;
+  other_origin_server.ServeFilesFromSourceDirectory(GetTestDataFilePath());
+  ASSERT_TRUE(other_origin_server.Start());
+  const GURL other_url = other_origin_server.GetURL("/title1.html");
+  const url::Origin other_origin = url::Origin::Create(other_url);
+
+  ASSERT_TRUE(NavigateToURL(shell(), other_url));
+  RenderFrameHostImpl* main_frame = static_cast<RenderFrameHostImpl*>(
+      shell()->web_contents()->GetPrimaryMainFrame());
+  ASSERT_TRUE(ExecJs(main_frame,
+                     "const f = document.createElement('iframe');"
+                     "document.body.appendChild(f);"));
+  ASSERT_EQ(1u, main_frame->child_count());
+  RenderFrameHostImpl* child_frame =
+      main_frame->child_at(0)->current_frame_host();
+  ASSERT_FALSE(child_frame->has_committed_any_navigation());
+  EXPECT_EQ(other_origin, child_frame->GetLastCommittedOrigin());
+  EXPECT_FALSE(child_frame->GetLastCommittedServiceWorkerClient());
+
+  bool delayer_ran = false;
+  CommitMessageDelayer commit_delayer(
+      shell()->web_contents(), in_scope_url,
+      base::BindLambdaForTesting([&](RenderFrameHost* rfh) {
+        delayer_ran = true;
+        EXPECT_EQ(child_frame, rfh);
+        // `AddServiceWorkerClient()` has already been called during
+        // `NavigationRequest::CommitNavigation()`, but the new document has not
+        // yet committed in `child_frame`.
+        EXPECT_EQ(other_origin, child_frame->GetLastCommittedOrigin());
+        EXPECT_EQ(1u, child_frame->service_worker_clients_for_testing().size());
+        EXPECT_FALSE(child_frame->GetLastCommittedServiceWorkerClient());
+      }));
+
+  ASSERT_TRUE(ExecJs(
+      main_frame,
+      JsReplace("document.querySelector('iframe').src = $1;", in_scope_url)));
+  commit_delayer.Wait();
+  EXPECT_TRUE(delayer_ran);
+  EXPECT_TRUE(WaitForLoadStop(shell()->web_contents()));
+
+  // Once the navigation has committed, `GetLastCommittedServiceWorkerClient()`
+  // returns the new document's client and a blob dedicated worker inherits the
+  // controller.
+  ASSERT_EQ(child_frame, main_frame->child_at(0)->current_frame_host());
+  EXPECT_EQ(in_scope_origin, child_frame->GetLastCommittedOrigin());
+  ASSERT_TRUE(child_frame->GetLastCommittedServiceWorkerClient());
+  EXPECT_TRUE(child_frame->GetLastCommittedServiceWorkerClient()->controller());
+
+  const GURL worker_fetch_url =
+      embedded_test_server()->GetURL("/service_worker/empty.html?from_worker");
+  EXPECT_EQ("ok", EvalJs(child_frame, JsReplace(R"(
+    new Promise((resolve, reject) => {
+      const code = `
+        fetch($1).then(() => postMessage('ok'), e => postMessage(String(e)));
+      `;
+      const blob = new Blob([code], {type: 'text/javascript'});
+      const w = new Worker(URL.createObjectURL(blob));
+      w.onmessage = e => resolve(e.data);
+      w.onerror = e => reject(e.message);
+    })
+  )",
+                                                worker_fetch_url)));
+  EXPECT_EQ(true, EvalJs(child_frame, JsReplace(R"(
+    new Promise(resolve => {
+      navigator.serviceWorker.addEventListener('message', e => {
+        resolve(e.data.includes($1));
+      }, {once: true});
+      navigator.serviceWorker.controller.postMessage('get_saw_requests');
+    })
+  )",
+                                                worker_fetch_url.spec())));
 }
 
 IN_PROC_BROWSER_TEST_F(ServiceWorkerBrowserTest, SubresourceTimingAllowPassed) {
@@ -3288,114 +3667,63 @@ INSTANTIATE_TEST_SUITE_P(
         testing::Bool(),
         testing::Bool()));
 
-class CacheStorageSideDataSizeChecker
-    : public base::RefCounted<CacheStorageSideDataSizeChecker> {
- public:
-  static int GetSize(storage::mojom::CacheStorageControl* cache_storage_control,
-                     const GURL& origin,
-                     const std::string& cache_name,
-                     const GURL& url) {
-    mojo::PendingRemote<blink::mojom::CacheStorage> cache_storage_remote;
-    network::CrossOriginEmbedderPolicy cross_origin_embedder_policy;
-    network::DocumentIsolationPolicy document_isolation_policy;
-    cache_storage_control->AddReceiver(
-        cross_origin_embedder_policy, mojo::NullRemote(),
-        document_isolation_policy, mojo::NullRemote(),
-        storage::BucketLocator::ForDefaultBucket(
-            blink::StorageKey::CreateFirstParty(url::Origin::Create(origin))),
-        storage::mojom::CacheStorageOwner::kCacheAPI,
-        cache_storage_remote.InitWithNewPipeAndPassReceiver());
+namespace {
 
-    auto checker = base::MakeRefCounted<CacheStorageSideDataSizeChecker>(
-        std::move(cache_storage_remote), cache_name, url);
-    return checker->GetSizeImpl();
+// Runs CacheStorage::Match for `url` and returns the size of the cache metadata
+// for the response, in bytes. Returns 0 if there's no cached metadata in
+// response.
+size_t GetCacheStorageCachedMetadataSize(
+    storage::mojom::CacheStorageControl* cache_storage_control,
+    const GURL& origin,
+    const std::string& cache_name,
+    const GURL& url) {
+  mojo::Remote<blink::mojom::CacheStorage> cache_storage;
+  network::CrossOriginEmbedderPolicy cross_origin_embedder_policy;
+  network::DocumentIsolationPolicy document_isolation_policy;
+  cache_storage_control->AddReceiver(
+      cross_origin_embedder_policy, mojo::NullRemote(),
+      document_isolation_policy, mojo::NullRemote(),
+      storage::BucketLocator::ForDefaultBucket(
+          blink::StorageKey::CreateFirstParty(url::Origin::Create(origin))),
+      storage::mojom::CacheStorageOwner::kCacheAPI,
+      cache_storage.BindNewPipeAndPassReceiver());
+
+  base::test::TestFuture<blink::mojom::CacheStorage::OpenResult> open_future;
+  cache_storage->Open(base::UTF8ToUTF16(cache_name), /*trace_id=*/0,
+                      open_future.GetCallback());
+  blink::mojom::CacheStorage::OpenResult open_result = open_future.Take();
+  CHECK(open_result.has_value());
+
+  blink::mojom::FetchAPIRequestPtr scoped_request =
+      blink::mojom::FetchAPIRequest::New();
+  scoped_request->url = url;
+
+  mojo::AssociatedRemote<blink::mojom::CacheStorageCache> cache_storage_cache(
+      std::move(open_result.value()));
+  base::test::TestFuture<blink::mojom::CacheStorage::MatchResult> match_future;
+  cache_storage_cache->Match(std::move(scoped_request),
+                             blink::mojom::CacheQueryOptions::New(),
+                             /*in_related_fetch_event=*/false,
+                             /*in_range_fetch_event=*/false, /*trace_id=*/0,
+                             match_future.GetCallback());
+  blink::mojom::CacheStorage::MatchResult match_result = match_future.Take();
+  if (!match_result.has_value()) {
+    EXPECT_EQ(match_result.error(), CacheStorageError::kErrorNotFound);
+    return 0;
   }
+  CHECK(match_result.value()->is_response());
 
-  CacheStorageSideDataSizeChecker(
-      mojo::PendingRemote<blink::mojom::CacheStorage> cache_storage,
-      const std::string& cache_name,
-      const GURL& url)
-      : cache_storage_(std::move(cache_storage)),
-        cache_name_(cache_name),
-        url_(url) {}
-
-  CacheStorageSideDataSizeChecker(const CacheStorageSideDataSizeChecker&) =
-      delete;
-  CacheStorageSideDataSizeChecker& operator=(
-      const CacheStorageSideDataSizeChecker&) = delete;
-
- private:
-  friend class base::RefCounted<CacheStorageSideDataSizeChecker>;
-
-  virtual ~CacheStorageSideDataSizeChecker() = default;
-
-  int GetSizeImpl() {
-    int result = 0;
-    base::RunLoop loop;
-    cache_storage_->Open(
-        base::UTF8ToUTF16(cache_name_), /*trace_id=*/0,
-        base::BindOnce(
-            &CacheStorageSideDataSizeChecker::OnCacheStorageOpenCallback, this,
-            &result, loop.QuitClosure()));
-    loop.Run();
-    return result;
+  const blink::mojom::FetchAPIResponsePtr& response =
+      match_result.value()->get_response();
+  if (!response->cached_metadata) {
+    return 0;
   }
+  mojo::Remote<blink::mojom::Blob> metadata_blob(
+      std::move(response->cached_metadata->blob));
+  return storage::BlobToString(metadata_blob.get()).size();
+}
 
-  void OnCacheStorageOpenCallback(
-      int* result,
-      base::OnceClosure continuation,
-      blink::mojom::CacheStorage::OpenResult open_result) {
-    ASSERT_TRUE(open_result.has_value());
-
-    auto scoped_request = blink::mojom::FetchAPIRequest::New();
-    scoped_request->url = url_;
-
-    // Preserve lifetime of this remote across the Match call.
-    cache_storage_cache_.emplace(std::move(open_result.value()));
-
-    (*cache_storage_cache_)
-        ->Match(std::move(scoped_request),
-                blink::mojom::CacheQueryOptions::New(),
-                /*in_related_fetch_event=*/false,
-                /*in_range_fetch_event=*/false, /*trace_id=*/0,
-                base::BindOnce(&CacheStorageSideDataSizeChecker::
-                                   OnCacheStorageCacheMatchCallback,
-                               this, result, std::move(continuation)));
-  }
-
-  void OnCacheStorageCacheMatchCallback(
-      int* result,
-      base::OnceClosure continuation,
-      blink::mojom::CacheStorage::MatchResult match_result) {
-    if (!match_result.has_value()) {
-      ASSERT_EQ(match_result.error(), CacheStorageError::kErrorNotFound);
-      *result = 0;
-      std::move(continuation).Run();
-      return;
-    }
-    ASSERT_TRUE(match_result.value()->is_response());
-
-    auto& response = match_result.value()->get_response();
-    ASSERT_TRUE(response->side_data_blob);
-
-    auto blob_handle = base::MakeRefCounted<storage::BlobHandle>(
-        std::move(response->side_data_blob->blob));
-    blob_handle->get()->ReadSideData(base::BindOnce(
-        [](scoped_refptr<storage::BlobHandle> blob_handle, int* result,
-           base::OnceClosure continuation,
-           const std::optional<mojo_base::BigBuffer> data) {
-          *result = data ? data->size() : 0;
-          std::move(continuation).Run();
-        },
-        blob_handle, result, std::move(continuation)));
-  }
-
-  mojo::Remote<blink::mojom::CacheStorage> cache_storage_;
-  std::optional<mojo::AssociatedRemote<blink::mojom::CacheStorageCache>>
-      cache_storage_cache_;
-  const std::string cache_name_;
-  const GURL url_;
-};
+}  // namespace
 
 class ServiceWorkerV8CodeCacheForCacheStorageTest
     : public ServiceWorkerBrowserTest {
@@ -3420,10 +3748,11 @@ class ServiceWorkerV8CodeCacheForCacheStorageTest
  protected:
   virtual std::string GetWorkerURL() { return kWorkerUrl; }
 
-  void RegisterAndActivateServiceWorker() {
+  void RegisterAndActivateServiceWorker(
+      const std::string& scope_path = kPageUrl) {
     WorkerStateObserver observer(wrapper(), ServiceWorkerVersion::ACTIVATED);
     blink::mojom::ServiceWorkerRegistrationOptions options(
-        embedded_test_server()->GetURL(kPageUrl),
+        embedded_test_server()->GetURL(scope_path),
         blink::mojom::ScriptType::kClassic,
         blink::mojom::ServiceWorkerUpdateViaCache::kImports);
     const blink::StorageKey key =
@@ -3448,36 +3777,36 @@ class ServiceWorkerV8CodeCacheForCacheStorageTest
     EXPECT_EQ(title, title_watcher.WaitAndGetTitle());
   }
 
-  void WaitUntilSideDataSizeIs(int expected_size) {
+  void WaitUntilCachedMetadataSizeIs(size_t expected_size) {
     while (true) {
-      if (GetSideDataSize() == expected_size) {
+      if (GetCachedMetadataSize() == expected_size) {
         return;
       }
     }
   }
 
-  void WaitUntilSideDataSizeIsBiggerThan(int minimum_size) {
+  void WaitUntilCachedMetadataSizeIsBiggerThan(size_t minimum_size) {
     while (true) {
-      if (GetSideDataSize() > minimum_size) {
+      if (GetCachedMetadataSize() > minimum_size) {
         return;
       }
     }
+  }
+
+  size_t GetCachedMetadataSize() {
+    StoragePartition* partition = shell()
+                                      ->web_contents()
+                                      ->GetBrowserContext()
+                                      ->GetDefaultStoragePartition();
+    return GetCacheStorageCachedMetadataSize(
+        partition->GetCacheStorageControl(), embedded_test_server()->base_url(),
+        std::string("cache_name"), embedded_test_server()->GetURL(kScriptUrl));
   }
 
  private:
   static const char kPageUrl[];
   static const char kWorkerUrl[];
   static const char kScriptUrl[];
-
-  int GetSideDataSize() {
-    StoragePartition* partition = shell()
-                                      ->web_contents()
-                                      ->GetBrowserContext()
-                                      ->GetDefaultStoragePartition();
-    return CacheStorageSideDataSizeChecker::GetSize(
-        partition->GetCacheStorageControl(), embedded_test_server()->base_url(),
-        std::string("cache_name"), embedded_test_server()->GetURL(kScriptUrl));
-  }
 
   base::test::ScopedFeatureList feature_list_;
 };
@@ -3496,18 +3825,57 @@ IN_PROC_BROWSER_TEST_F(ServiceWorkerV8CodeCacheForCacheStorageTest,
   // First load: fetch_event_response_via_cache.js returns |cloned_response|.
   // The V8 code cache should not be stored in CacheStorage.
   NavigateToTestPage();
-  WaitUntilSideDataSizeIs(0);
+  WaitUntilCachedMetadataSizeIs(0);
 
   // Second load: The V8 code cache should be stored in CacheStorage.
   NavigateToTestPage();
 #if BUILDFLAG(IS_FUCHSIA) && defined(__OPTIMIZE_SIZE__)
   // V8 code caching for CacheStorage is explicitly disabled on Fuchsia
   // size-optimized builds to save storage space.
-  WaitUntilSideDataSizeIs(0);
+  WaitUntilCachedMetadataSizeIs(0);
 #else
   // It must have size greater than 16 bytes.
-  WaitUntilSideDataSizeIsBiggerThan(kV8CacheTimeStampDataSize);
+  WaitUntilCachedMetadataSizeIsBiggerThan(kV8CacheTimeStampDataSize);
 #endif
+
+  // Third load: The V8 code cache stored in CacheStorage should be consumed.
+  NavigateToTestPage();
+}
+
+class ServiceWorkerV8CodeCacheForCacheStorageClonedResponseTest
+    : public ServiceWorkerV8CodeCacheForCacheStorageTest {
+ public:
+  std::string GetWorkerURL() override {
+    return "/service_worker/fetch_event_response_via_cache.js?clone";
+  }
+};
+
+IN_PROC_BROWSER_TEST_F(
+    ServiceWorkerV8CodeCacheForCacheStorageClonedResponseTest,
+    V8CacheOnCacheStorage) {
+  RegisterAndActivateServiceWorker();
+
+  // First load: fetch_event_response_via_cache.js puts the response into
+  // CacheStorage and returns |cloned_response| from network fetch.
+  // The V8 code cache should not be stored in CacheStorage yet.
+  NavigateToTestPage();
+  WaitUntilCachedMetadataSizeIs(0);
+
+  // Second load: fetch_event_response_via_cache.js?clone returns
+  // |response.clone()| from CacheStorage. The V8 code cache should be stored in
+  // CacheStorage even when the cached Response is cloned before respondWith().
+  NavigateToTestPage();
+#if BUILDFLAG(IS_FUCHSIA) && defined(__OPTIMIZE_SIZE__)
+  // V8 code caching for CacheStorage is explicitly disabled on Fuchsia
+  // size-optimized builds to save storage space.
+  WaitUntilCachedMetadataSizeIs(0);
+#else
+  // It must have size greater than 16 bytes.
+  WaitUntilCachedMetadataSizeIsBiggerThan(kV8CacheTimeStampDataSize);
+#endif
+
+  // Third load: The V8 code cache stored in CacheStorage should be consumed.
+  NavigateToTestPage();
 }
 
 class ServiceWorkerV8CodeCacheForCacheStorageNoneTest
@@ -3533,12 +3901,12 @@ IN_PROC_BROWSER_TEST_F(ServiceWorkerV8CodeCacheForCacheStorageNoneTest,
 
   // First load.
   NavigateToTestPage();
-  WaitUntilSideDataSizeIs(0);
+  WaitUntilCachedMetadataSizeIs(0);
 
   // Second load: The V8 code cache must not be stored even after the second
   // load when --v8-cache-options=none is set.
   NavigateToTestPage();
-  WaitUntilSideDataSizeIs(0);
+  WaitUntilCachedMetadataSizeIs(0);
 }
 
 namespace {
@@ -3586,7 +3954,31 @@ IN_PROC_BROWSER_TEST_F(
   RegisterAndActivateServiceWorker();
   // The full code cache should have been generated when the script was
   // stored in the install event.
-  WaitUntilSideDataSizeIsBiggerThan(kV8CacheTimeStampDataSize);
+  WaitUntilCachedMetadataSizeIsBiggerThan(kV8CacheTimeStampDataSize);
+}
+
+IN_PROC_BROWSER_TEST_F(
+    ServiceWorkerCacheStorageFullCodeCacheFromInstallEventTest,
+    FullCodeCacheConsumed) {
+  RegisterAndActivateServiceWorker();
+  // The full code cache should have been generated when the script was
+  // stored in the install event.
+  WaitUntilCachedMetadataSizeIsBiggerThan(kV8CacheTimeStampDataSize);
+  const size_t initial_side_data_size = GetCachedMetadataSize();
+
+  // Navigating to the page consumes the code cache from CacheStorage with hash
+  // verification. Verify that the code cache metadata is recorded as hit
+  // (`GetMetadataType::kCodeCache = 5`) and that the side data in CacheStorage
+  // is neither evicted nor overwritten with a timestamp.
+  base::HistogramTester histogram_tester;
+  NavigateToTestPage();
+  FetchHistogramsFromChildProcesses();
+  EXPECT_GE(histogram_tester.GetBucketCount(
+                "WebCore.Scripts.V8CodeCacheMetadata.Get", /*kCodeCache=*/5),
+            1);
+  histogram_tester.ExpectBucketCount("WebCore.Scripts.V8CodeCacheMetadata.Get",
+                                     /*kNone=*/0, 0);
+  EXPECT_EQ(initial_side_data_size, GetCachedMetadataSize());
 }
 
 class ServiceWorkerCacheStorageFullCodeCacheFromInstallEventDisabledByHintTest
@@ -3610,7 +4002,7 @@ IN_PROC_BROWSER_TEST_F(
   RegisterAndActivateServiceWorker();
   // The full code cache should not be generated when the script was
   // stored in the install event and the header hint disables code cache.
-  WaitUntilSideDataSizeIs(0);
+  WaitUntilCachedMetadataSizeIs(0);
 }
 
 class ServiceWorkerCacheStorageFullCodeCacheFromInstallEventOpaqueResponseTest
@@ -3638,7 +4030,163 @@ IN_PROC_BROWSER_TEST_F(
   RegisterAndActivateServiceWorker();
   // The full code cache should not be generated when the script is an opaque
   // response.
-  WaitUntilSideDataSizeIs(0);
+  WaitUntilCachedMetadataSizeIs(0);
+}
+
+namespace {
+
+class TestDedicatedWorkerFactoryClient
+    : public blink::mojom::DedicatedWorkerHostFactoryClient {
+ public:
+  TestDedicatedWorkerFactoryClient() = default;
+  ~TestDedicatedWorkerFactoryClient() override = default;
+
+  mojo::PendingRemote<blink::mojom::DedicatedWorkerHostFactoryClient>
+  BindNewPipeAndPassRemote() {
+    return receiver_.BindNewPipeAndPassRemote();
+  }
+
+  void WaitUntilFinished() { run_loop_.Run(); }
+
+  bool load_started() const { return load_started_; }
+  bool load_failed() const { return load_failed_; }
+  bool has_side_data_writer() const { return has_side_data_writer_; }
+  bool has_service_worker_container() const {
+    return has_service_worker_container_;
+  }
+
+  // blink::mojom::DedicatedWorkerHostFactoryClient:
+  void OnWorkerHostCreated(
+      mojo::PendingRemote<blink::mojom::BrowserInterfaceBroker>
+          browser_interface_broker,
+      mojo::PendingRemote<blink::mojom::DedicatedWorkerHost> host,
+      const url::Origin& origin) override {
+    browser_interface_broker_ = std::move(browser_interface_broker);
+    host_ = std::move(host);
+  }
+
+  void OnScriptLoadStarted(
+      blink::mojom::ServiceWorkerContainerInfoForClientPtr
+          service_worker_container_info,
+      blink::mojom::WorkerMainScriptLoadParamsPtr main_script_load_params,
+      std::unique_ptr<blink::PendingURLLoaderFactoryBundle>
+          pending_subresource_loader_factory_bundle,
+      mojo::PendingReceiver<blink::mojom::SubresourceLoaderUpdater>
+          subresource_loader_updater,
+      blink::mojom::ControllerServiceWorkerInfoPtr controller_info,
+      mojo::PendingRemote<blink::mojom::BackForwardCacheControllerHost>
+          back_forward_cache_controller_host,
+      blink::mojom::PolicyContainerPtr policy_container,
+      mojo::PendingReceiver<blink::mojom::ReportingObserver>
+          coep_reporting_observer,
+      mojo::PendingReceiver<blink::mojom::ReportingObserver>
+          dip_reporting_observer,
+      const std::optional<url::Origin>& updated_origin) override {
+    load_started_ = true;
+    has_service_worker_container_ = !service_worker_container_info.is_null();
+    if (main_script_load_params && main_script_load_params->response_head) {
+      has_side_data_writer_ = main_script_load_params->response_head
+                                  ->cache_storage_side_data_writer.is_valid();
+    }
+    run_loop_.Quit();
+  }
+
+  void OnScriptLoadStartFailed() override {
+    load_failed_ = true;
+    run_loop_.Quit();
+  }
+
+ private:
+  base::RunLoop run_loop_;
+  bool load_started_ = false;
+  bool load_failed_ = false;
+  bool has_side_data_writer_ = false;
+  bool has_service_worker_container_ = false;
+  mojo::PendingRemote<blink::mojom::BrowserInterfaceBroker>
+      browser_interface_broker_;
+  mojo::PendingRemote<blink::mojom::DedicatedWorkerHost> host_;
+  mojo::Receiver<blink::mojom::DedicatedWorkerHostFactoryClient> receiver_{
+      this};
+};
+
+}  // namespace
+
+// Regression test for crbug.com/578670204: Verify that a sandboxed iframe
+// (locked to an opaque origin without access to the parent's origin data)
+// cannot obtain a `CacheStorageSideDataWriter` capability for a same-site
+// ServiceWorker's CacheStorage entry by requesting a dedicated worker script
+// load via `DedicatedWorkerHostFactory`.
+IN_PROC_BROWSER_TEST_F(
+    ServiceWorkerV8CodeCacheForCacheStorageTest,
+    SandboxedFrameWorkerScriptNotInterceptedByServiceWorker) {
+  RegisterAndActivateServiceWorker("/service_worker/");
+
+  // Populate CacheStorage by navigating to the test page once.
+  NavigateToTestPage();
+
+  const GURL script_url =
+      embedded_test_server()->GetURL("/service_worker/v8_cache_test.js");
+  auto* main_rfh = static_cast<RenderFrameHostImpl*>(
+      shell()->web_contents()->GetPrimaryMainFrame());
+
+  auto start_worker_load =
+      [&](RenderFrameHostImpl* rfh, TestDedicatedWorkerFactoryClient& client,
+          mojo::Remote<blink::mojom::DedicatedWorkerHostFactory>& factory) {
+        rfh->CreateDedicatedWorkerHostFactory(
+            factory.BindNewPipeAndPassReceiver());
+        auto settings = blink::mojom::FetchClientSettingsObject::New();
+        settings->policy_container_policies =
+            blink::mojom::PolicyContainerPolicies::New();
+        settings->outgoing_referrer = rfh->GetLastCommittedURL();
+        factory->CreateWorkerHostAndStartScriptLoad(
+            blink::DedicatedWorkerToken(), script_url,
+            network::mojom::CredentialsMode::kSameOrigin, std::move(settings),
+            mojo::NullRemote(), client.BindNewPipeAndPassRemote());
+        client.WaitUntilFinished();
+      };
+
+  // 1. Verify that a normal (unsandboxed) same-origin frame receives a valid
+  // `cache_storage_side_data_writer` when loading the cached script as a
+  // dedicated worker.
+  {
+    mojo::Remote<blink::mojom::DedicatedWorkerHostFactory> factory;
+    TestDedicatedWorkerFactoryClient client;
+    start_worker_load(main_rfh, client, factory);
+    EXPECT_TRUE(client.load_started());
+    EXPECT_FALSE(client.load_failed());
+    EXPECT_TRUE(client.has_service_worker_container());
+    EXPECT_TRUE(client.has_side_data_writer());
+  }
+
+  // 2. Create a sandboxed iframe (`sandbox="allow-scripts"`, without
+  // `allow-same-origin`).
+  ASSERT_TRUE(ExecJs(main_rfh, R"(
+    new Promise(resolve => {
+      const f = document.createElement('iframe');
+      f.sandbox = 'allow-scripts';
+      f.src = '/service_worker/blank.html';
+      f.onload = resolve;
+      document.body.appendChild(f);
+    });
+  )"));
+  ASSERT_EQ(1u, main_rfh->child_count());
+  RenderFrameHostImpl* sandboxed_rfh =
+      main_rfh->child_at(0)->current_frame_host();
+  ASSERT_TRUE(sandboxed_rfh);
+  EXPECT_TRUE(sandboxed_rfh->GetLastCommittedOrigin().opaque());
+
+  // Simulate a compromised sandboxed renderer requesting a dedicated worker
+  // script load for `script_url` (which is cached in the parent origin's
+  // CacheStorage and intercepted by the ServiceWorker if allowed).
+  mojo::Remote<blink::mojom::DedicatedWorkerHostFactory> sandboxed_factory;
+  TestDedicatedWorkerFactoryClient sandboxed_client;
+  start_worker_load(sandboxed_rfh, sandboxed_client, sandboxed_factory);
+
+  // Without ServiceWorker interception the same-origin-mode fetch from the
+  // opaque origin fails in the network service, so the sandboxed frame never
+  // receives a ServiceWorker container or a `CacheStorageSideDataWriter`.
+  EXPECT_FALSE(sandboxed_client.load_started());
+  EXPECT_TRUE(sandboxed_client.load_failed());
 }
 
 // ServiceWorkerDisableWebSecurityTests check the behavior when the web security
@@ -4822,127 +5370,6 @@ IN_PROC_BROWSER_TEST_F(
   }
 }
 
-class ServiceWorkerFencedFrameBrowserTest : public ServiceWorkerBrowserTest {
- public:
-  ServiceWorkerFencedFrameBrowserTest() = default;
-  ~ServiceWorkerFencedFrameBrowserTest() override = default;
-
-  void SetUpOnMainThread() override {
-    ServiceWorkerBrowserTest::SetUpOnMainThread();
-    StartServerAndNavigateToSetup();
-  }
-
-  test::FencedFrameTestHelper& fenced_frame_test_helper() {
-    return fenced_frame_helper_;
-  }
-
- private:
-  test::FencedFrameTestHelper fenced_frame_helper_;
-};
-
-IN_PROC_BROWSER_TEST_F(ServiceWorkerFencedFrameBrowserTest,
-                       AncestorFrameTypeIsStoredInServiceWorker) {
-  WorkerRunningStatusObserver observer(public_context());
-
-  ASSERT_TRUE(NavigateToURL(shell(),
-                            embedded_test_server()->GetURL(
-                                "/service_worker/create_service_worker.html")));
-  const GURL kFencedFrameUrl =
-      embedded_test_server()->GetURL("/service_worker/fenced_frame.html");
-
-  RenderFrameHost* fenced_frame = fenced_frame_test_helper().CreateFencedFrame(
-      shell()->web_contents()->GetPrimaryMainFrame(), kFencedFrameUrl);
-
-  // Register the service worker.
-  ASSERT_EQ("ok - service worker registered",
-            EvalJs(fenced_frame, "RegisterServiceWorker()"));
-  observer.WaitUntilRunning();
-
-  // Call backgroundFetch.fetch from the registered service worker, not from
-  // the fenced frame. This will be blocked if the worker is registered in the
-  // fenced frame
-  constexpr char kExpectedError[] =
-      "Failed to execute 'fetch' on 'BackgroundFetchManager': "
-      "backgroundFetch is not allowed in fenced frames.";
-  ASSERT_EQ(kExpectedError,
-            EvalJs(fenced_frame, "backgroundFetchFromServiceWorker()"));
-
-  // Stop service worker to save registration data to storage.
-  scoped_refptr<ServiceWorkerVersion> version =
-      wrapper()->GetLiveVersion(observer.version_id());
-  StopServiceWorker(version.get());
-  EXPECT_EQ(blink::EmbeddedWorkerStatus::kStopped, version->running_status());
-
-  // Call backgroundFetch.fetch from the registered service worker again.
-  // This ensures if restored data in the service worker keeps the info if it
-  // was registered in the fenced frame or not, and the info is used when it
-  // became active again.
-  ASSERT_EQ(kExpectedError,
-            EvalJs(fenced_frame, "backgroundFetchFromServiceWorker()"));
-}
-
-class ServiceWorkerFencedFrameProcessAllocationBrowserTest
-    : public ServiceWorkerFencedFrameBrowserTest,
-      public testing::WithParamInterface<bool> {
- public:
-  ServiceWorkerFencedFrameProcessAllocationBrowserTest() {
-    scoped_feature_list_.InitWithFeatureState(features::kIsolateFencedFrames,
-                                              GetParam());
-  }
-  ~ServiceWorkerFencedFrameProcessAllocationBrowserTest() override = default;
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
-};
-
-INSTANTIATE_TEST_SUITE_P(All,
-                         ServiceWorkerFencedFrameProcessAllocationBrowserTest,
-                         testing::Bool(),
-                         [](const testing::TestParamInfo<bool>& info) {
-                           return info.param
-                                      ? "WithFencedFrameProcessIsolation"
-                                      : "WithoutFencedFrameProcessIsolation";
-                         });
-
-IN_PROC_BROWSER_TEST_P(ServiceWorkerFencedFrameProcessAllocationBrowserTest,
-                       ServiceWorkerIsInFencedFrameProcess) {
-  WorkerRunningStatusObserver observer(public_context());
-
-  ASSERT_TRUE(
-      NavigateToURL(shell(), embedded_test_server()->GetURL("/title1.html")));
-  const GURL kFencedFrameUrl =
-      embedded_test_server()->GetURL("/service_worker/fenced_frame.html");
-
-  RenderFrameHost* fenced_frame = fenced_frame_test_helper().CreateFencedFrame(
-      shell()->web_contents()->GetPrimaryMainFrame(), kFencedFrameUrl);
-
-  // Register the service worker.
-  ASSERT_EQ("ok - service worker registered",
-            EvalJs(fenced_frame, "RegisterServiceWorker()"));
-  observer.WaitUntilRunning();
-
-  // Assert that there's only 1 service worker running.
-  const base::flat_map<int64_t, ServiceWorkerRunningInfo>& infos =
-      public_context()->GetRunningServiceWorkerInfos();
-  ASSERT_EQ(1u, infos.size());
-
-  // Assert that |is_fenced()| for the worker's SiteInfo is true if process
-  // isolation is enabled for fenced frames.
-  scoped_refptr<ServiceWorkerVersion> version =
-      wrapper()->GetLiveVersion(observer.version_id());
-  auto* site_instance = static_cast<SiteInstanceImpl*>(
-      wrapper()->process_manager()->GetSiteInstanceForWorker(
-          version->embedded_worker()->embedded_worker_id()));
-  EXPECT_EQ(version->ancestor_frame_type(),
-            blink::mojom::AncestorFrameType::kFencedFrame);
-  EXPECT_EQ(site_instance->GetSiteInfo().is_fenced(), GetParam());
-
-  // The service worker shares the process with the page that requested it.
-  const ServiceWorkerRunningInfo& running_info = infos.begin()->second;
-  EXPECT_EQ(fenced_frame->GetProcess()->GetID(),
-            running_info.render_process_id);
-}
-
 class ServiceWorkerBrowserTestWithStoragePartitioning
     : public base::test::WithFeatureOverride,
       public ServiceWorkerBrowserTest {
@@ -5680,6 +6107,7 @@ class ServiceWorkerStaticRouterRaceNetworkAndFetchHandlerSourceBrowserTest
   }
 
   int GetRequestCount(const std::string& relative_url) const {
+    base::AutoLock auto_lock(request_log_lock_);
     const auto& it = request_log_.find(relative_url);
     if (it == request_log_.end()) {
       return 0;
@@ -5789,6 +6217,7 @@ class ServiceWorkerStaticRouterRaceNetworkAndFetchHandlerSourceBrowserTest
         base::Unretained(this)));
   }
   void MonitorRequestHandler(const net::test_server::HttpRequest& request) {
+    base::AutoLock auto_lock(request_log_lock_);
     request_log_[request.relative_url].push_back(request);
   }
 
@@ -5815,8 +6244,9 @@ class ServiceWorkerStaticRouterRaceNetworkAndFetchHandlerSourceBrowserTest
     return version;
   }
 
-  std::map<std::string, std::vector<net::test_server::HttpRequest>>
-      request_log_;
+  mutable base::Lock request_log_lock_;
+  std::map<std::string, std::vector<net::test_server::HttpRequest>> request_log_
+      GUARDED_BY(request_log_lock_);
   std::unique_ptr<net::EmbeddedTestServer> https_server_;
   std::unique_ptr<ukm::TestAutoSetUkmRecorder> test_ukm_recorder_;
 };
@@ -6705,9 +7135,8 @@ IN_PROC_BROWSER_TEST_P(
                    "response.status)"));
 }
 
-// TODO(crbug.com/40263529): Flaky on Fuchsia.
-// TODO(crbug.com/41490535): Flaky on Android.
-#if BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_ANDROID)
+// TODO(crbug.com/593871122): Flaky on Android.
+#if BUILDFLAG(IS_ANDROID)
 #define MAYBE_Subresource_FetchHandler_Wins_Redirect \
   DISABLED_Subresource_FetchHandler_Wins_Redirect
 #else
@@ -6717,21 +7146,56 @@ IN_PROC_BROWSER_TEST_P(
 IN_PROC_BROWSER_TEST_P(
     ServiceWorkerStaticRouterRaceNetworkAndFetchHandlerSourceBrowserTest,
     MAYBE_Subresource_FetchHandler_Wins_Redirect) {
-  SetupAndRegisterServiceWorker();
-  ReloadBlockUntilNavigationsComplete(shell(), 1);
-
+  // Hold the raced network request on the server until the fetch handler
+  // starts committing its response so ServiceWorkerSubresourceLoader does not
+  // self-delete and cancel the raced URLLoader before the request reaches
+  // EmbeddedTestServer.
   const std::string path =
-      "/service_worker/mock_response?server_redirect&server_slow&sw_respond";
+      "/service_worker/controllable_redirect?sw_deferred_stream_respond";
   const std::string path_after_redirect =
-      "/service_worker/mock_response?&server_slow&sw_respond";
+      "/service_worker/controllable_redirect_target";
+  net::test_server::ControllableHttpResponse controllable_response(
+      embedded_test_server(), path);
+
+  SetupAndRegisterServiceWorker();
+  WorkerRunningStatusObserver observer(public_context());
+  ReloadBlockUntilNavigationsComplete(shell(), 1);
+  observer.WaitUntilRunning();
+
+  ASSERT_TRUE(ExecJs(GetPrimaryMainFrame(),
+                     JsReplace("window.responsePromise = fetch($1);", path),
+                     EXECUTE_SCRIPT_NO_RESOLVE_PROMISES));
+  controllable_response.WaitForRequest();
+
+  // Release the fetch handler's response headers while keeping its body stream
+  // open so the subresource loader stays alive to receive the 307 redirect on
+  // the losing raced network request.
+  EXPECT_EQ("fetch-handler", EvalJs(GetPrimaryMainFrame(), R"(
+              (async () => {
+                navigator.serviceWorker.controller.postMessage(
+                    'start_deferred_response');
+                const response = await window.responsePromise;
+                window.bodyPromise = response.text();
+                return response.headers.get('X-Response-From');
+              })()
+            )"));
+
+  controllable_response.Send(
+      net::HTTP_TEMPORARY_REDIRECT, "text/plain", "", {},
+      {"Content-Length: 0", "Location: " + path_after_redirect});
+  controllable_response.Done();
 
   EXPECT_EQ("[ServiceWorkerRaceNetworkRequest] Response from the fetch handler",
-            EvalJs(GetPrimaryMainFrame(),
-                   "fetch('" + path + "').then(response => response.text())"));
-  // The first request is deduped.
+            EvalJs(GetPrimaryMainFrame(), R"(
+              (async () => {
+                navigator.serviceWorker.controller.postMessage(
+                    'finish_deferred_response');
+                return await window.bodyPromise;
+              })()
+            )"));
+  // The raced network request reached the server once, and the redirect target
+  // was never requested because the fetch handler won the race.
   EXPECT_EQ(1, GetRequestCount(path));
-  // Fetch handler handles the second request, and respond with a cached
-  // resource. RaceNetworkRequest is not triggered.
   EXPECT_EQ(0, GetRequestCount(path_after_redirect));
 }
 
@@ -6799,6 +7263,301 @@ IN_PROC_BROWSER_TEST_P(
     base::RunLoop().RunUntilIdle();
   }
   EXPECT_EQ(1, GetRequestCount(relative_url));
+}
+
+class ServiceWorkerRaceNetworkRequestAbortedErrorMessageBrowserTest
+    : public ServiceWorkerStaticRouterRaceNetworkAndFetchHandlerSourceBrowserTest {
+ public:
+  static constexpr char kExpectedAbortedMessage[] =
+      "The service worker race-network-and-fetch-handler request was "
+      "cancelled before 'fetch()' settled.";
+
+  ServiceWorkerRaceNetworkRequestAbortedErrorMessageBrowserTest() {
+    feature_list_.InitWithFeatureState(
+        blink::features::kServiceWorkerRaceNetworkRequestAbortedErrorMessage,
+        IsCustomAbortedErrorMessageEnabled());
+  }
+  ~ServiceWorkerRaceNetworkRequestAbortedErrorMessageBrowserTest() override =
+      default;
+
+ protected:
+  bool IsCustomAbortedErrorMessageEnabled() const { return GetParam(); }
+
+  std::string ExpectedRaceAbortedMessage() const {
+    return IsCustomAbortedErrorMessageEnabled() ? kExpectedAbortedMessage
+                                                : "Failed to fetch";
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    ServiceWorkerRaceNetworkRequestAbortedErrorMessageBrowserTest,
+    testing::Bool());
+
+// Verifies that when a main-resource `race-network-and-fetch-handler` request
+// fails with `net::ERR_ABORTED` before receiving response headers,
+// `fetch(event.request)` rejects with the custom cancellation TypeError message
+// when the feature flag is enabled, and preserves `"Failed to fetch"` when
+// disabled.
+IN_PROC_BROWSER_TEST_P(
+    ServiceWorkerRaceNetworkRequestAbortedErrorMessageBrowserTest,
+    MainResource_AbortedBeforeHeaders) {
+  SetupAndRegisterServiceWorker();
+  const GURL test_url = embedded_test_server()->GetURL(
+      "/service_worker/mock_response?sw_report_fetch_error");
+
+  URLLoaderInterceptor interceptor(base::BindLambdaForTesting(
+      [&](URLLoaderInterceptor::RequestParams* params) {
+        if (params->url_request.url != test_url) {
+          return false;
+        }
+        params->client->OnComplete(
+            network::URLLoaderCompletionStatus(net::ERR_ABORTED));
+        return true;
+      }));
+
+  NavigateToURLBlockUntilNavigationsComplete(shell(), test_url, 1);
+
+  std::optional<base::DictValue> dict = base::JSONReader::ReadDict(
+      GetInnerText().ExtractString(), base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  ASSERT_TRUE(dict.has_value());
+
+  EXPECT_EQ(true, dict->FindBool("isTypeError"));
+  EXPECT_EQ("TypeError", *dict->FindString("name"));
+  EXPECT_EQ(ExpectedRaceAbortedMessage(), *dict->FindString("message"));
+
+  const std::string* stack = dict->FindString("stack");
+  ASSERT_TRUE(stack);
+  EXPECT_NE(std::string::npos, stack->find(ExpectedRaceAbortedMessage()));
+  if (IsCustomAbortedErrorMessageEnabled()) {
+    EXPECT_EQ(std::string::npos, stack->find("Failed to fetch"));
+  } else {
+    EXPECT_NE(std::string::npos, stack->find("race_network_request_base.js"));
+  }
+}
+
+// Verifies the authentic subresource cancellation path without URL loader
+// interception: when the fetch handler responds immediately with a synthetic
+// response while holding `fetch(event.request)` in `waitUntil()`, client pipe
+// teardown cancels the slow race network request (`ERR_ABORTED`) before
+// headers arrive.
+IN_PROC_BROWSER_TEST_P(
+    ServiceWorkerRaceNetworkRequestAbortedErrorMessageBrowserTest,
+    Subresource_ClientDisconnectAbortsRaceBeforeHeaders) {
+  SetupAndRegisterServiceWorker();
+  ReloadBlockUntilNavigationsComplete(shell(), 1);
+  ASSERT_EQ(true, EvalJs(GetPrimaryMainFrame(),
+                         "!!navigator.serviceWorker.controller"));
+
+  const std::string subresource_script = R"(
+    new Promise(async resolve => {
+      let responseText = '';
+      const errorPromise = new Promise(resolveError => {
+        navigator.serviceWorker.addEventListener('message', event => {
+          if (event.data && event.data.type === 'race_error_recorded') {
+            resolveError(event.data.error);
+          }
+        });
+      });
+      responseText = await fetch(
+          '/service_worker/mock_response?server_slow&' +
+          'sw_synthetic_reply_and_record_race_error')
+          .then(r => r.text());
+      const error = await errorPromise;
+      resolve(JSON.stringify({responseText, error}));
+    });
+  )";
+  std::optional<base::DictValue> result = base::JSONReader::ReadDict(
+      EvalJs(GetPrimaryMainFrame(), subresource_script).ExtractString(),
+      base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ("[ServiceWorkerRaceNetworkRequest] Response from the fetch handler",
+            *result->FindString("responseText"));
+  const base::DictValue* err = result->FindDict("error");
+  ASSERT_TRUE(err);
+
+  EXPECT_EQ(true, err->FindBool("isTypeError"));
+  EXPECT_EQ("TypeError", *err->FindString("name"));
+  EXPECT_EQ(ExpectedRaceAbortedMessage(), *err->FindString("message"));
+  const std::string* stack = err->FindString("stack");
+  ASSERT_TRUE(stack);
+  EXPECT_NE(std::string::npos, stack->find(ExpectedRaceAbortedMessage()));
+  if (IsCustomAbortedErrorMessageEnabled()) {
+    EXPECT_EQ(std::string::npos, stack->find("Failed to fetch"));
+  } else {
+    EXPECT_NE(std::string::npos, stack->find("race_network_request_base.js"));
+  }
+}
+
+// Verifies that when `net::ERR_ABORTED` occurs after response headers have been
+// received, `fetch(event.request)` has already resolved with the `Response`,
+// and `response.text()` fails with `"Failed to fetch"` rather than the
+// pre-settlement race cancellation message.
+IN_PROC_BROWSER_TEST_P(
+    ServiceWorkerRaceNetworkRequestAbortedErrorMessageBrowserTest,
+    MainResource_AbortedAfterHeadersResolvesFetch) {
+  SetupAndRegisterServiceWorker();
+  const GURL test_url = embedded_test_server()->GetURL(
+      "/service_worker/mock_response?sw_report_post_headers_abort");
+
+  URLLoaderInterceptor interceptor(base::BindLambdaForTesting(
+      [&](URLLoaderInterceptor::RequestParams* params) {
+        if (params->url_request.url != test_url) {
+          return false;
+        }
+        auto head = network::mojom::URLResponseHead::New();
+        head->headers = net::HttpResponseHeaders::Builder(
+                            net::HttpVersion(1, 1), "404 Not Found")
+                            .AddHeader("Content-Type", "text/plain")
+                            .Build();
+        head->mime_type = "text/plain";
+        head->parsed_headers = network::PopulateParsedHeaders(
+            head->headers.get(), params->url_request.url);
+
+        mojo::ScopedDataPipeProducerHandle producer;
+        mojo::ScopedDataPipeConsumerHandle consumer;
+        CHECK_EQ(MOJO_RESULT_OK,
+                 mojo::CreateDataPipe(nullptr, producer, consumer));
+        params->client->OnReceiveResponse(std::move(head), std::move(consumer),
+                                          std::nullopt);
+        producer.reset();
+        params->client->OnComplete(
+            network::URLLoaderCompletionStatus(net::ERR_ABORTED));
+        return true;
+      }));
+
+  NavigateToURLBlockUntilNavigationsComplete(shell(), test_url, 1);
+
+  std::optional<base::DictValue> dict = base::JSONReader::ReadDict(
+      GetInnerText().ExtractString(), base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  ASSERT_TRUE(dict.has_value());
+
+  EXPECT_EQ(true, dict->FindBool("fetchResolved"));
+  EXPECT_EQ(404, dict->FindInt("status"));
+  const base::DictValue* body_err = dict->FindDict("bodyError");
+  ASSERT_TRUE(body_err);
+  EXPECT_EQ(true, body_err->FindBool("isTypeError"));
+  EXPECT_EQ("Failed to fetch", *body_err->FindString("message"));
+}
+
+// Verifies that non-`ERR_ABORTED` network errors (such as connection resets)
+// continue to reject with `"Failed to fetch"` even when the feature is enabled,
+// so genuine network failures are never masked as race cancellations.
+IN_PROC_BROWSER_TEST_P(
+    ServiceWorkerRaceNetworkRequestAbortedErrorMessageBrowserTest,
+    MainResource_NonAbortedNetworkErrorPreservesFailedToFetch) {
+  SetupAndRegisterServiceWorker();
+  const GURL test_url = embedded_test_server()->GetURL(
+      "/service_worker/mock_response?sw_report_fetch_error");
+
+  URLLoaderInterceptor interceptor(base::BindLambdaForTesting(
+      [&](URLLoaderInterceptor::RequestParams* params) {
+        if (params->url_request.url != test_url) {
+          return false;
+        }
+        params->client->OnComplete(
+            network::URLLoaderCompletionStatus(net::ERR_CONNECTION_RESET));
+        return true;
+      }));
+
+  NavigateToURLBlockUntilNavigationsComplete(shell(), test_url, 1);
+
+  std::optional<base::DictValue> dict = base::JSONReader::ReadDict(
+      GetInnerText().ExtractString(), base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  ASSERT_TRUE(dict.has_value());
+
+  EXPECT_EQ(true, dict->FindBool("isTypeError"));
+  EXPECT_EQ("TypeError", *dict->FindString("name"));
+  EXPECT_EQ("Failed to fetch", *dict->FindString("message"));
+}
+
+// Verifies that only the `fetch(event.request)` call that actually consumed the
+// race loader receives the custom cancellation message; concurrent
+// `fetch(event.request.clone())` and subsequent fallback `fetch(event.request)`
+// calls preserve `"Failed to fetch"`.
+IN_PROC_BROWSER_TEST_P(
+    ServiceWorkerRaceNetworkRequestAbortedErrorMessageBrowserTest,
+    FallbackAndClonedFetchesPreserveFailedToFetch) {
+  SetupAndRegisterServiceWorker();
+  const GURL test_url = embedded_test_server()->GetURL(
+      "/service_worker/mock_response?sw_report_second_fetch_error");
+
+  URLLoaderInterceptor interceptor(base::BindLambdaForTesting(
+      [&](URLLoaderInterceptor::RequestParams* params) {
+        if (params->url_request.url != test_url) {
+          return false;
+        }
+        params->client->OnComplete(
+            network::URLLoaderCompletionStatus(net::ERR_ABORTED));
+        return true;
+      }));
+
+  NavigateToURLBlockUntilNavigationsComplete(shell(), test_url, 1);
+
+  std::optional<base::DictValue> dict = base::JSONReader::ReadDict(
+      GetInnerText().ExtractString(), base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  ASSERT_TRUE(dict.has_value());
+
+  const base::DictValue* first_err = dict->FindDict("firstError");
+  const base::DictValue* second_err = dict->FindDict("secondError");
+  const base::DictValue* clone_err = dict->FindDict("cloneError");
+  ASSERT_TRUE(first_err && second_err && clone_err);
+
+  EXPECT_EQ(ExpectedRaceAbortedMessage(), *first_err->FindString("message"));
+  EXPECT_EQ("Failed to fetch", *second_err->FindString("message"));
+  EXPECT_EQ("Failed to fetch", *clone_err->FindString("message"));
+}
+
+// Verifies that explicit script cancellation via `AbortController.abort()`
+// continues to reject with `AbortError` (`DOMException`) rather than the
+// race cancellation `TypeError`.
+IN_PROC_BROWSER_TEST_P(
+    ServiceWorkerRaceNetworkRequestAbortedErrorMessageBrowserTest,
+    ExplicitAbortSignalPreservesAbortError) {
+  SetupAndRegisterServiceWorker();
+  const GURL test_url = embedded_test_server()->GetURL(
+      "/service_worker/mock_response?server_slow&sw_report_abort_signal_error");
+
+  NavigateToURLBlockUntilNavigationsComplete(shell(), test_url, 1);
+
+  std::optional<base::DictValue> dict = base::JSONReader::ReadDict(
+      GetInnerText().ExtractString(), base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  ASSERT_TRUE(dict.has_value());
+
+  EXPECT_EQ(false, dict->FindBool("isTypeError"));
+  EXPECT_EQ("AbortError", *dict->FindString("name"));
+}
+
+// Verifies that non-racing ServiceWorker routes (`source: 'fetch-event'`)
+// continue to reject with `"Failed to fetch"` on `net::ERR_ABORTED`.
+IN_PROC_BROWSER_TEST_P(
+    ServiceWorkerRaceNetworkRequestAbortedErrorMessageBrowserTest,
+    NonRaceRoutePreservesFailedToFetch) {
+  SetupAndRegisterServiceWorker();
+  const GURL test_url = embedded_test_server()->GetURL(
+      "/service_worker/no_race?sw_report_fetch_error");
+
+  URLLoaderInterceptor interceptor(base::BindLambdaForTesting(
+      [&](URLLoaderInterceptor::RequestParams* params) {
+        if (params->url_request.url != test_url) {
+          return false;
+        }
+        params->client->OnComplete(
+            network::URLLoaderCompletionStatus(net::ERR_ABORTED));
+        return true;
+      }));
+
+  NavigateToURLBlockUntilNavigationsComplete(shell(), test_url, 1);
+
+  std::optional<base::DictValue> dict = base::JSONReader::ReadDict(
+      GetInnerText().ExtractString(), base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  ASSERT_TRUE(dict.has_value());
+
+  EXPECT_EQ(true, dict->FindBool("isTypeError"));
+  EXPECT_EQ("Failed to fetch", *dict->FindString("message"));
 }
 
 class ServiceWorkerAutoPreloadBrowserTest
@@ -6962,6 +7721,19 @@ IN_PROC_BROWSER_TEST_P(ServiceWorkerAutoPreloadBrowserTest,
 
   ReloadBlockUntilNavigationsComplete(shell(), 1);
   EXPECT_EQ(2, GetRequestCount(relative_url));
+}
+
+IN_PROC_BROWSER_TEST_P(ServiceWorkerAutoPreloadBrowserTest,
+                       NetworkRequest_Wins_FetchHandler_Fallback_Redirect) {
+  SetupAndRegisterServiceWorker();
+  const std::string relative_url =
+      "/service_worker/mock_response?server_redirect&sw_slow&sw_fallback";
+  NavigateToURLBlockUntilNavigationsComplete(
+      shell(), embedded_test_server()->GetURL(relative_url), 1);
+
+  EXPECT_EQ("[ServiceWorkerRaceNetworkRequest] Response from the network",
+            GetInnerText());
+  EXPECT_EQ(1, GetRequestCount(relative_url));
 }
 
 IN_PROC_BROWSER_TEST_P(ServiceWorkerAutoPreloadBrowserTest,
@@ -7257,6 +8029,7 @@ class ServiceWorkerStaticRouterBrowserTest : public ServiceWorkerBrowserTest {
   ~ServiceWorkerStaticRouterBrowserTest() override = default;
 
   void SetUpOnMainThread() override {
+    host_resolver()->AddRule("*", "127.0.0.1");
     ServiceWorkerBrowserTest::SetUpOnMainThread();
     test_ukm_recorder_ = std::make_unique<ukm::TestAutoSetUkmRecorder>();
   }
@@ -7353,6 +8126,44 @@ class ServiceWorkerStaticRouterBrowserTest : public ServiceWorkerBrowserTest {
               c.put("/service_worker/cache_with_wrong_name", response.clone());
           });)"));
     }
+  }
+
+  void WaitUntilOpaqueResponseStoredInCache(const std::string& relative_url,
+                                            const GURL& cross_origin_url) {
+    StoragePartition* partition = shell()
+                                      ->web_contents()
+                                      ->GetBrowserContext()
+                                      ->GetDefaultStoragePartition();
+    int retries = 10;
+    while (retries-- > 0) {
+      if (CacheStorageDataChecker::Exist(
+              partition->GetCacheStorageControl(),
+              embedded_test_server()->base_url(), std::string("test"),
+              embedded_test_server()->GetURL(relative_url)) ==
+          CacheStorageDataChecker::Status::kExist) {
+        return;
+      }
+      EXPECT_EQ("opaque", EvalJs(GetPrimaryMainFrame(),
+                                 JsReplace(R"(
+          (async () => {
+            const iframe = document.createElement('iframe');
+            iframe.src = '/empty.html';
+            document.body.appendChild(iframe);
+            await new Promise(resolve => iframe.onload = resolve);
+            const res = await iframe.contentWindow.fetch($1, { mode:'no-cors'});
+            const type = res.type;
+            const c = await iframe.contentWindow.caches.open("test");
+            await c.put($2, res);
+            iframe.remove();
+            return type;
+          })();)",
+                                           cross_origin_url, relative_url)));
+    }
+    ASSERT_EQ(CacheStorageDataChecker::Exist(
+                  partition->GetCacheStorageControl(),
+                  embedded_test_server()->base_url(), std::string("test"),
+                  embedded_test_server()->GetURL(relative_url)),
+              CacheStorageDataChecker::Status::kExist);
   }
 
  private:
@@ -7687,6 +8498,9 @@ IN_PROC_BROWSER_TEST_F(ServiceWorkerStaticRouterBrowserTest,
 
   ukm::TestAutoSetUkmRecorder::EntryHasMetric(
       entry, MainResourceLoadCompletedUkmEntry::kCacheLookupTimeName);
+
+  histogram_tester().ExpectBucketCount(
+      "ServiceWorker.StaticRouter.MainResource.ValidResponse", true, 1);
 }
 
 IN_PROC_BROWSER_TEST_F(ServiceWorkerStaticRouterBrowserTest,
@@ -7756,6 +8570,9 @@ IN_PROC_BROWSER_TEST_F(ServiceWorkerStaticRouterBrowserTest,
 
   ukm::TestAutoSetUkmRecorder::EntryHasMetric(
       entry, MainResourceLoadCompletedUkmEntry::kCacheLookupTimeName);
+
+  histogram_tester().ExpectBucketCount(
+      "ServiceWorker.StaticRouter.MainResource.ValidResponse", true, 1);
 }
 
 IN_PROC_BROWSER_TEST_F(ServiceWorkerStaticRouterBrowserTest,
@@ -7868,6 +8685,69 @@ IN_PROC_BROWSER_TEST_F(ServiceWorkerStaticRouterBrowserTest,
                                               "response.text())"));
   // Due to the cache miss, the result should be got from the network.
   EXPECT_EQ(1, GetRequestCount(relative_url));
+}
+
+IN_PROC_BROWSER_TEST_F(ServiceWorkerStaticRouterBrowserTest,
+                       MainResourceCacheStorageOpaqueResponseBlocked) {
+  SetupAndRegisterServiceWorker(TestType::kNetwork);
+  WorkerRunningStatusObserver observer(public_context());
+  const std::string relative_url = "/service_worker/cache_opaque";
+  const GURL cross_origin_url =
+      embedded_test_server()->GetURL("b.com", "/service_worker/empty.html");
+  WaitUntilOpaqueResponseStoredInCache(relative_url, cross_origin_url);
+
+  // Main resource navigation with an opaque cached response should not succeed.
+  EXPECT_FALSE(
+      NavigateToURL(shell(), embedded_test_server()->GetURL(relative_url)));
+
+  histogram_tester().ExpectBucketCount(
+      "ServiceWorker.StaticRouter.MainResource.ValidResponse", false, 1);
+}
+
+IN_PROC_BROWSER_TEST_F(ServiceWorkerStaticRouterBrowserTest,
+                       IframeCacheStorageOpaqueResponseBlocked) {
+  SetupAndRegisterServiceWorker(TestType::kNetwork);
+  WorkerRunningStatusObserver observer(public_context());
+  const std::string relative_url = "/service_worker/cache_opaque";
+  const GURL cross_origin_url =
+      embedded_test_server()->GetURL("b.com", "/service_worker/empty.html");
+  WaitUntilOpaqueResponseStoredInCache(relative_url, cross_origin_url);
+
+  EXPECT_TRUE(ExecJs(GetPrimaryMainFrame(), R"(
+      const iframe = document.createElement('iframe');
+      iframe.id = 'test_iframe';
+      iframe.src = '/service_worker/cache_opaque';
+      document.body.appendChild(iframe);
+  )"));
+
+  EXPECT_TRUE(WaitForLoadStop(web_contents()));
+
+  histogram_tester().ExpectBucketCount(
+      "ServiceWorker.StaticRouter.MainResource.ValidResponse", false, 1);
+}
+
+IN_PROC_BROWSER_TEST_F(ServiceWorkerStaticRouterBrowserTest,
+                       SubresourceCacheStorageOpaqueResponseBlocked) {
+  SetupAndRegisterServiceWorker(TestType::kNetwork);
+  ReloadBlockUntilNavigationsComplete(shell(), 1);
+  StopServiceWorker(version().get());
+
+  const std::string relative_url = "/service_worker/cache_opaque";
+  const GURL cross_origin_url =
+      embedded_test_server()->GetURL("b.com", "/service_worker/empty.html");
+  WaitUntilOpaqueResponseStoredInCache(relative_url, cross_origin_url);
+
+  EXPECT_EQ(
+      "TypeError: Failed to fetch",
+      EvalJs(GetPrimaryMainFrame(),
+             "fetch('" + relative_url +
+                 "').then(() => 'FETCH_SUCCEEDED').catch(e => e.name + ': ' + "
+                 "e.message)"));
+
+  FetchHistogramsFromChildProcesses();
+
+  histogram_tester().ExpectBucketCount(
+      "ServiceWorker.StaticRouter.Subresource.ValidResponse", false, 1);
 }
 
 IN_PROC_BROWSER_TEST_F(ServiceWorkerStaticRouterBrowserTest,
@@ -8001,8 +8881,7 @@ class ServiceWorkerSyntheticResponseBrowserTest
             IsUnnecessaryBufferingSkipped() ? "true" : "false"}}},
          {network::features::kURLLoaderUseProvidedResponseBodyStream, {}},
          {network::features::kServiceWorkerSyntheticResponseHeaderCheck, {}}},
-        {features::kPrerender2FallbackPrefetchSpecRules,
-         features::kPrefetchPrerenderIntegration});
+        {features::kPrerender2FallbackPrefetchSpecRules});
     prerender_helper_ = std::make_unique<content::test::PrerenderTestHelper>(
         base::BindRepeating(
             &ServiceWorkerSyntheticResponseBrowserTest::web_contents,
@@ -8310,6 +9189,125 @@ IN_PROC_BROWSER_TEST_P(ServiceWorkerSyntheticResponseBrowserTest,
 }
 
 IN_PROC_BROWSER_TEST_P(ServiceWorkerSyntheticResponseBrowserTest,
+                       SubresourceBypassServiceWorker_OnBackNavigation) {
+  SetUpMockContentBrowserClient();
+  // Disable BackForwardCache so that `GoBack()` triggers a full navigation
+  // loader pass with `net::LOAD_SKIP_CACHE_VALIDATION` rather than restoring
+  // a cached RenderFrameHost from memory.
+  DisableBackForwardCacheForTesting(web_contents(),
+                                    BackForwardCache::TEST_REQUIRES_NO_CACHING);
+
+  const GURL first_url = https_server()->GetURL(
+      kHostname, base::StrCat({kTargetPath, "foo&echo=foo&allow_worker"}));
+  EXPECT_TRUE(NavigateToURL(shell(), first_url));
+  EXPECT_EQ("[SyntheticResponse] foo", GetInnerText());
+  EXPECT_EQ(true, EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                         "!!navigator.serviceWorker.controller"));
+  histogram_tester().ExpectBucketCount(
+      "ServiceWorker.SyntheticResponse.Eligibility",
+      static_cast<int>(ServiceWorkerMetrics::SyntheticResponseEligibility::
+                           kNotEligibleByNoHeaderStored),
+      1);
+
+  const GURL second_url = https_server()->GetURL(
+      kHostname, base::StrCat({kTargetPath, "foo&echo=bar&allow_worker"}));
+  EXPECT_TRUE(NavigateToURL(shell(), second_url));
+  EXPECT_EQ("[SyntheticResponse] bar", GetInnerText());
+  EXPECT_EQ(true, EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                         "!!navigator.serviceWorker.controller"));
+  histogram_tester().ExpectBucketCount(
+      "ServiceWorker.SyntheticResponse.Eligibility",
+      static_cast<int>(
+          ServiceWorkerMetrics::SyntheticResponseEligibility::kEligible),
+      1);
+
+  // Navigate back to `first_url`. Because history navigations set
+  // `net::LOAD_SKIP_CACHE_VALIDATION`, synthetic response registration
+  // injection is bypassed.
+  TestNavigationObserver back_observer(web_contents());
+  web_contents()->GetController().GoBack();
+  back_observer.Wait();
+  EXPECT_TRUE(back_observer.last_navigation_succeeded());
+  EXPECT_EQ("[SyntheticResponse] foo", GetInnerText());
+  EXPECT_EQ(false, EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                          "!!navigator.serviceWorker.controller"));
+  histogram_tester().ExpectTotalCount(
+      "ServiceWorker.SyntheticResponse.Eligibility", 2);
+
+  // Main frame and Dedicated Worker subresource fetches should succeed and
+  // bypass Service Worker.
+  EXPECT_EQ(200,
+            EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                   "fetch('/service_worker/empty.html').then(r => r.status)"));
+  EXPECT_EQ(200, EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                        kWorkerFetchScript));
+
+  FetchHistogramsFromChildProcesses();
+  histogram_tester().ExpectTotalCount("ServiceWorker.Subresource.Handled.Type2",
+                                      0);
+  histogram_tester().ExpectTotalCount(
+      "ServiceWorker.Subresource.Fallbacked.Type2", 0);
+}
+
+IN_PROC_BROWSER_TEST_P(ServiceWorkerSyntheticResponseBrowserTest,
+                       SubresourceBypassServiceWorker_OnTabRestore) {
+  SetUpMockContentBrowserClient();
+  const GURL target_url = https_server()->GetURL(
+      kHostname, base::StrCat({kTargetPath, "foo&allow_worker"}));
+  EXPECT_TRUE(NavigateToURL(shell(), target_url));
+  EXPECT_EQ(true, EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                         "!!navigator.serviceWorker.controller"));
+  histogram_tester().ExpectBucketCount(
+      "ServiceWorker.SyntheticResponse.Eligibility",
+      static_cast<int>(ServiceWorkerMetrics::SyntheticResponseEligibility::
+                           kNotEligibleByNoHeaderStored),
+      1);
+
+  // Restore `target_url` into a new tab using `RestoreType::kRestored`, which
+  // sets `net::LOAD_SKIP_CACHE_VALIDATION`. Even though response headers were
+  // stored by the initial navigation, the restored tab navigation must bypass
+  // synthetic response registration injection.
+  Shell* restored_shell = Shell::CreateNewWindow(
+      web_contents()->GetBrowserContext(), GURL(), nullptr, gfx::Size());
+  std::unique_ptr<NavigationEntry> restored_entry =
+      NavigationController::CreateNavigationEntry(
+          target_url, Referrer(), /*initiator_origin=*/std::nullopt,
+          /*initiator_base_url=*/std::nullopt, ui::PAGE_TRANSITION_RELOAD,
+          /*is_renderer_initiated=*/false, std::string(),
+          restored_shell->web_contents()->GetBrowserContext(),
+          /*blob_url_loader_factory=*/nullptr);
+  std::vector<std::unique_ptr<NavigationEntry>> entries;
+  entries.push_back(std::move(restored_entry));
+  NavigationController& restore_controller =
+      restored_shell->web_contents()->GetController();
+  restore_controller.Restore(0, RestoreType::kRestored, &entries);
+  ASSERT_EQ(0u, entries.size());
+
+  TestNavigationObserver restore_observer(restored_shell->web_contents());
+  restore_controller.LoadIfNecessary();
+  restore_observer.Wait();
+  EXPECT_TRUE(restore_observer.last_navigation_succeeded());
+  EXPECT_EQ(false, EvalJs(restored_shell->web_contents()->GetPrimaryMainFrame(),
+                          "!!navigator.serviceWorker.controller"));
+  histogram_tester().ExpectTotalCount(
+      "ServiceWorker.SyntheticResponse.Eligibility", 1);
+
+  // Main frame and Dedicated Worker subresource fetches in the restored tab
+  // should succeed and bypass Service Worker.
+  EXPECT_EQ(200,
+            EvalJs(restored_shell->web_contents()->GetPrimaryMainFrame(),
+                   "fetch('/service_worker/empty.html').then(r => r.status)"));
+  EXPECT_EQ(200, EvalJs(restored_shell->web_contents()->GetPrimaryMainFrame(),
+                        kWorkerFetchScript));
+
+  FetchHistogramsFromChildProcesses();
+  histogram_tester().ExpectTotalCount("ServiceWorker.Subresource.Handled.Type2",
+                                      0);
+  histogram_tester().ExpectTotalCount(
+      "ServiceWorker.Subresource.Fallbacked.Type2", 0);
+}
+
+IN_PROC_BROWSER_TEST_P(ServiceWorkerSyntheticResponseBrowserTest,
                        SubresourceBypassServiceWorker_OnPrefetch) {
   SetUpMockContentBrowserClient();
   const GURL target_url = https_server()->GetURL(
@@ -8411,6 +9409,12 @@ IN_PROC_BROWSER_TEST_P(ServiceWorkerSyntheticResponseBrowserTest,
   EXPECT_TRUE(ExecJs(shell()->web_contents()->GetPrimaryMainFrame(),
                      "Math.ceil(performance.getEntriesByType('navigation')[0]."
                      "responseStart) >= 2000"));
+  EXPECT_EQ("", EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                       "performance.getEntriesByType('navigation')[0]."
+                       "deliveryType"));
+  EXPECT_LT(0, EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                      "performance.getEntriesByType('navigation')[0]."
+                      "transferSize"));
   histogram_tester().ExpectBucketCount(
       "ServiceWorker.SyntheticResponse.Eligibility",
       static_cast<int>(ServiceWorkerMetrics::SyntheticResponseEligibility::
@@ -8433,6 +9437,12 @@ IN_PROC_BROWSER_TEST_P(ServiceWorkerSyntheticResponseBrowserTest,
   EXPECT_TRUE(ExecJs(shell()->web_contents()->GetPrimaryMainFrame(),
                      "Math.ceil(performance.getEntriesByType('navigation')[0]."
                      "responseStart) < 2000"));
+  EXPECT_EQ("", EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                       "performance.getEntriesByType('navigation')[0]."
+                       "deliveryType"));
+  EXPECT_LT(0, EvalJs(shell()->web_contents()->GetPrimaryMainFrame(),
+                      "performance.getEntriesByType('navigation')[0]."
+                      "transferSize"));
   histogram_tester().ExpectBucketCount(
       "ServiceWorker.SyntheticResponse.Eligibility",
       static_cast<int>(

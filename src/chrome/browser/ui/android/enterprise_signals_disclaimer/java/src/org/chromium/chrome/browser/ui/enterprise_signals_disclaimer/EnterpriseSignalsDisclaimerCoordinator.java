@@ -5,158 +5,128 @@
 package org.chromium.chrome.browser.ui.enterprise_signals_disclaimer;
 
 import android.content.Context;
+import android.view.View;
 
-import org.chromium.base.DeviceInfo;
+import androidx.annotation.IntDef;
+
 import org.chromium.build.annotations.NullMarked;
-import org.chromium.build.annotations.Nullable;
-import org.chromium.chrome.browser.signin.services.SigninManager;
-import org.chromium.chrome.browser.ui.enterprise_signals_disclaimer.EnterpriseSignalsDisclaimerHost.DismissalCause;
-import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
+import org.chromium.components.signin.base.CoreAccountInfo;
 import org.chromium.components.signin.identitymanager.IdentityManager;
-import org.chromium.ui.base.DeviceFormFactor;
-import org.chromium.ui.modaldialog.ModalDialogManager;
 import org.chromium.ui.modelutil.PropertyModelChangeProcessor;
 
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
+
 /**
- * Coordinator for the enterprise signals disclaimer bottom sheet. The disclaimer is shown on
- * startup and on primary account change for managed enterprise users who have not acknowledged the
- * disclaimer previously.
+ * Coordinator for the enterprise signals disclaimer UI.
+ *
+ * <p>This coordinator is only responsible for rendering the disclaimer content and notifying the
+ * embedder, via {@link Delegate}, about the disclaimer being shown and about the user interaction.
+ * Hosting the view returned by {@link #getView()} (e.g. in a bottom sheet or a modal dialog) and
+ * acting on the user's decision is the responsibility of the embedder.
  */
 @NullMarked
-public class EnterpriseSignalsDisclaimerCoordinator
-        implements EnterpriseSignalsDisclaimerMediator.Delegate {
+public class EnterpriseSignalsDisclaimerCoordinator implements View.OnAttachStateChangeListener {
+    /** How the embedder is going to present the disclaimer. Affects the rendered layout. */
+    @IntDef({
+        PresentationMode.MODAL_DIALOG,
+        PresentationMode.BOTTOM_SHEET,
+        PresentationMode.FIRST_RUN_EXPERIENCE
+    })
+    @Target(ElementType.TYPE_USE)
+    @Retention(RetentionPolicy.SOURCE)
+    public @interface PresentationMode {
+        int MODAL_DIALOG = 0;
+        int BOTTOM_SHEET = 1;
+
+        /** Shown as a page of the First Run Experience. Uses FRE-specific strings and footer. */
+        int FIRST_RUN_EXPERIENCE = 2;
+    }
+
     /** Delegate for the enterprise signals disclaimer. */
-    public interface Delegate {
-        /**
-         * Opens the info page for the given URL.
-         *
-         * @param url The URL of the webpage to show.
-         */
-        void showInfoPage(String url);
+    public interface Delegate extends EnterpriseSignalsDisclaimerMediator.Delegate {
+        /** Called the first time the disclaimer view is attached to a window. */
+        default void onShown() {}
     }
 
     private final EnterpriseSignalsDisclaimerMediator mMediator;
     private final PropertyModelChangeProcessor mModelChangeProcessor;
-    private final EnterpriseSignalsDisclaimerHost mDisclaimerHost;
     private final Delegate mDelegate;
+    private final EnterpriseSignalsDisclaimerView mView;
     private boolean mIsDestroyed;
-    private @Nullable Runnable mOnDestroyCallback;
 
     /**
      * Constructs an {@link EnterpriseSignalsDisclaimerCoordinator}.
      *
-     * <p>This class should only be instantiated if the primary account is set and managed.
+     * <p>This class should only be instantiated for a managed account.
      *
      * @param context The Android {@link Context}.
-     * @param bottomSheetController The {@link BottomSheetController} for showing the bottom sheet.
-     * @param modalDialogManager The {@link ModalDialogManager} for showing the modal dialog.
-     * @param signinManager The {@link SigninManager} for checking management status and fetching
-     *     the profile picture.
+     * @param identityManager The {@link IdentityManager} used to fetch the account information.
+     * @param account The account the disclaimer is shown for.
+     * @param presentationMode How the embedder is going to present the disclaimer.
      * @param delegate The {@link Delegate} for embedder interactions.
      */
     public EnterpriseSignalsDisclaimerCoordinator(
             Context context,
-            BottomSheetController bottomSheetController,
-            ModalDialogManager modalDialogManager,
-            SigninManager signinManager,
-            Delegate delegate,
-            Runnable onDestroyCallback) {
-        mOnDestroyCallback = onDestroyCallback;
+            IdentityManager identityManager,
+            CoreAccountInfo account,
+            @PresentationMode int presentationMode,
+            Delegate delegate) {
         mDelegate = delegate;
-        final IdentityManager identityManager = signinManager.getIdentityManager();
-        assert identityManager.hasPrimaryAccount();
+        mView = new EnterpriseSignalsDisclaimerView(context, presentationMode);
 
-        EnterpriseSignalsDisclaimerView view;
-        if (shouldUseModalDialogInsteadOfBottomSheet(context)) {
-            view = EnterpriseSignalsDisclaimerView.createForModalDialog(context);
-            mDisclaimerHost =
-                    new ModalDialogDisclaimerHost(
-                            modalDialogManager, view, this::onDialogDismissed);
-        } else {
-            var sheetContent = new EnterpriseSignalsDisclaimerBottomSheetView(context);
-            view = sheetContent;
-            mDisclaimerHost =
-                    new BottomSheetDisclaimerHost(
-                            bottomSheetController, sheetContent, this::onDialogDismissed);
-        }
+        mView.addOnAttachStateChangeListener(this);
 
         mMediator =
                 new EnterpriseSignalsDisclaimerMediator(
-                        context, identityManager, /* delegate= */ this, signinManager);
+                        context, identityManager, account, presentationMode, delegate);
         mModelChangeProcessor =
                 PropertyModelChangeProcessor.create(
-                        mMediator.getModel(), view, EnterpriseSignalsDisclaimerViewBinder::bind);
+                        mMediator.getModel(), mView, EnterpriseSignalsDisclaimerViewBinder::bind);
+    }
+
+    /** Returns the root view of the disclaimer, to be hosted by the embedder. */
+    public View getView() {
+        return mView;
     }
 
     /**
-     * Attempts to show the enterprise signals disclaimer. If the dialog cannot be shown it will be
-     * put in a queue and shown whenever possible.
+     * Returns the title view of the disclaimer. Embedders can use it to move accessibility focus to
+     * the disclaimer when it's shown.
      */
-    public void show() {
-        assert !mIsDestroyed;
-        mDisclaimerHost.show();
+    public View getTitleView() {
+        return mView.getTitleView();
     }
 
-    /**
-     * @return true if dialog is being shown or is in queue, false otherwise.
-     */
-    public boolean isActive() {
-        return !mIsDestroyed && mDisclaimerHost.isActive();
+    /** Returns the vertical scroll offset of the disclaimer content. */
+    public int getVerticalScrollOffset() {
+        return mView.getScrollViewScrollY();
     }
 
-    private void onDialogDismissed(@DismissalCause int dismissalCause) {
-        if (shouldSignOutBasedOnDismissalCause(dismissalCause)) {
-            mMediator.signOutUser();
-        }
-        destroy();
-    }
-
-    /** Destroys the coordinator, hiding the sheet and cleaning up resources. */
+    /** Destroys the coordinator, cleaning up resources. Does not affect the hosting UI. */
     public void destroy() {
         if (mIsDestroyed) {
             return;
         }
         mIsDestroyed = true;
-        mDisclaimerHost.destroy();
+        mView.removeOnAttachStateChangeListener(this);
         mModelChangeProcessor.destroy();
         mMediator.destroy();
-        if (mOnDestroyCallback != null) {
-            mOnDestroyCallback.run();
-            mOnDestroyCallback = null;
+    }
+
+    // View.OnAttachStateChangeListener implementation.
+    @Override
+    public void onViewAttachedToWindow(View view) {
+        if (mIsDestroyed) {
+            return;
         }
-    }
 
-    // EnterpriseSignalsDisclaimerMediator.Delegate implementation.
-    @Override
-    public void showInfoPage(String url) {
-        mDelegate.showInfoPage(url);
+        mDelegate.onShown();
+        view.removeOnAttachStateChangeListener(this);
     }
 
     @Override
-    public void onAccept() {
-        mDisclaimerHost.dismiss(DismissalCause.TAPPED_ACCEPT);
-    }
-
-    @Override
-    public void onDecline() {
-        mDisclaimerHost.dismiss(DismissalCause.TAPPED_SIGN_OUT);
-    }
-
-    private static boolean shouldSignOutBasedOnDismissalCause(@DismissalCause int dismissalCause) {
-        // If the user taps sign out explicitly, the Mediator will already start the sign out flow.
-        return dismissalCause == DismissalCause.DISMISSED_BY_BACK_PRESS
-                || dismissalCause == DismissalCause.DISMISSED_BY_SWIPE_DOWN
-                || dismissalCause == DismissalCause.DISMISSED_BY_TAP_OUTSIDE
-                || dismissalCause == DismissalCause.DISMISSED_BY_CLOSE_BUTTON;
-    }
-
-    /**
-     * For large form factor devices, a modal dialog will be used instead of a bottom sheet, unless
-     * the device is a foldable. On folds the bottom sheet dialog should be used to be consistent
-     * between folded and unfolded states.
-     */
-    static boolean shouldUseModalDialogInsteadOfBottomSheet(Context context) {
-        return DeviceFormFactor.isNonMultiDisplayContextOnTablet(context)
-                && !DeviceInfo.isFoldable();
-    }
+    public void onViewDetachedFromWindow(View view) {}
 }

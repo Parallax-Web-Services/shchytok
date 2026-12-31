@@ -20,6 +20,7 @@
 #include "chrome/browser/ui/find_bar/find_bar_controller.h"
 #include "chrome/browser/ui/fullscreen_util_mac.h"
 #include "chrome/browser/ui/views/frame/browser_frame_view_mac.h"
+#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
 #include "chrome/browser/ui/views/frame/top_container_view.h"
 #include "chrome/browser/ui/views/infobars/infobar_container_view.h"
@@ -83,6 +84,9 @@ ImmersiveModeControllerMac::ImmersiveModeControllerMac(
 
 ImmersiveModeControllerMac::~ImmersiveModeControllerMac() {
   CHECK(!views::WidgetObserver::IsInObserverList());
+  if (enabled_) {
+    ClearFocusTraversableParents();
+  }
 }
 
 void ImmersiveModeControllerMac::Init(BrowserView* browser_view) {
@@ -95,6 +99,7 @@ void ImmersiveModeControllerMac::Init(BrowserView* browser_view) {
 }
 
 void ImmersiveModeControllerMac::SetEnabled(bool enabled) {
+  CHECK(!browser_did_close_ || !enabled);
   if (enabled_ == enabled) {
     return;
   }
@@ -117,6 +122,14 @@ void ImmersiveModeControllerMac::SetEnabled(bool enabled) {
       browser_view_->tab_overlay_view()->AddChildViewRaw(
           static_cast<views::View*>(browser_view_->tab_strip_view()));
 
+      // Reparenting preserves the tab strip's bounds, which were computed by
+      // BrowserViewLayout relative to the browser view and may include an
+      // offset for the traffic lights. In the tab overlay, space for the
+      // traffic lights is reserved by the border below, so the tab strip must
+      // sit at the origin. Do not rely on a fullscreen layout pass having
+      // happened before this point, since layout may be deferred (e.g. when a
+      // new window enters fullscreen before it becomes visible).
+      browser_view_->tab_strip_view()->SetPosition(gfx::Point());
       browser_view_->tab_strip_view()->SetBorder(
           views::CreateEmptyBorder(GetTabStripRegionViewInsets()));
 
@@ -171,7 +184,8 @@ void ImmersiveModeControllerMac::SetEnabled(bool enabled) {
       window->EnableImmersiveFullscreen(
           overlay_host->bridged_native_widget_id(), tab_native_widget_id_);
     }
-    browser_view_->GetWidget()->GetFocusManager()->AddFocusChangeListener(this);
+    focus_manager_observation_.Observe(
+        browser_view_->GetWidget()->GetFocusManager());
     // Set up a root FocusTraversable that handles focus cycles between overlay
     // widgets and the browser widget.
     browser_view_->GetWidget()->SetFocusTraversableParent(this);
@@ -217,19 +231,10 @@ void ImmersiveModeControllerMac::SetEnabled(bool enabled) {
     browser_view_->overlay_widget()->SetNativeWindowProperty(
         views::NativeWidgetMacNSWindowHost::kMovedContentNSView, nullptr);
 
-    browser_view_->GetWidget()->GetFocusManager()->RemoveFocusChangeListener(
-        this);
+    focus_manager_observation_.Reset();
     focus_lock_.reset();
     // Remove the root FocusTraversable.
-    browser_view_->GetWidget()->SetFocusTraversableParent(nullptr);
-    browser_view_->GetWidget()->SetFocusTraversableParentView(nullptr);
-    browser_view_->overlay_widget()->SetFocusTraversableParent(nullptr);
-    browser_view_->overlay_widget()->SetFocusTraversableParentView(nullptr);
-    if (browser_view_->tab_overlay_widget()) {
-      browser_view_->tab_overlay_widget()->SetFocusTraversableParent(nullptr);
-      browser_view_->tab_overlay_widget()->SetFocusTraversableParentView(
-          nullptr);
-    }
+    ClearFocusTraversableParents();
   }
 }
 
@@ -258,7 +263,20 @@ gfx::Insets ImmersiveModeControllerMac::GetTabStripRegionViewInsets() {
 
 void ImmersiveModeControllerMac::BrowserDidClose(
     BrowserWindowInterface* browser) {
+  browser_did_close_ = true;
   SetEnabled(false);
+}
+
+void ImmersiveModeControllerMac::ClearFocusTraversableParents() {
+  CHECK(browser_view_);
+  for (views::Widget* widget :
+       {browser_view_->GetWidget(), browser_view_->overlay_widget(),
+        browser_view_->tab_overlay_widget()}) {
+    if (widget && widget->GetRootView()) {
+      widget->SetFocusTraversableParent(nullptr);
+      widget->SetFocusTraversableParentView(nullptr);
+    }
+  }
 }
 
 bool ImmersiveModeControllerMac::IsEnabled() const {
@@ -348,6 +366,12 @@ void ImmersiveModeControllerMac::OnDidChangeFocus(views::View* focused_before,
   }
 }
 
+void ImmersiveModeControllerMac::OnFocusManagerDestroying(
+    views::FocusManager* focus_manager) {
+  CHECK(focus_manager_observation_.IsObservingSource(focus_manager));
+  focus_manager_observation_.Reset();
+}
+
 void ImmersiveModeControllerMac::OnViewBoundsChanged(
     views::View* observed_view) {
   gfx::Rect bounds = observed_view->bounds();
@@ -364,8 +388,8 @@ void ImmersiveModeControllerMac::OnViewBoundsChanged(
     gfx::Size new_size(bounds.width(), tab_widget_height_);
     browser_view_->tab_overlay_widget()->SetSize(new_size);
     browser_view_->tab_overlay_view()->SetSize(new_size);
-    browser_view_->tab_strip_view()->SetSize(
-        gfx::Size(new_size.width(), browser_view_->tab_strip_view()->height()));
+    browser_view_->tab_strip_view()->SetBoundsRect(gfx::Rect(gfx::Size(
+        new_size.width(), browser_view_->tab_strip_view()->height())));
     overlay_height_ += tab_widget_height_;
   }
   browser_view_->overlay_widget()->SetSize(bounds.size());
@@ -428,9 +452,9 @@ bool ImmersiveModeControllerMac::ShouldMoveChild(views::Widget* child) {
   }
 
   // The find bar should be reparented if it exists.
-  if (browser_view_->browser()->GetFeatures().HasFindBarController()) {
-    FindBarController* find_bar_controller =
-        browser_view_->browser()->GetFeatures().GetFindBarController();
+  if (FindBarController* find_bar_controller =
+          FindBarController::From(browser_view_->browser());
+      find_bar_controller && find_bar_controller->HasFindBar()) {
     if (child == find_bar_controller->find_bar()->GetHostWidget()) {
       return true;
     }

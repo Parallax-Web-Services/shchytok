@@ -91,6 +91,7 @@ const char* const kWebPrefsToObserve[] = {
     prefs::kAccessibilityFocusHighlightEnabled,
 #endif
     prefs::kPageColorsBlockList,
+    prefs::kXSLTDeprecationBannerSuppressed,
 };
 
 }  // namespace
@@ -101,7 +102,7 @@ const char* const kWebPrefsToObserve[] = {
 class PrimaryPastePrefHelper : public ui::PrimaryPastePrefObserver {
  public:
   explicit PrimaryPastePrefHelper(PrefWatcher* watcher) : watcher_(watcher) {
-    DCHECK(watcher);
+    CHECK(watcher, base::NotFatalUntil::M162);
 
     if (auto* linux_ui = ui::LinuxUi::instance()) {
       primary_paste_pref_observation_.Observe(linux_ui);
@@ -157,8 +158,11 @@ PrefWatcher::PrefWatcher(Profile* profile) : profile_(profile) {
                                      renderer_callback);
   profile_pref_change_registrar_.Add(
       universal_optout::prefs::kUniversalOptOutEnabled, renderer_callback);
+  profile_pref_change_registrar_.Add(autofill::prefs::kAutofillAtMemoryShortcut,
+                                     renderer_callback);
   profile_pref_change_registrar_.Add(
-      autofill::prefs::kAutofillAtMemoryTriggerInfo, renderer_callback);
+      autofill::prefs::kAutofillAtMemoryDoubleCtrlTriggerEnabled,
+      renderer_callback);
 
 #if !BUILDFLAG(IS_MAC)
   profile_pref_change_registrar_.Add(prefs::kFullscreenAllowed,

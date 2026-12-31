@@ -8,6 +8,7 @@
 #include <string>
 #include <utility>
 
+#include "base/test/metrics/histogram_tester.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
 #include "base/time/time.h"
@@ -22,7 +23,7 @@
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
-namespace browser_actuator {
+namespace browser_actuator::transport {
 namespace {
 
 // Any registered consumer with static scopes works for tests; a dedicated
@@ -53,6 +54,7 @@ class OAuthStreamConnectionDelegateTest
   void OnAccessTokenRemovedFromCache(const CoreAccountId& account_id,
                                      const signin::ScopeSet& scopes) override {
     ++tokens_removed_from_cache_;
+    last_removed_account_id_ = account_id;
   }
 
   std::unique_ptr<OAuthStreamConnectionDelegate> MakeDelegate(
@@ -68,9 +70,11 @@ class OAuthStreamConnectionDelegateTest
   using RequestFuture =
       base::test::TestFuture<std::unique_ptr<network::ResourceRequest>>;
 
-  base::test::TaskEnvironment task_environment_;
+  base::test::TaskEnvironment task_environment_{
+      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
   signin::IdentityTestEnvironment identity_test_env_;
   int tokens_removed_from_cache_ = 0;
+  CoreAccountId last_removed_account_id_;
 };
 
 TEST_F(OAuthStreamConnectionDelegateTest, AttachesBearerTokenAndForwardsInner) {
@@ -138,6 +142,58 @@ TEST_F(OAuthStreamConnectionDelegateTest, AbortsOnTokenError) {
   identity_test_env_.WaitForAccessTokenRequestIfNecessaryAndRespondWithError(
       GoogleServiceAuthError::FromServiceError(""));
   EXPECT_FALSE(future.Take());
+}
+
+TEST_F(OAuthStreamConnectionDelegateTest, RecordsTokenFetchLatencyOnSuccess) {
+  base::HistogramTester histogram_tester;
+  identity_test_env_.MakePrimaryAccountAvailable("user@gmail.com",
+                                                 signin::ConsentLevel::kSignin);
+  auto delegate = MakeDelegate();
+
+  RequestFuture future;
+  delegate->PrepareRequest(std::make_unique<network::ResourceRequest>(),
+                           future.GetCallback());
+  // Simulate time spent waiting on IdentityManager before the token arrives.
+  task_environment_.FastForwardBy(base::Milliseconds(250));
+  identity_test_env_.WaitForAccessTokenRequestIfNecessaryAndRespondWithToken(
+      "access-token", base::Time::Now() + base::Hours(1));
+  ASSERT_TRUE(future.Take());
+
+  histogram_tester.ExpectUniqueTimeSample(
+      "Browser.Actuator.Transport.OAuth.TokenFetchLatency",
+      base::Milliseconds(250), 1);
+}
+
+TEST_F(OAuthStreamConnectionDelegateTest,
+       DoesNotRecordTokenFetchLatencyWithoutPrimaryAccount) {
+  base::HistogramTester histogram_tester;
+  auto delegate = MakeDelegate();
+
+  RequestFuture future;
+  delegate->PrepareRequest(std::make_unique<network::ResourceRequest>(),
+                           future.GetCallback());
+  EXPECT_FALSE(future.Take());
+
+  histogram_tester.ExpectTotalCount(
+      "Browser.Actuator.Transport.OAuth.TokenFetchLatency", 0);
+}
+
+TEST_F(OAuthStreamConnectionDelegateTest,
+       DoesNotRecordTokenFetchLatencyOnTokenError) {
+  base::HistogramTester histogram_tester;
+  identity_test_env_.MakePrimaryAccountAvailable("user@gmail.com",
+                                                 signin::ConsentLevel::kSignin);
+  auto delegate = MakeDelegate();
+
+  RequestFuture future;
+  delegate->PrepareRequest(std::make_unique<network::ResourceRequest>(),
+                           future.GetCallback());
+  identity_test_env_.WaitForAccessTokenRequestIfNecessaryAndRespondWithError(
+      GoogleServiceAuthError::FromServiceError(""));
+  EXPECT_FALSE(future.Take());
+
+  histogram_tester.ExpectTotalCount(
+      "Browser.Actuator.Transport.OAuth.TokenFetchLatency", 0);
 }
 
 TEST_F(OAuthStreamConnectionDelegateTest, RetriesOnceOn401ThenFails) {
@@ -273,5 +329,29 @@ TEST_F(OAuthStreamConnectionDelegateTest, ForwardsInnerConnectionRequestBody) {
   EXPECT_EQ(body->content_type, "application/x-protobuf");
 }
 
+TEST_F(OAuthStreamConnectionDelegateTest,
+       InvalidatesTokenUnderMintingAccountAfterPrimaryAccountSwitch) {
+  AccountInfo first_account = identity_test_env_.MakePrimaryAccountAvailable(
+      "first@gmail.com", signin::ConsentLevel::kSignin);
+  std::unique_ptr<OAuthStreamConnectionDelegate> delegate = MakeDelegate();
+
+  RequestFuture first_future;
+  delegate->PrepareRequest(std::make_unique<network::ResourceRequest>(),
+                           first_future.GetCallback());
+  identity_test_env_.WaitForAccessTokenRequestIfNecessaryAndRespondWithToken(
+      "first-account-token", base::Time::Now() + base::Hours(1));
+  ASSERT_TRUE(first_future.Take());
+
+  // Switch the primary account before the 401 arrives for the first account's
+  // request.
+  AccountInfo second_account = identity_test_env_.MakePrimaryAccountAvailable(
+      "second@gmail.com", signin::ConsentLevel::kSignin);
+  ASSERT_NE(first_account.GetAccountId(), second_account.GetAccountId());
+
+  EXPECT_TRUE(delegate->ShouldRetryOnHttpFailure(net::HTTP_UNAUTHORIZED));
+  EXPECT_EQ(tokens_removed_from_cache_, 1);
+  EXPECT_EQ(last_removed_account_id_, first_account.GetAccountId());
+}
+
 }  // namespace
-}  // namespace browser_actuator
+}  // namespace browser_actuator::transport

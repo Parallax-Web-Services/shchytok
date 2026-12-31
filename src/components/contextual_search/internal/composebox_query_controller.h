@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/memory/raw_ptr.h"
@@ -18,6 +19,7 @@
 #include "base/ios/scoped_critical_action.h"
 #endif
 
+#include "base/auto_reset.h"
 #include "base/functional/callback_forward.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
@@ -74,7 +76,7 @@ using InteractionRequestBodyProtoCreatedCallback =
 
 namespace contextual_search {
 class ComposeboxQueryControllerTest;
-}
+}  // namespace contextual_search
 
 // TODO(crbug.com/449970296): Rename this class.
 class ComposeboxQueryController
@@ -151,14 +153,20 @@ class ComposeboxQueryController
       override;
   const contextual_search::FileInfo* GetFileInfo(
       const base::UnguessableToken& file_token) override;
+  const contextual_search::FileInfo* MarkFileSuperceded(
+      const base::UnguessableToken& file_token) override;
   std::vector<raw_ptr<const contextual_search::FileInfo>> GetFileInfoList()
       override;
   void SetAuthUserIndex(size_t auth_user_index) override;
   base::WeakPtr<ContextualSearchContextController> AsWeakPtr() override;
+  std::string search_session_id() const override;
+  std::optional<lens::LensOverlayVisualSearchInteractionData>
+  GetVisualSearchInteractionData(
+      const base::UnguessableToken& file_token,
+      const std::optional<std::string>& query_text) override;
 
-  // Returns a request id to use for the viewport image upload request for the
-  // given file info, setting the viewport request id on the file info if it is
-  // different from the request id.
+  // Returns the request id to use for the viewport image upload request for the
+  // given file token.
   virtual lens::LensOverlayRequestId GetRequestIdForViewportImage(
       const base::UnguessableToken& file_token);
 
@@ -230,6 +238,10 @@ class ComposeboxQueryController
     get_auth_headers_callback_ = std::move(callback);
   }
 
+  // Allows tests to bypass the official Google Chrome API key check.
+  static base::AutoReset<bool> SetIgnoreNonOfficialApiKeysForTesting(
+      bool ignore = true);
+
  protected:
   // Struct containing information about an individual network request.
   // TODO(crbug.com/441351005): Make this struct private and rename it.
@@ -273,8 +285,8 @@ class ComposeboxQueryController
     }
 
     // Gets a pointer to the viewport request ID for this request for testing.
-    lens::LensOverlayRequestId* GetViewportRequestIdForTesting() const {
-      return viewport_request_id_.get();
+    const lens::LensOverlayRequestId* GetViewportRequestIdForTesting() const {
+      return viewport_request_id ? &*viewport_request_id : nullptr;
     }
 
    private:
@@ -285,15 +297,16 @@ class ComposeboxQueryController
     // Whether this file upload was explicitly cancelled.
     bool is_cancelled_ = false;
 
-    // The request ID for the viewport associated with this request, if it is
-    // different from the request ID. Set by StartFileUploadFlow() when
-    // use_separate_request_ids_for_viewport_images_ is true.
-    std::unique_ptr<lens::LensOverlayRequestId> viewport_request_id_;
-
     // Caches the latest search URL request ID generated for this file,
     // allowing stateless recontextualization updates to maintain sequence
     // monotonicity.
     std::optional<lens::LensOverlayRequestId> request_id_for_updates;
+
+    // Caches the latest viewport request ID generated for this context across
+    // turns, allowing recontextualization updates (including across page-only
+    // turns without a viewport screenshot) to maintain viewport sequence
+    // monotonicity when separate viewport request IDs are enabled.
+    std::optional<lens::LensOverlayRequestId> viewport_request_id_for_updates;
 
     // The headers to attach to the request. Will be set asynchronously after
     // StartFileUploadFlow() is called.
@@ -316,6 +329,10 @@ class ComposeboxQueryController
 
     // True if the file should be chunked for upload.
     bool is_chunked_upload = false;
+
+    // The request index in `upload_requests_` reserved for the final objects
+    // request of a chunked upload.
+    std::optional<size_t> chunked_upload_request_index;
 
     // The upload chunker delegate for the file.
     std::unique_ptr<lens::LensUploadChunker::Delegate> upload_chunker_delegate;
@@ -383,6 +400,11 @@ class ComposeboxQueryController
   // Resets the request cluster info state. Protected to allow tests to
   // override.
   virtual void ResetRequestClusterInfoState();
+
+  // Returns whether the official Google Chrome API key is used, or if the
+  // check is bypassed for testing. Official API keys are required to make
+  // requests to the Lens Frontend server. Protected to allow tests to override.
+  virtual bool IsGoogleChromeApiKeyUsed() const;
 
   // Sends an interaction request. Protected to allow tests
   // to override.
@@ -514,6 +536,7 @@ class ComposeboxQueryController
 
   // Handles the response from the cluster info request.
   void HandleClusterInfoResponse(
+      std::vector<std::string> request_headers,
       std::unique_ptr<endpoint_fetcher::EndpointResponse> response);
 
   // Sets the query controller state and notifies the query controller state
@@ -618,7 +641,7 @@ class ComposeboxQueryController
       lens::LensOverlayServerRequest* request,
       std::vector<std::string>* request_headers,
       base::TimeDelta timeout,
-      base::OnceCallback<
+      base::RepeatingCallback<
           void(std::unique_ptr<endpoint_fetcher::EndpointFetcher>)>
           fetcher_created_callback,
       endpoint_fetcher::EndpointFetcherCallback response_received_callback,
@@ -629,12 +652,28 @@ class ComposeboxQueryController
       std::string request_string,
       std::vector<std::string>* request_headers,
       base::TimeDelta timeout,
-      base::OnceCallback<
+      base::RepeatingCallback<
           void(std::unique_ptr<endpoint_fetcher::EndpointFetcher>)>
           fetcher_created_callback,
       endpoint_fetcher::EndpointFetcherCallback response_received_callback,
       UploadProgressCallback upload_progress_callback,
       GURL fetch_url);
+
+  // Handles the response from a fetch request, retrying once without the
+  // Authorization header if identity delegation is enabled and the server
+  // returns HTTP 401.
+  void OnFetchResponseReceived(
+      std::string request_string,
+      std::vector<std::string> request_headers,
+      std::vector<std::string> cors_exempt_headers,
+      GURL fetch_url,
+      base::TimeDelta timeout,
+      base::RepeatingCallback<
+          void(std::unique_ptr<endpoint_fetcher::EndpointFetcher>)>
+          fetcher_created_callback,
+      endpoint_fetcher::EndpointFetcherCallback response_received_callback,
+      UploadProgressCallback upload_progress_callback,
+      std::unique_ptr<endpoint_fetcher::EndpointResponse> response);
 
   // Creates the encoded visual search interaction log data and attaches it to
   // the url param list.
@@ -653,16 +692,9 @@ class ComposeboxQueryController
       std::optional<lens::LensOverlaySelectionType> lens_overlay_selection_type,
       bool force_include_latest_interaction_request_data);
 
-  // Initiates the chunked upload flow. Fetches the required authentication
-  // headers before starting the chunker.
-  void PrepareChunkedUpload(
-      const base::UnguessableToken& file_token,
-      std::unique_ptr<lens::ContextualInputData> contextual_input_data);
-
-  // Callback executed when the OAuth access token headers are successfully
-  // fetched. Triggers MaybeStartUploadChunker to start the chunker.
-  void OnChunkedUploadHeadersReady(const base::UnguessableToken& file_token,
-                                   std::vector<std::string> headers);
+  // Prepares a chunked upload by reserving the final payload request slot and
+  // starting the upload chunker once headers and cluster info are ready.
+  void PrepareChunkedUpload(const base::UnguessableToken& file_token);
 
   // Checks if the OAuth headers and cluster info are both ready. If they are,
   // initializes and starts the LensUploadChunker.

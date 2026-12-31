@@ -149,10 +149,78 @@ void TrimOffer(sync_pb::Offer& offer) {
   offer.clear_offer_title_image_url();
   offer.clear_issuer_domains();
   offer.clear_description();
+  offer.clear_issue_time_unix_epoch_micros();
 }
 // LINT.ThenChange(//components/sync/protocol/autofill_valuable_specifics.proto:Offer)
 
 }  // namespace
+
+std::unique_ptr<syncer::EntityData> CreateEntityDataFromOfferData(
+    const AutofillOfferData& offer,
+    const sync_pb::AutofillValuableSpecifics& base_specifics) {
+  AutofillValuableSpecifics offer_specifics =
+      CreateSpecificsFromOfferData(offer, base_specifics);
+  std::unique_ptr<syncer::EntityData> entity_data =
+      std::make_unique<syncer::EntityData>();
+  entity_data->name = offer_specifics.id();
+  *entity_data->specifics.mutable_autofill_valuable() =
+      std::move(offer_specifics);
+
+  return entity_data;
+}
+
+AutofillValuableSpecifics CreateSpecificsFromOfferData(
+    const AutofillOfferData& offer,
+    const sync_pb::AutofillValuableSpecifics& base_specifics) {
+  AutofillValuableSpecifics specifics = base_specifics;
+  specifics.set_id(offer.GetOfferId());
+  specifics.set_pass_view_url(
+      offer.GetOfferDetailsUrl().possibly_invalid_spec());
+  sync_pb::Offer* offer_proto = specifics.mutable_offer();
+  offer_proto->set_offer_code(offer.GetPromoCode());
+  offer_proto->set_offer_short_title(offer.GetOfferShortTitle());
+  offer_proto->set_description(offer.GetDisplayStrings().value_prop_text);
+  offer_proto->set_expiration_time_unix_epoch_micros(
+      (offer.GetExpiry() - base::Time::UnixEpoch()).InMicroseconds());
+  offer_proto->set_issue_time_unix_epoch_micros(
+      (offer.GetIssueTime() - base::Time::UnixEpoch()).InMicroseconds());
+  for (const GURL& merchant_origin : offer.GetMerchantOrigins()) {
+    *offer_proto->add_issuer_domains() = merchant_origin.spec();
+  }
+
+  return specifics;
+}
+
+AutofillOfferData CreateOfferDataFromValuableSpecifics(
+    const sync_pb::AutofillValuableSpecifics& specifics) {
+  const sync_pb::Offer& offer_proto = specifics.offer();
+  base::Time expiry =
+      base::Time::UnixEpoch() +
+      base::Microseconds(offer_proto.expiration_time_unix_epoch_micros());
+  // The issue time is optional. If it is missing (or not positive), it is left
+  // null, i.e. unknown.
+  base::Time issue_time;
+  if (offer_proto.issue_time_unix_epoch_micros() > 0) {
+    issue_time = base::Time::UnixEpoch() +
+                 base::Microseconds(offer_proto.issue_time_unix_epoch_micros());
+  }
+  // Offers with issuer domains that don't parse into a URL are rejected by
+  // `ValuableSyncBridge::IsEntityDataValid()`.
+  std::vector<GURL> merchant_origins;
+  merchant_origins.reserve(offer_proto.issuer_domains_size());
+  for (const std::string& domain : offer_proto.issuer_domains()) {
+    merchant_origins.emplace_back(domain);
+  }
+  DisplayStrings display_strings;
+  display_strings.value_prop_text = offer_proto.description();
+
+  return AutofillOfferData(
+      specifics.id(), expiry, std::move(merchant_origins),
+      /*offer_details_url=*/GURL(specifics.pass_view_url()),
+      std::move(display_strings),
+      /*promo_code=*/offer_proto.offer_code(),
+      /*offer_short_title=*/offer_proto.offer_short_title(), issue_time);
+}
 
 std::unique_ptr<syncer::EntityData> CreateEntityDataFromLoyaltyCard(
     const LoyaltyCard& loyalty_card,
@@ -245,7 +313,7 @@ AutofillValuableSpecifics TrimAutofillValuableSpecificsDataForCaching(
   trimmed_specifics.clear_id();
   trimmed_specifics.clear_is_editable();
   trimmed_specifics.clear_serialized_chrome_valuables_metadata();
-  trimmed_specifics.clear_context_token();
+  trimmed_specifics.clear_legal_message_token();
   trimmed_specifics.clear_pass_view_url();
 
   switch (trimmed_specifics.valuable_data_case()) {

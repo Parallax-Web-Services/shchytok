@@ -25,6 +25,7 @@
 #include "build/build_config.h"
 #include "components/autofill/core/browser/form_structure_test_api.h"
 #include "components/autofill/core/browser/foundations/test_autofill_client.h"
+#include "components/autofill/core/browser/metrics/autofill_metrics.h"
 #include "components/autofill/core/browser/test_utils/autofill_form_test_util.h"
 #include "components/autofill/core/browser/test_utils/autofill_test_util.h"
 #include "components/autofill/core/browser/test_utils/autofill_testing_pref_service.h"
@@ -38,8 +39,8 @@
 #include "components/autofill/core/common/autofill_test_util.h"
 #include "components/autofill/core/common/form_data.h"
 #include "components/autofill/core/common/html_field_types.h"
+#include "components/optimization_guide/core/feature_registry/enterprise_policy_registry.h"
 #include "components/optimization_guide/core/feature_registry/feature_registration.h"
-#include "components/optimization_guide/core/model_execution/model_execution_prefs.h"
 #include "components/personal_context/core/mock_personal_context_eligibility_service.h"
 #include "components/personal_context/core/personal_context_prefs.h"
 #include "components/prefs/testing_pref_service.h"
@@ -50,19 +51,22 @@
 
 namespace autofill {
 namespace {
-constexpr int kTestDbQuryId = 100;
+constexpr int kTestDbQueryId = 100;
 
 using OnSuggestionsReturnedCallback =
     SingleFieldFillRouter::OnSuggestionsReturnedCallback;
 using ::autofill::test::CreateTestFormField;
+using ::base::test::RunOnceCallback;
 using ::testing::_;
 using ::testing::AllOf;
 using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::Field;
+using ::testing::InSequence;
 using ::testing::IsEmpty;
 using ::testing::IsTrue;
+using ::testing::MockFunction;
 using ::testing::Not;
 using ::testing::Property;
 using ::testing::Return;
@@ -634,7 +638,7 @@ TEST_F(AutocompleteHistoryManagerTest,
                                           test_field_.value(), _, _))
       .WillOnce([&](auto, auto, int, DbCallback callback) {
         db_callback = std::move(callback);
-        return kTestDbQuryId;
+        return kTestDbQueryId;
       });
 
   MockSuggestionsReturnedCallback mock_callback;
@@ -648,7 +652,7 @@ TEST_F(AutocompleteHistoryManagerTest,
       mock_callback.Get());
 
   ASSERT_FALSE(db_callback.is_null());
-  std::move(db_callback).Run(kTestDbQuryId, std::move(mocked_results));
+  std::move(db_callback).Run(kTestDbQueryId, std::move(mocked_results));
   run_loop.Run();
 }
 
@@ -745,7 +749,7 @@ TEST_F(AutocompleteHistoryManagerTest,
                                           test_field_.value(), _, _))
       .WillOnce([&](auto, auto, int, DbCallback callback) {
         db_callback = std::move(callback);
-        return kTestDbQuryId;
+        return kTestDbQueryId;
       });
 
   base::RunLoop run_loop;
@@ -762,7 +766,7 @@ TEST_F(AutocompleteHistoryManagerTest,
       mock_callback.Get());
 
   ASSERT_FALSE(db_callback.is_null());
-  std::move(db_callback).Run(kTestDbQuryId, std::move(mocked_results));
+  std::move(db_callback).Run(kTestDbQueryId, std::move(mocked_results));
   run_loop.Run();
 }
 
@@ -785,7 +789,7 @@ TEST_F(AutocompleteHistoryManagerTest,
                                           test_field_.value(), _, _))
       .WillOnce([&](auto, auto, int, DbCallback callback) {
         db_callback = std::move(callback);
-        return kTestDbQuryId;
+        return kTestDbQueryId;
       });
 
   base::RunLoop run_loop;
@@ -802,7 +806,7 @@ TEST_F(AutocompleteHistoryManagerTest,
       mock_callback.Get());
 
   ASSERT_FALSE(db_callback.is_null());
-  std::move(db_callback).Run(kTestDbQuryId, std::move(mocked_results));
+  std::move(db_callback).Run(kTestDbQueryId, std::move(mocked_results));
   run_loop.Run();
 }
 
@@ -819,7 +823,7 @@ TEST_F(AutocompleteHistoryManagerTest,
                                           test_field_.value(), _, _))
       .WillOnce([&](auto, auto, int, DbCallback callback) {
         db_callback = std::move(callback);
-        return kTestDbQuryId;
+        return kTestDbQueryId;
       });
 
   base::RunLoop run_loop;
@@ -835,7 +839,7 @@ TEST_F(AutocompleteHistoryManagerTest,
       mock_callback.Get());
 
   ASSERT_FALSE(db_callback.is_null());
-  std::move(db_callback).Run(kTestDbQuryId, std::move(mocked_results));
+  std::move(db_callback).Run(kTestDbQueryId, std::move(mocked_results));
   run_loop.Run();
 }
 
@@ -854,7 +858,7 @@ TEST_F(AutocompleteHistoryManagerTest,
                                           test_field_.value(), _, _))
       .WillOnce([&](auto, auto, int, DbCallback callback) {
         db_callback = std::move(callback);
-        return kTestDbQuryId;
+        return kTestDbQueryId;
       });
 
   base::RunLoop run_loop;
@@ -867,7 +871,7 @@ TEST_F(AutocompleteHistoryManagerTest,
       mock_callback.Get());
 
   ASSERT_FALSE(db_callback.is_null());
-  std::move(db_callback).Run(kTestDbQuryId, std::move(mocked_results));
+  std::move(db_callback).Run(kTestDbQueryId, std::move(mocked_results));
   run_loop.Run();
 }
 
@@ -887,7 +891,7 @@ TEST_F(AutocompleteHistoryManagerTest,
                                           test_field_.value(), _, _))
       .WillOnce([&](auto, auto, int, DbCallback callback) {
         db_callback = std::move(callback);
-        return kTestDbQuryId;
+        return kTestDbQueryId;
       });
 
   // Simulate request for suggestions.
@@ -904,7 +908,7 @@ TEST_F(AutocompleteHistoryManagerTest,
       mock_callback.Get());
 
   ASSERT_FALSE(db_callback.is_null());
-  std::move(db_callback).Run(kTestDbQuryId, std::move(mocked_results));
+  std::move(db_callback).Run(kTestDbQueryId, std::move(mocked_results));
   run_loop.Run();
 }
 
@@ -981,10 +985,217 @@ TEST_F(AutocompleteHistoryManagerTest,
   autocomplete_manager_->OnSingleFieldSuggestionSelected(suggestion);
 }
 
+// Tests that migration is triggered when the Finch migration generation is
+// greater than the stored migration generation pref.
+TEST_F(AutocompleteHistoryManagerTest,
+       Migration_TriggersWhenGenerationIncreases) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      features::kAutofillLabelSensitiveAutocomplete,
+      {{"autocomplete_label_sensitive_migration_generation", "2"}});
+  prefs_->SetInteger(
+      prefs::kAutofillAutocompleteLabelSensitiveMigrationGeneration, 1);
+
+  EXPECT_CALL(*web_data_service_, MigrateDataFromLegacyTable);
+  AutocompleteHistoryManager manager(web_data_service_, prefs_.get());
+}
+
+// Tests that migration is not triggered when the stored migration generation
+// pref is already equal to or greater than the Finch migration generation.
+TEST_F(AutocompleteHistoryManagerTest,
+       Migration_DoesNotTriggerWhenGenerationMatchesOrLess) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      features::kAutofillLabelSensitiveAutocomplete,
+      {{"autocomplete_label_sensitive_migration_generation", "2"}});
+  prefs_->SetInteger(
+      prefs::kAutofillAutocompleteLabelSensitiveMigrationGeneration, 2);
+
+  EXPECT_CALL(*web_data_service_, MigrateDataFromLegacyTable).Times(0);
+  AutocompleteHistoryManager manager(web_data_service_, prefs_.get());
+}
+
+// Tests that migration is not triggered when the label-sensitive autocomplete
+// feature is disabled.
+TEST_F(AutocompleteHistoryManagerTest,
+       Migration_DoesNotTriggerWhenFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kAutofillLabelSensitiveAutocomplete);
+  prefs_->SetInteger(
+      prefs::kAutofillAutocompleteLabelSensitiveMigrationGeneration, 0);
+
+  EXPECT_CALL(*web_data_service_, MigrateDataFromLegacyTable).Times(0);
+  AutocompleteHistoryManager manager(web_data_service_, prefs_.get());
+}
+
+// Tests that the migration generation pref is updated upon successful
+// migration.
+TEST_F(AutocompleteHistoryManagerTest, Migration_PrefUpdatedOnSuccess) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      features::kAutofillLabelSensitiveAutocomplete,
+      {{"autocomplete_label_sensitive_migration_generation", "2"}});
+  prefs_->SetInteger(
+      prefs::kAutofillAutocompleteLabelSensitiveMigrationGeneration, 1);
+
+  EXPECT_CALL(*web_data_service_, MigrateDataFromLegacyTable)
+      .WillOnce(RunOnceCallback<0>(
+          kTestDbQueryId, std::make_unique<WDResult<bool>>(BOOL_RESULT, true)));
+  AutocompleteHistoryManager manager(web_data_service_, prefs_.get());
+
+  EXPECT_EQ(prefs_->GetInteger(
+                prefs::kAutofillAutocompleteLabelSensitiveMigrationGeneration),
+            2);
+}
+
+// Tests that the migration generation pref is not updated if migration fails.
+TEST_F(AutocompleteHistoryManagerTest, Migration_PrefNotUpdatedOnFailure) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      features::kAutofillLabelSensitiveAutocomplete,
+      {{"autocomplete_label_sensitive_migration_generation", "2"}});
+  prefs_->SetInteger(
+      prefs::kAutofillAutocompleteLabelSensitiveMigrationGeneration, 1);
+
+  EXPECT_CALL(*web_data_service_, MigrateDataFromLegacyTable)
+      .WillOnce(RunOnceCallback<0>(
+          kTestDbQueryId,
+          std::make_unique<WDResult<bool>>(BOOL_RESULT, false)));
+  AutocompleteHistoryManager manager(web_data_service_, prefs_.get());
+
+  EXPECT_EQ(prefs_->GetInteger(
+                prefs::kAutofillAutocompleteLabelSensitiveMigrationGeneration),
+            1);
+}
+
+// Tests that a null result from `MigrateDataFromLegacyTable` (e.g., on
+// database failure) does not crash or update the migration generation pref.
+TEST_F(AutocompleteHistoryManagerTest, Migration_NullResultDoesNotUpdatePref) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      features::kAutofillLabelSensitiveAutocomplete,
+      {{"autocomplete_label_sensitive_migration_generation", "2"}});
+  prefs_->SetInteger(
+      prefs::kAutofillAutocompleteLabelSensitiveMigrationGeneration, 1);
+
+  EXPECT_CALL(*web_data_service_, MigrateDataFromLegacyTable)
+      .WillOnce(RunOnceCallback<0>(kTestDbQueryId, nullptr));
+  AutocompleteHistoryManager manager(web_data_service_, prefs_.get());
+
+  EXPECT_EQ(prefs_->GetInteger(
+                prefs::kAutofillAutocompleteLabelSensitiveMigrationGeneration),
+            1);
+}
+
+// Tests that autocomplete table stats are queried and logged with a delay after
+// profile startup when kAutofillRecordAutocompleteTableStats is enabled.
+TEST_F(AutocompleteHistoryManagerTest, TableStats_QueriesAndLogsOnStartup) {
+  base::test::ScopedFeatureList feature_list{
+      features::kAutofillRecordAutocompleteTableStats};
+
+  AutocompleteTableStats stats{
+      .total_entries = 100,
+      .entries_with_label = 25,
+      .entries_reused = 40,
+  };
+  MockFunction<void()> check;
+  {
+    InSequence s;
+    EXPECT_CALL(check, Call);
+    EXPECT_CALL(*web_data_service_, GetAutocompleteTableStats)
+        .WillOnce([&](WebDataServiceRequestCallback cb) {
+          std::move(cb).Run(kTestDbQueryId,
+                            std::make_unique<WDResult<AutocompleteTableStats>>(
+                                AUTOCOMPLETE_TABLE_STATS, stats));
+          return kTestDbQueryId;
+        });
+  }
+
+  base::HistogramTester histogram_tester;
+  AutocompleteHistoryManager manager(web_data_service_, prefs_.get());
+
+  // The stats are not queried before the delay has passed.
+  task_environment_.FastForwardBy(
+      AutocompleteHistoryManager::kTableStatsRecordingDelay -
+      base::Milliseconds(1));
+  check.Call();
+  task_environment_.FastForwardBy(base::Milliseconds(1));
+
+  histogram_tester.ExpectUniqueSample(
+      "Autofill.Autocomplete.Table.EntriesCount", 100, 1);
+  histogram_tester.ExpectUniqueSample(
+      "Autofill.Autocomplete.Table.EntriesCount.NameOnly", 75, 1);
+  histogram_tester.ExpectUniqueSample(
+      "Autofill.Autocomplete.Table.EntriesCount.NameAndLabel", 25, 1);
+  histogram_tester.ExpectUniqueSample(
+      "Autofill.Autocomplete.Table.LabelSaturation", 25, 1);
+  histogram_tester.ExpectUniqueSample(
+      "Autofill.Autocomplete.Table.ReusedEntriesPercentage", 40, 1);
+}
+
+// Tests that no metrics are logged if GetAutocompleteTableStats returns a null
+// result (e.g., on database failure).
+TEST_F(AutocompleteHistoryManagerTest, TableStats_NullResultDoesNotLog) {
+  base::test::ScopedFeatureList feature_list{
+      features::kAutofillRecordAutocompleteTableStats};
+
+  EXPECT_CALL(*web_data_service_, GetAutocompleteTableStats)
+      .WillOnce([](WebDataServiceRequestCallback cb) {
+        std::move(cb).Run(kTestDbQueryId, nullptr);
+        return kTestDbQueryId;
+      });
+
+  base::HistogramTester histogram_tester;
+  AutocompleteHistoryManager manager(web_data_service_, prefs_.get());
+  task_environment_.FastForwardBy(
+      AutocompleteHistoryManager::kTableStatsRecordingDelay);
+
+  histogram_tester.ExpectTotalCount("Autofill.Autocomplete.Table.EntriesCount",
+                                    0);
+  histogram_tester.ExpectTotalCount(
+      "Autofill.Autocomplete.Table.EntriesCount.NameOnly", 0);
+  histogram_tester.ExpectTotalCount(
+      "Autofill.Autocomplete.Table.EntriesCount.NameAndLabel", 0);
+  histogram_tester.ExpectTotalCount(
+      "Autofill.Autocomplete.Table.LabelSaturation", 0);
+  histogram_tester.ExpectTotalCount(
+      "Autofill.Autocomplete.Table.ReusedEntriesPercentage", 0);
+}
+
+// Tests that table stats are not queried when
+// kAutofillRecordAutocompleteTableStats is disabled.
+TEST_F(AutocompleteHistoryManagerTest,
+       TableStats_NotQueriedWhenFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kAutofillRecordAutocompleteTableStats);
+
+  EXPECT_CALL(*web_data_service_, GetAutocompleteTableStats).Times(0);
+  AutocompleteHistoryManager manager(web_data_service_, prefs_.get());
+  task_environment_.FastForwardBy(
+      AutocompleteHistoryManager::kTableStatsRecordingDelay);
+}
+
+// Tests that table stats are not queried if the manager is destroyed before
+// the delay has passed.
+TEST_F(AutocompleteHistoryManagerTest,
+       TableStats_NotQueriedWhenDestroyedBeforeDelay) {
+  base::test::ScopedFeatureList feature_list{
+      features::kAutofillRecordAutocompleteTableStats};
+
+  EXPECT_CALL(*web_data_service_, GetAutocompleteTableStats).Times(0);
+  {
+    AutocompleteHistoryManager manager(web_data_service_, prefs_.get());
+  }
+  task_environment_.FastForwardBy(
+      AutocompleteHistoryManager::kTableStatsRecordingDelay);
+}
+
 TEST_F(AutocompleteHistoryManagerTest,
        SuggestionsReturned_InvokeHandler_TwoRequests_OneHandler_Cancels) {
-  int kTestDbQuryId_first = 100;
-  int kTestDbQuryId_second = 101;
+  int kTestDbQueryId_first = 100;
+  int kTestDbQueryId_second = 101;
 
   std::vector<AutocompleteEntry> expected_values_first = {
       GetAutocompleteEntry(test_field_.name(), u"SomePrefixOne")};
@@ -1007,13 +1218,13 @@ TEST_F(AutocompleteHistoryManagerTest,
         // Correctly move the move-only callback.
         db_callback_first = std::move(callback);
         // The function must return a handle.
-        return kTestDbQuryId_first;
+        return kTestDbQueryId_first;
       })
       .WillOnce([&](auto, auto, int, DbCallback callback) {
         // Correctly move the move-only callback.
         db_callback_second = std::move(callback);
         // The function must return a handle.
-        return kTestDbQuryId_second;
+        return kTestDbQueryId_second;
       });
 
   base::RunLoop run_loop;
@@ -1024,8 +1235,7 @@ TEST_F(AutocompleteHistoryManagerTest,
       /*trigger_autofill_field=*/nullptr, autofill_client_,
       mock_callback.Get());
 
-  EXPECT_CALL(*web_data_service_, CancelRequest(kTestDbQuryId_first))
-      .Times(1);
+  EXPECT_CALL(*web_data_service_, CancelRequest(kTestDbQueryId_first)).Times(1);
   EXPECT_CALL(mock_callback,
               Run(test_field_.global_id(), HasSingleSuggestionWithMainText(
                                                u"SomePrefixTwo")))
@@ -1037,7 +1247,7 @@ TEST_F(AutocompleteHistoryManagerTest,
 
   ASSERT_FALSE(db_callback_second.is_null());
   std::move(db_callback_second)
-      .Run(kTestDbQuryId_second, std::move(mocked_results_second));
+      .Run(kTestDbQueryId_second, std::move(mocked_results_second));
   run_loop.Run();
 }
 
@@ -1054,7 +1264,7 @@ TEST_F(AutocompleteHistoryManagerTest, SuggestionsReturned_CancelPendingQuery) {
                                           test_field_.value(), _, _))
       .WillOnce([&](auto, auto, int, DbCallback callback) {
         db_callback = std::move(callback);
-        return kTestDbQuryId;
+        return kTestDbQueryId;
       });
 
   base::RunLoop run_loop;
@@ -1067,11 +1277,11 @@ TEST_F(AutocompleteHistoryManagerTest, SuggestionsReturned_CancelPendingQuery) {
       mock_callback.Get());
 
   // Simulate cancelling the request.
-  EXPECT_CALL(*web_data_service_, CancelRequest(kTestDbQuryId));
+  EXPECT_CALL(*web_data_service_, CancelRequest(kTestDbQueryId));
   autocomplete_manager_->CancelPendingQuery();
 
   ASSERT_FALSE(db_callback.is_null());
-  std::move(db_callback).Run(kTestDbQuryId, std::move(mocked_results_one));
+  std::move(db_callback).Run(kTestDbQueryId, std::move(mocked_results_one));
   run_loop.Run();
 }
 
@@ -1096,7 +1306,7 @@ TEST_F(AutocompleteHistoryManagerTest, NoAutocompleteSuggestionsForTextarea) {
                                           test_field_.value(), _, _))
       .WillOnce([&](auto, auto, int, DbCallback callback) {
         db_callback = std::move(callback);
-        return kTestDbQuryId;
+        return kTestDbQueryId;
       });
 
   MockSuggestionsReturnedCallback mock_callback;
@@ -1108,7 +1318,7 @@ TEST_F(AutocompleteHistoryManagerTest, NoAutocompleteSuggestionsForTextarea) {
       mock_callback.Get());
 
   ASSERT_FALSE(db_callback.is_null());
-  std::move(db_callback).Run(kTestDbQuryId, std::move(mocked_results));
+  std::move(db_callback).Run(kTestDbQueryId, std::move(mocked_results));
 }
 
 TEST_F(AutocompleteHistoryManagerTest, DestructorCancelsRequests) {
@@ -1120,7 +1330,7 @@ TEST_F(AutocompleteHistoryManagerTest, DestructorCancelsRequests) {
                                           test_field_.value(), _, _))
       .WillOnce([&run_loop]() {
         run_loop.Quit();
-        return kTestDbQuryId;
+        return kTestDbQueryId;
       });
 
   // Simulate request for suggestions.
@@ -1131,7 +1341,7 @@ TEST_F(AutocompleteHistoryManagerTest, DestructorCancelsRequests) {
   run_loop.Run();
 
   // Expect a cancel call.
-  EXPECT_CALL(*web_data_service_, CancelRequest(kTestDbQuryId));
+  EXPECT_CALL(*web_data_service_, CancelRequest(kTestDbQueryId));
 
   autocomplete_manager_.reset();
 
@@ -1156,6 +1366,24 @@ TEST_F(AutocompleteHistoryManagerTest, EntriesCleanup_Success) {
                                           cleanup_result));
 
   EXPECT_EQ(version_info::GetMajorVersionNumberAsInt(),
+            prefs_->GetInteger(prefs::kAutocompleteLastVersionRetentionPolicy));
+}
+
+// Tests that a null result from `RemoveExpiredAutocompleteEntries` (e.g., on
+// database failure) does not crash or update the last cleaned major version
+// preference.
+TEST_F(AutocompleteHistoryManagerTest,
+       EntriesCleanup_NullResultDoesNotUpdatePref) {
+  prefs_->SetInteger(prefs::kAutocompleteLastVersionRetentionPolicy, -1);
+
+  EXPECT_CALL(*web_data_service_, RemoveExpiredAutocompleteEntries)
+      .WillOnce([](WebDataServiceRequestCallback cb) {
+        std::move(cb).Run(kTestDbQueryId, nullptr);
+        return kTestDbQueryId;
+      });
+  AutocompleteHistoryManager manager(web_data_service_, prefs_.get());
+
+  EXPECT_EQ(-1,
             prefs_->GetInteger(prefs::kAutocompleteLastVersionRetentionPolicy));
 }
 
@@ -1302,6 +1530,37 @@ TEST_F(AutocompleteHistoryManagerTest,
                                                     &form_structure);
 }
 
+// Tests that fields with ineligible HTML autocomplete attributes are not saved
+// in history even when the submitted form is not cached (i.e. `form` is null).
+TEST_F(AutocompleteHistoryManagerTest,
+       AutocompleteAttributeBasedFiltering_WithoutFormStructure) {
+  FormData form = test::GetFormData(
+      {.fields = {{.name = u"Name not matching CC regex",
+                   .value = u"000",
+                   .autocomplete_attribute = "cc-csc"},
+                  {.name = u"Name not matching CC regex",
+                   .value = u"111",
+                   .autocomplete_attribute = "cc-number"},
+                  {.name = u"Name not matching CC regex",
+                   .value = u"222",
+                   .autocomplete_attribute = "iban"},
+                  {.name = u"Name not matching CC regex",
+                   .value = u"333",
+                   .autocomplete_attribute = "promo-code"},
+                  {.name = u"Name not matching CC regex",
+                   .value = u"444",
+                   .autocomplete_attribute = "given-name"},
+                  {.name = u"Name not matching CC regex", .value = u"555"}}});
+
+  EXPECT_CALL(
+      *(web_data_service_.get()),
+      AddFormFields(ElementsAre(Property(&FormFieldData::value, u"444"),
+                                Property(&FormFieldData::value, u"555"))));
+
+  autocomplete_manager_->OnWillSubmitFormWithFields(form.fields(),
+                                                    /*form=*/nullptr);
+}
+
 // Tests that loyalty card fields are saved in autocomplete history if they
 // were entered manually (i.e., not autofilled).
 TEST_F(AutocompleteHistoryManagerTest, LoyaltyCardManualEntryIsSaved) {
@@ -1412,8 +1671,7 @@ class AutocompleteHistoryManagerAtMemoryTest
     // Enable personal context toggle.
     autofill_client_.GetPrefs()->registry()->RegisterIntegerPref(
         optimization_guide::prefs::kFindAndFillWithGeminiSettings,
-        std::to_underlying(optimization_guide::model_execution::prefs::
-                               ModelExecutionEnterprisePolicyValue::kAllow));
+        std::to_underlying(optimization_guide::EnterprisePolicyValue::kAllow));
     autofill_client_.GetPrefs()->SetBoolean(
         personal_context::prefs::kPersonalContextInAutofillSettingsToggleStatus,
         true);
@@ -1432,10 +1690,10 @@ class AutocompleteHistoryManagerAtMemoryTest
         .WillByDefault([&](auto, auto, int, DbCallback callback) {
           base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
               FROM_HERE,
-              base::BindOnce(std::move(callback), kTestDbQuryId,
+              base::BindOnce(std::move(callback), kTestDbQueryId,
                              GetMockedDbResults({GetAutocompleteEntry(
                                  test_field_.name(), u"Some Value")})));
-          return kTestDbQuryId;
+          return kTestDbQueryId;
         });
   }
 

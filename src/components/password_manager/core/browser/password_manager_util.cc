@@ -27,6 +27,7 @@
 #include "components/autofill/core/browser/logging/log_manager.h"
 #include "components/autofill/core/browser/suggestions/suggestion_type.h"
 #include "components/autofill/core/common/password_generation_util.h"
+#include "components/device_reauth/device_auth_availability_checker.h"
 #include "components/password_manager/core/browser/browser_save_password_progress_logger.h"
 #include "components/password_manager/core/browser/features/password_features.h"
 #include "components/password_manager/core/browser/password_bubble_experiment.h"
@@ -49,6 +50,11 @@
 #include "components/signin/public/identity_manager/identity_manager.h"
 #include "crypto/process_bound_string.h"
 #include "url/url_util.h"
+
+#if BUILDFLAG(IS_ANDROID)
+#include "base/android/device_info.h"
+#include "base/strings/string_number_conversions.h"
+#endif
 
 using autofill::password_generation::PasswordGenerationType;
 using password_manager::PasswordForm;
@@ -157,6 +163,73 @@ bool IsAbleToSavePasswords(password_manager::PasswordManagerClient* client) {
   return profile_store && IsAbleToSavePasswords(profile_store->GetError());
 }
 
+namespace {
+
+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+bool IsBlockingOnMobile(const password_manager::PasswordManagerClient* client) {
+  const password_manager::PasswordStoreInterface* account_store =
+      client->GetAccountPasswordStore();
+  if (!account_store ||
+      account_store->GetError() !=
+          password_manager::ActionableError::kTrustedVaultKeyNeeded ||
+      !base::FeatureList::IsEnabled(
+          password_manager::features::kPasswordSaveInContextErrorResolution)) {
+    return false;
+  }
+
+#if BUILDFLAG(IS_ANDROID)
+  int gms_version = 0;
+  return base::StringToInt(base::android::device_info::gms_version_code(),
+                           &gms_version) &&
+         gms_version >=
+             password_manager::features::
+                 kPasswordSaveInContextErrorResolutionMinGmsVersion.Get();
+#elif BUILDFLAG(IS_IOS)
+  return true;
+#else
+  NOTREACHED();
+#endif
+}
+#else   // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+bool IsBlockingOnDesktop(
+    const password_manager::PasswordManagerClient* client,
+    const password_manager::PasswordFormManagerForUI* form_manager) {
+  bool has_trusted_vault_error = false;
+  bool has_other_blocking_errors = false;
+  // It might be that the credential is updated in both stores. In this case
+  // `store_for_saving` will be the enum value with both bits set (the account
+  // and the profile store bits).
+  password_manager::PasswordForm::Store store_for_saving =
+      form_manager->GetPasswordStoreForSaving(
+          form_manager->GetPendingCredentials());
+  for (password_manager::PasswordForm::Store store_type :
+       {password_manager::PasswordForm::Store::kProfileStore,
+        password_manager::PasswordForm::Store::kAccountStore}) {
+    if ((store_for_saving & store_type) != store_type) {
+      continue;
+    }
+    const password_manager::PasswordStoreInterface* store =
+        (store_type == password_manager::PasswordForm::Store::kAccountStore)
+            ? client->GetAccountPasswordStore()
+            : client->GetProfilePasswordStore();
+    if (!store) {
+      continue;
+    }
+    password_manager::ActionableError error = store->GetError();
+    if (error == password_manager::ActionableError::kTrustedVaultKeyNeeded) {
+      has_trusted_vault_error = true;
+    } else if (!IsAbleToSavePasswords(error)) {
+      has_other_blocking_errors = true;
+    }
+  }
+  return has_trusted_vault_error && !has_other_blocking_errors &&
+         base::FeatureList::IsEnabled(
+             password_manager::features::kPasswordSaveInContextErrorResolution);
+}
+#endif  // BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+
+}  // namespace
+
 bool IsSavingBlockedByTrustedVaultError(
     const password_manager::PasswordManagerClient* client,
     const password_manager::PasswordFormManagerForUI* form_manager) {
@@ -175,43 +248,9 @@ bool IsSavingBlockedByTrustedVaultError(
   }
 
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
-  const password_manager::PasswordStoreInterface* account_store =
-      client->GetAccountPasswordStore();
-  return account_store &&
-         account_store->GetError() ==
-             password_manager::ActionableError::kTrustedVaultKeyNeeded &&
-         base::FeatureList::IsEnabled(
-             password_manager::features::kPasswordSaveInContextErrorResolution);
-#else  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
-  bool has_trusted_vault_error = false;
-  bool has_other_blocking_errors = false;
-  // It might be that the credential is updated in both stores. In this case
-  // `store_for_saving` will be the enum value with both bits set (the account
-  // and the profile store bits).
-  password_manager::PasswordForm::Store store_for_saving =
-      form_manager->GetPasswordStoreForSaving(
-          form_manager->GetPendingCredentials());
-  for (password_manager::PasswordForm::Store store_type :
-       {kProfileStore, kAccountStore}) {
-    if ((store_for_saving & store_type) != store_type) {
-      continue;
-    }
-    const password_manager::PasswordStoreInterface* store =
-        (store_type == kAccountStore) ? client->GetAccountPasswordStore()
-                                      : client->GetProfilePasswordStore();
-    if (!store) {
-      continue;
-    }
-    password_manager::ActionableError error = store->GetError();
-    if (error == password_manager::ActionableError::kTrustedVaultKeyNeeded) {
-      has_trusted_vault_error = true;
-    } else if (!IsAbleToSavePasswords(error)) {
-      has_other_blocking_errors = true;
-    }
-  }
-  return has_trusted_vault_error && !has_other_blocking_errors &&
-         base::FeatureList::IsEnabled(
-             password_manager::features::kPasswordSaveInContextErrorResolution);
+  return IsBlockingOnMobile(client);
+#else
+  return IsBlockingOnDesktop(client, form_manager);
 #endif
 }
 
@@ -518,13 +557,27 @@ bool ShouldShowBiometricAuthenticationBeforeFillingPromo(
   if (!client) {
     return false;
   }
-  std::unique_ptr<device_reauth::DeviceAuthenticator> device_authenticator =
-      client->GetDeviceAuthenticator();
-  if (!device_authenticator) {
+  if (!base::FeatureList::IsEnabled(
+          password_manager::features::kDeviceReauthRefactor)) {
+    std::unique_ptr<device_reauth::DeviceAuthenticator> device_authenticator =
+        client->GetDeviceAuthenticator();
+    if (!device_authenticator) {
+      return false;
+    }
+    if (!device_authenticator->CanAuthenticateWithBiometrics()) {
+      return false;
+    }
+    return !client->GetPrefs()->GetBoolean(
+        password_manager::prefs::kBiometricAuthenticationBeforeFilling);
+  }
+
+  std::unique_ptr<device_reauth::DeviceAuthAvailabilityChecker> checker =
+      client->GetDeviceAuthAvailabilityChecker();
+  if (!checker) {
     return false;
   }
 
-  if (!device_authenticator->CanAuthenticateWithBiometrics()) {
+  if (!checker->CanAuthenticateWithBiometrics()) {
     return false;
   }
   return !client->GetPrefs()->GetBoolean(

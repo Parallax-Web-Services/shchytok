@@ -7,15 +7,20 @@
 
 #include <ostream>
 
+#include "base/feature_list.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/notreached.h"
 #include "third_party/blink/renderer/platform/blob/blob_data.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+#include "third_party/blink/renderer/platform/loader/fetch/drained_data_pipe_client.h"
 #include "third_party/blink/renderer/platform/network/encoded_form_data.h"
 #include "third_party/blink/renderer/platform/platform_export.h"
 #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
 
 namespace blink {
+
+PLATFORM_EXPORT BASE_DECLARE_FEATURE(
+    kDeferBytesConsumerStateChangeInTwoPhaseRead);
 
 // BytesConsumer represents the "consumer" side of a data pipe. A user
 // can read data from it.
@@ -68,7 +73,8 @@ class PLATFORM_EXPORT BytesConsumer : public GarbageCollected<BytesConsumer> {
     // This function is not called when the state change is trigerred by
     // public methods called by a user. For example, when a user reads
     // data by |read| and the state changes from waiting to readable, this
-    // function will not be called.
+    // function will not be called. This function is also not called while a
+    // two-phase read is in progress.
     virtual void OnStateChange() = 0;
 
     // Each implementation should return a string that represents the
@@ -86,6 +92,7 @@ class PLATFORM_EXPORT BytesConsumer : public GarbageCollected<BytesConsumer> {
   // Returns Error when errored.
   // When not readable, the caller doesn't have to (and must not) call
   // EndRead, because the read session implicitly ends in that case.
+  // Another BeginRead must not be called while a two-phase read is active.
   //
   // `buffer` will become invalid when this object becomes unreachable,
   // even if EndRead is not called.
@@ -134,7 +141,15 @@ class PLATFORM_EXPORT BytesConsumer : public GarbageCollected<BytesConsumer> {
   // call GetPublicState() to check if draining closed the consumer.
   //
   // When this function returns an invalid handle, this function does nothing.
-  virtual mojo::ScopedDataPipeConsumerHandle DrainAsDataPipe() {
+  //
+  // `client` may be null. Otherwise `*client` is set to the object that the
+  // caller must tell what it does with the pipe contents, or to null when the
+  // consumer has no such object or no handle is returned.
+  virtual mojo::ScopedDataPipeConsumerHandle DrainAsDataPipe(
+      DrainedDataPipeClient** client) {
+    if (client) {
+      *client = nullptr;
+    }
     return mojo::ScopedDataPipeConsumerHandle();
   }
 

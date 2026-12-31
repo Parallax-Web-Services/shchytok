@@ -27,7 +27,6 @@
 #include "third_party/blink/renderer/core/html/parser/html_construction_site.h"
 
 #include <algorithm>
-#include <limits>
 
 #include "base/compiler_specific.h"
 #include "base/notreached.h"
@@ -86,7 +85,6 @@
 #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/scheduler/public/event_loop.h"
-#include "third_party/blink/renderer/platform/text/text_break_iterator.h"
 #include "third_party/blink/renderer/platform/wtf/casting.h"
 #include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
 #include "third_party/blink/renderer/platform/wtf/text/character_visitor.h"
@@ -99,7 +97,20 @@ void HTMLConstructionSite::SetAttributes(Element* element,
   if (!is_scripting_content_allowed_) {
     element->StripScriptingAttributes(token->Attributes());
   }
-  element->ParserSetAttributes(token->Attributes());
+  // If a synchronous custom element constructor already ran on `element`, it
+  // may have manipulated attributes, children, or tree connectivity, so
+  // ParserSetAttributes() is no longer safe. This only happens for customized
+  // built-in elements (is="...") in InsertHTMLHtmlStartTagBeforeHTML and
+  // InsertScriptElement, and can be removed if customized built-in elements are
+  // removed.
+  if (element->GetCustomElementState() == CustomElementState::kCustom ||
+      element->GetCustomElementState() == CustomElementState::kFailed) {
+    for (const auto& attribute : token->Attributes()) {
+      element->setAttribute(attribute.GetName(), attribute.Value());
+    }
+  } else {
+    element->ParserSetAttributes(token->Attributes());
+  }
   if (token->HasDuplicateAttribute()) {
     // UseCounter is not free, and only the first call matters. Only call to it
     // if necessary.
@@ -128,32 +139,6 @@ static bool HasImpliedEndTag(const HTMLStackItem* item) {
     default:
       return false;
   }
-}
-
-static bool ShouldUseLengthLimit(const ContainerNode& node) {
-  DCHECK(RuntimeEnabledFeatures::SplitLargeTextNodesEnabled());
-  if (auto* html_element = DynamicTo<HTMLElement>(&node)) {
-    return !html_element->HasTagName(html_names::kScriptTag) &&
-           !html_element->HasTagName(html_names::kStyleTag);
-  }
-  return !IsA<SVGScriptElement>(node);
-}
-
-static unsigned NextTextBreakPositionForContainer(
-    const ContainerNode& node,
-    unsigned current_position,
-    unsigned string_length,
-    std::optional<unsigned>& length_limit) {
-  DCHECK(RuntimeEnabledFeatures::SplitLargeTextNodesEnabled());
-  if (string_length < HTMLConstructionSite::kObsoleteTextNodeLengthLimit) {
-    return string_length;
-  }
-  if (!length_limit) {
-    length_limit = ShouldUseLengthLimit(node)
-                       ? HTMLConstructionSite::kObsoleteTextNodeLengthLimit
-                       : std::numeric_limits<unsigned>::max();
-  }
-  return std::min(current_position + *length_limit, string_length);
 }
 
 static inline WhitespaceMode RecomputeWhiteSpaceMode(
@@ -220,6 +205,9 @@ static String TryCanonicalizeString(const StringView& string,
 
 static inline void Insert(HTMLConstructionSite::InsertionLocation location,
                           Node* child) {
+  if (!location.IsValid()) {
+    return;
+  }
   // https://html.spec.whatwg.org/multipage/parsing.html#appropriate-place-for-inserting-a-node
   // 3. If the adjusted insertion location is inside a template element, let it
   // instead be inside the template element's template contents, after its last
@@ -227,7 +215,7 @@ static inline void Insert(HTMLConstructionSite::InsertionLocation location,
   if (auto* template_element =
           DynamicTo<HTMLTemplateElement>(*location.parent)) {
     auto* patch = template_element->GetPatch();
-    if (patch && !patch->is_buffered()) {
+    if (patch && !patch->IsExternal()) {
       patch->Apply(location);
     } else {
       location.parent = template_element->InsertionTarget();
@@ -250,15 +238,6 @@ static inline void Insert(HTMLConstructionSite::InsertionLocation location,
   }
 }
 
-static inline unsigned TextFitsInContainer(const ContainerNode& node,
-                                           unsigned length) {
-  DCHECK(RuntimeEnabledFeatures::SplitLargeTextNodesEnabled());
-  // Common case is all text fits in the default text limit. Only lookup length
-  // limit when necessary as it is costly.
-  return length < HTMLConstructionSite::kObsoleteTextNodeLengthLimit ||
-         !ShouldUseLengthLimit(node);
-}
-
 // See https://github.com/whatwg/html/pull/12709
 // Direct children of the Document or disconnected nodes cannot be removed.
 // This state can change during parser operations, e.g. by iframe pagehide
@@ -276,46 +255,6 @@ static inline bool RemoveChildIfValidForRemoval(ContainerNode* parent,
   return false;
 }
 
-// This is only needed for TextDocuments where we might have text nodes
-// approaching the default length limit (~64k) and we don't want to break a text
-// node in the middle of a combining character.
-static unsigned FindBreakIndexBetween(const StringBuilder& string,
-                                      unsigned current_position,
-                                      unsigned proposed_break_index) {
-  DCHECK_LT(current_position, proposed_break_index);
-  DCHECK_LE(proposed_break_index, string.length());
-  // The end of the string is always a valid break.
-  if (proposed_break_index == string.length()) {
-    return proposed_break_index;
-  }
-
-  // Latin-1 does not have breakable boundaries. If we ever moved to a different
-  // 8-bit encoding this could be wrong.
-  if (string.Is8Bit()) {
-    return proposed_break_index;
-  }
-
-  // We need at least two characters look-ahead to account for UTF-16
-  // surrogates, but can't search off the end of the buffer!
-  unsigned break_search_length =
-      std::min(proposed_break_index - current_position + 2,
-               string.length() - current_position);
-  CharacterBreakIterator it(
-      string.Span16().subspan(current_position, break_search_length));
-
-  if (it.IsBreak(proposed_break_index - current_position)) {
-    return proposed_break_index;
-  }
-
-  int adjusted_break_index_in_substring =
-      it.Preceding(proposed_break_index - current_position);
-  if (adjusted_break_index_in_substring > 0) {
-    return current_position + adjusted_break_index_in_substring;
-  }
-  // We failed to find a breakable point, let the caller figure out what to do.
-  return 0;
-}
-
 void HTMLConstructionSite::FlushPendingText() {
   if (pending_text_.IsEmpty()) {
     return;
@@ -329,82 +268,28 @@ void HTMLConstructionSite::FlushPendingText() {
 
   InsertionLocation location = AdjustInsertionLocation(
       {pending_text_.parent.Get(), pending_text_.next_child.Get()});
-
-  if (!RuntimeEnabledFeatures::SplitLargeTextNodesEnabled()) {
-    Text* child = Text::Create(
-        location.parent->GetDocument(),
-        TryCanonicalizeString(string, pending_text_.whitespace_mode));
-    Node* previous_child = location.next_child
-                               ? location.next_child->previousSibling()
-                               : location.parent->lastChild();
-    if (auto* previous_text = DynamicTo<Text>(previous_child)) {
-      previous_text->ParserAppendData(child->data());
-    } else {
-      Insert(location, child);
-    }
+  if (!location.IsValid()) {
     pending_text_.Discard();
     return;
   }
 
-  // Legacy behavior: split text nodes into smaller chunks. This contradicts the
-  // HTML5 spec, but was done for performance, see:
-  // https://bugs.webkit.org/show_bug.cgi?id=55898
-
-  // Lazily determine the line limit as it's non-trivial, and in the typical
-  // case not necessary. Note that this is faster than using a ternary operator
-  // to determine limit.
-  std::optional<unsigned> length_limit;
-
-  unsigned current_position = 0;
-  while (current_position < string.length()) {
-    unsigned proposed_break_index = NextTextBreakPositionForContainer(
-        *location.parent, current_position, string.length(), length_limit);
-    unsigned break_index =
-        FindBreakIndexBetween(string, current_position, proposed_break_index);
-    DCHECK_LE(break_index, string.length());
-    if (!break_index) {
-      // FindBreakIndexBetween returns 0 if it cannot find a breakpoint. In this
-      // case, just keep the entire string.
-      break_index = string.length();
-    }
-    unsigned substring_view_length = break_index - current_position;
-    StringView substring_view;
-    if (!current_position && substring_view_length >= string.length())
-        [[likely]] {
-      substring_view = string;
-    } else {
-      substring_view = string.SubstringView(current_position,
-                                            break_index - current_position);
-    }
-    String substring =
-        TryCanonicalizeString(substring_view, pending_text_.whitespace_mode);
-
-    DCHECK_GT(break_index, current_position);
-    DCHECK_EQ(break_index - current_position, substring.length());
-    Text* child =
-        Text::Create(location.parent->GetDocument(), std::move(substring));
-    Node* previous_child = location.next_child
-                               ? location.next_child->previousSibling()
-                               : location.parent->lastChild();
-    if (auto* previous_text = DynamicTo<Text>(previous_child)) {
-      if (TextFitsInContainer(*location.parent,
-                              previous_text->length() + child->length())) {
-        previous_text->ParserAppendData(child->data());
-      } else {
-        Insert(location, child);
-      }
-    } else {
-      Insert(location, child);
-    }
-    DCHECK_EQ(child->length(), break_index - current_position);
-    current_position = break_index;
+  Text* child = Text::Create(
+      location.parent->GetDocument(),
+      TryCanonicalizeString(string, pending_text_.whitespace_mode));
+  Node* previous_child = location.next_child
+                             ? location.next_child->previousSibling()
+                             : location.parent->lastChild();
+  if (auto* previous_text = DynamicTo<Text>(previous_child)) {
+    previous_text->ParserAppendData(child->data());
+  } else {
+    Insert(location, child);
   }
   pending_text_.Discard();
 }
 
-bool HTMLConstructionSite::ShouldInsertChild(ContainerNode* parent,
+bool HTMLConstructionSite::ShouldInsertChild(const InsertionLocation& location,
                                              Node* child) {
-  if (!parent->IsDocumentNode()) {
+  if (!location.parent->IsDocumentNode()) {
     if (auto* active_sanitizer = ActiveSanitizer(child)) {
       if (!active_sanitizer->Sanitize(child)) {
         return false;
@@ -433,13 +318,9 @@ Sanitizer::Action HTMLConstructionSite::SanitizeAndReturnAction(
 
 StreamingSanitizer* HTMLConstructionSite::ActiveSanitizer(
     Node* node_being_inserted) const {
-  if (!RuntimeEnabledFeatures::StreamingSanitizerEnabled()) {
-    return nullptr;
-  }
-
   auto* default_sanitizer = sanitizer_.Get();
 
-  if (!RuntimeEnabledFeatures::DeclarativeFragmentEnabled()) {
+  if (!RuntimeEnabledFeatures::DeclarativeFragmentEnabled() || IsEmpty()) {
     return default_sanitizer;
   }
 
@@ -481,12 +362,13 @@ void HTMLConstructionSite::Attach(InsertionLocation location,
   }
 
   DCHECK(location.parent);
-  if (!ShouldInsertChild(location.parent, child)) {
+  InsertionLocation adjusted_location = AdjustInsertionLocation(location);
+  if (!ShouldInsertChild(adjusted_location, child)) {
     return;
   }
 
   FlushPendingText();
-  Insert(AdjustInsertionLocation(location), child);
+  Insert(adjusted_location, child);
 
   if (auto* element_child = DynamicTo<Element>(child)) {
     element_child->BeginParsingChildren();
@@ -593,10 +475,18 @@ void HTMLConstructionSite::InsertHTMLHtmlStartTagBeforeHTML(
     AtomicHTMLToken* token) {
   DCHECK(document_);
   HTMLHtmlElement* element;
-  if (const auto* is_attribute = token->GetAttributeItem(html_names::kIsAttr)) {
+  const auto* is_attribute = token->GetAttributeItem(html_names::kIsAttr);
+  const auto* active_sanitizer = ActiveSanitizer();
+  bool sanitizer_allows_is_attribute =
+      is_attribute && (!active_sanitizer || active_sanitizer->AllowIsAttribute(
+                                                html_names::kHTMLTag));
+  if (is_attribute && sanitizer_allows_is_attribute) {
     element = To<HTMLHtmlElement>(document_->CreateElement(
         html_names::kHTMLTag, GetCreateElementFlags(), is_attribute->Value(),
         CustomElementRegistry::DefaultRegistry(*document_)));
+    if (!attachment_root_) {
+      return;
+    }
   } else {
     element = MakeGarbageCollected<HTMLHtmlElement>(*document_);
   }
@@ -874,36 +764,34 @@ HTMLConstructionSite::CurrentInsertionLocation() {
              : InsertionLocation{CurrentNode(), nullptr};
 }
 
+// Returns true if `item` is an open element that the sanitizer replaces with
+// its children, so that nodes parsed under it are hoisted to its parent. A
+// <template> has no light-tree children: its parsed content is dropped along
+// with it, matching Sanitizer::ReplaceWithChildren for already-parsed trees.
+static bool IsUnwrappedBySanitizer(StreamingSanitizer* sanitizer,
+                                   HTMLStackItem* item) {
+  return item && item->IsElementNode() && item->NextItemInStack() &&
+         !IsA<HTMLTemplateElement>(item->GetNode()) &&
+         sanitizer->CheckSanitizerAction(item->GetNode()) ==
+             Sanitizer::Action::kReplaceWithChildren;
+}
+
 HTMLConstructionSite::InsertionLocation
 HTMLConstructionSite::AdjustInsertionLocation(InsertionLocation location) {
-  if (!RuntimeEnabledFeatures::StreamingSanitizerEnabled()) {
-    return location;
-  }
   if (IsEmpty()) {
     return location;
   }
   if (auto* active_sanitizer = ActiveSanitizer()) {
-    // Find the first inclusive ancestor of location.parent that is not replaced
-    // with its children by the sanitizer.
-    // Using Find here as it might not be the topmost item due to foster
-    // parenting.
-    // TODO(nrosenthal): See if we can refactor this to be more efficient by
-    // doing this at the same time as foster parenting.
     for (HTMLStackItem* parent_item =
              open_elements_.Find(DynamicTo<Element>(location.parent));
-         parent_item &&
-         active_sanitizer->CheckSanitizerAction(location.parent) ==
-             Sanitizer::Action::kReplaceWithChildren;
+         IsUnwrappedBySanitizer(active_sanitizer, parent_item);
          parent_item = parent_item->NextItemInStack()) {
-      location.parent = parent_item->GetNode();
-    }
-
-    // This can happen if the reference node moved right before closing the
-    // stream, and the stream close has some side effects (e.g. <head>
-    // processing). In this case, ignore the reference node and append.
-    if (location.next_child &&
-        location.next_child->parentNode() != location.parent) {
-      location.next_child = nullptr;
+      if (parent_item->IsReplacedWithChildren()) {
+        location = {parent_item->ReplacedInsertionParent(),
+                    parent_item->ReplacedInsertionNextChild()};
+        break;
+      }
+      location.parent = parent_item->NextItemInStack()->GetNode();
     }
   }
 
@@ -1005,9 +893,7 @@ void HTMLConstructionSite::InsertHTMLTemplateElement(
       CreateElement(token, html_names::xhtmlNamespaceURI));
 
   AtomicString patch_target =
-      RuntimeEnabledFeatures::DocumentPatchingEnabled()
-          ? template_element->FastGetAttribute(html_names::kForAttr)
-          : g_null_atom;
+      template_element->FastGetAttribute(html_names::kForAttr);
 
   auto* active_sanitizer = ActiveSanitizer();
   if (active_sanitizer &&
@@ -1025,7 +911,9 @@ void HTMLConstructionSite::InsertHTMLTemplateElement(
   bool should_attach_template = true;
 
   if (!declarative_shadow_root_mode.IsNull() &&
-      IsA<Element>(open_elements_.TopStackItem()->GetNode())) {
+      IsA<Element>(open_elements_.TopStackItem()->GetNode()) &&
+      CheckSanitizerAction(open_elements_.TopStackItem()->GetNode()) !=
+          Sanitizer::Action::kReplaceWithChildren) {
     auto focus_delegation = template_element->FastHasAttribute(
                                 html_names::kShadowrootdelegatesfocusAttr)
                                 ? FocusDelegation::kDelegateFocus
@@ -1084,7 +972,6 @@ void HTMLConstructionSite::InsertHTMLTemplateElement(
 
   if (Patch* patch = Patch::Prepare(current_insertion_location.parent,
                                     patch_target, template_element)) {
-    CHECK(RuntimeEnabledFeatures::DocumentPatchingEnabled());
     UseCounter::Count(OwnerDocumentForCurrentNode(), WebFeature::kHTMLPatching);
     template_element->SetPatch(patch);
     if (RuntimeEnabledFeatures::DeclarativeFragmentEnabled()) {
@@ -1097,8 +984,7 @@ void HTMLConstructionSite::InsertHTMLTemplateElement(
       }
     }
 
-    if (!patch_target.empty() && !patch->is_buffered() &&
-        !patch->IsExternal()) {
+    if (!patch_target.empty() && !patch->IsExternal()) {
       return;
     }
 
@@ -1211,12 +1097,15 @@ void HTMLConstructionSite::InsertTextNode(const StringView& string,
   }
 
   location = AdjustInsertionLocation(location);
+  if (!location.IsValid()) {
+    return;
+  }
   if (auto* template_element =
           DynamicTo<HTMLTemplateElement>(*location.parent)) {
     // If the Document was detached in the middle of parsing, the template
     // element won't be able to initialize its contents.
     auto* patch = template_element->GetPatch();
-    if (patch && !patch->is_buffered()) {
+    if (patch && !patch->IsExternal()) {
       patch->Apply(location);
     } else {
       location.parent = template_element->InsertionTarget();
@@ -1250,11 +1139,11 @@ void HTMLConstructionSite::Reparent(HTMLStackItem* new_parent,
   if (RemoveChildIfValidForRemoval(parent_node, child_node)) {
     return;
   }
-  if (!ShouldInsertChild(parent_node, child_node)) {
+  InsertionLocation location = AdjustInsertionLocation({parent_node, nullptr});
+  if (!ShouldInsertChild(location, child_node)) {
     return;
   }
-  InsertionLocation location = AdjustInsertionLocation({parent_node, nullptr});
-  location.parent->ParserAppendChild(child_node);
+  Insert(location, child_node);
 }
 
 void HTMLConstructionSite::InsertAlreadyParsedChild(HTMLStackItem* new_parent,
@@ -1269,10 +1158,10 @@ void HTMLConstructionSite::InsertAlreadyParsedChild(HTMLStackItem* new_parent,
   if (RemoveChildIfValidForRemoval(parent_node, child_node)) {
     return;
   }
-  if (!ShouldInsertChild(parent_node, child_node)) {
+  InsertionLocation location = AdjustInsertionLocation({parent_node, nullptr});
+  if (!ShouldInsertChild(location, child_node)) {
     return;
   }
-  InsertionLocation location = AdjustInsertionLocation({parent_node, nullptr});
   Insert(location, child_node);
 }
 
@@ -1280,6 +1169,9 @@ void HTMLConstructionSite::TakeAllChildren(HTMLStackItem* new_parent,
                                            HTMLStackItem* old_parent) {
   InsertionLocation location =
       AdjustInsertionLocation({new_parent->GetNode(), nullptr});
+  if (!location.IsValid()) {
+    return;
+  }
   location.parent->ParserTakeAllChildrenFrom(
       *To<ContainerNode>(old_parent->GetNode()));
 }
@@ -1310,10 +1202,11 @@ Document& HTMLConstructionSite::OwnerDocumentForCurrentNode() {
   // be re-targeted to the .content() document of the template. This function is
   // used in those places. The spec needs to be updated to reflect this
   // behavior, and when that happens, a link to the spec should be placed here.
-  ContainerNode* parent = CurrentNode();
+  ContainerNode* parent =
+      AdjustInsertionLocation(CurrentInsertionLocation()).parent;
   while (auto* template_element = DynamicTo<HTMLTemplateElement>(parent)) {
     if (auto* patch = template_element->GetPatch()) {
-      if (!patch->is_buffered()) {
+      if (!patch->IsExternal()) {
         parent = patch->parent();
         continue;
       }
@@ -1389,9 +1282,21 @@ Element* HTMLConstructionSite::CreateElement(
   // Look up intended parent's custom element registry. Note that if the
   // intended parent is a template element, which means it will create a
   // document fragment, the custom element registry should be null.
-  if (open_elements_.StackDepth() > 1) {
-    if (auto* tmpl = DynamicTo<HTMLTemplateElement>(CurrentNode())) {
-      if (tmpl->GetPatch() && !tmpl->GetPatch()->is_buffered()) {
+  ContainerNode* intended_parent = CurrentNode();
+  if (active_sanitizer) {
+    for (HTMLStackItem* parent_item = CurrentStackItem();
+         IsUnwrappedBySanitizer(active_sanitizer, parent_item);
+         parent_item = parent_item->NextItemInStack()) {
+      if (parent_item->IsReplacedWithChildren()) {
+        intended_parent = parent_item->ReplacedInsertionParent();
+        break;
+      }
+      intended_parent = parent_item->NextItemInStack()->GetNode();
+    }
+  }
+  if (intended_parent != open_elements_.RootNode()) {
+    if (auto* tmpl = DynamicTo<HTMLTemplateElement>(intended_parent)) {
+      if (tmpl->GetPatch() && !tmpl->GetPatch()->IsExternal()) {
         // Keep custom_element_registry_
       } else if (tmpl->IsShadowRootModeTemplate()) {
         // For declarative shadow root templates, the insertion target is the
@@ -1416,7 +1321,11 @@ Element* HTMLConstructionSite::CreateElement(
       // the cached custom_element_registry_: during fragment parsing, when
       // scoped registries are in use, or when a script has moved the current
       // node to a different document mid-parse (stale cached registry).
-      registry = CurrentElement()->customElementRegistry();
+      if (auto* element = DynamicTo<Element>(intended_parent)) {
+        registry = element->customElementRegistry();
+      } else if (auto* shadow = DynamicTo<ShadowRoot>(intended_parent)) {
+        registry = shadow->customElementRegistry();
+      }
     }
   }
   // If the token has the "customelementregistry" content attribute, override
@@ -1666,6 +1575,11 @@ void HTMLConstructionSite::FindFosterSite(InsertionLocation& location) {
   }
 
   // 2.5
+  if (last_table->IsReplacedWithChildren()) {
+    location.parent = last_table->ReplacedInsertionParent();
+    location.next_child = last_table->ReplacedInsertionNextChild();
+    return;
+  }
   if (ContainerNode* parent = last_table->GetElement()->parentNode()) {
     location.parent = parent;
     if (!IsA<HTMLTemplateElement>(parent)) {
@@ -1688,11 +1602,20 @@ void HTMLConstructionSite::FosterParent(Node* node) {
   InsertionLocation location;
   FindFosterSite(location);
   DCHECK(location.parent);
-  if (!ShouldInsertChild(location.parent, node)) {
+  InsertionLocation adjusted_location = AdjustInsertionLocation(location);
+  if (!ShouldInsertChild(adjusted_location, node)) {
+    if (auto* element = DynamicTo<Element>(node)) {
+      if (HTMLStackItem* item = open_elements_.Find(element);
+          item && CheckSanitizerAction(element) ==
+                      Sanitizer::Action::kReplaceWithChildren) {
+        item->SetReplacedInsertionLocation(adjusted_location.parent,
+                                           adjusted_location.next_child);
+      }
+    }
     return;
   }
   FlushPendingText();
-  Insert(AdjustInsertionLocation(location), node);
+  Insert(adjusted_location, node);
   if (auto* element_child = DynamicTo<Element>(node)) {
     element_child->BeginParsingChildren();
   }
@@ -1705,11 +1628,12 @@ void HTMLConstructionSite::FosterParentAlreadyParsedChild(Node* child) {
   if (RemoveChildIfValidForRemoval(location.parent, child)) {
     return;
   }
-  if (!ShouldInsertChild(location.parent, child)) {
+  InsertionLocation adjusted_location = AdjustInsertionLocation(location);
+  if (!ShouldInsertChild(adjusted_location, child)) {
     return;
   }
   FlushPendingText();
-  Insert(AdjustInsertionLocation(location), child);
+  Insert(adjusted_location, child);
 }
 
 void HTMLConstructionSite::PendingText::Trace(Visitor* visitor) const {

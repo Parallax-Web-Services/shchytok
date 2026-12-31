@@ -5,15 +5,20 @@
 #include "net/dns/dns_task_results_manager.h"
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <memory>
-#include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
+#include "base/containers/flat_set.h"
+#include "base/containers/map_util.h"
 #include "base/memory/raw_ptr.h"
 #include "base/metrics/field_trial_params.h"
+#include "base/metrics/histogram_functions.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
@@ -167,13 +172,12 @@ void DnsTaskResultsManager::ProcessDnsTransactionResults(
     }
   }
 
-  // Track whether new aliases are added.
-  bool aliases_updated = false;
+  std::vector<std::string_view> new_aliases;
 
   for (const auto& result : results) {
-    const bool updated_domain_name =
-        aliases_.insert(result->domain_name()).second;
-    aliases_updated |= updated_domain_name;
+    if (!aliases_.contains(result->domain_name())) {
+      new_aliases.emplace_back(result->domain_name());
+    }
 
     switch (result->type()) {
       case HostResolverInternalResult::Type::kData: {
@@ -197,6 +201,8 @@ void DnsTaskResultsManager::ProcessDnsTransactionResults(
       }
       case HostResolverInternalResult::Type::kMetadata: {
         CHECK_EQ(query_type, DnsQueryType::HTTPS);
+        RecordAddressHintsMetrics(result->AsMetadata().address_hints(),
+                                  /*is_terminal_transaction=*/false);
         for (auto [priority, metadata] : result->AsMetadata().metadatas()) {
           // Associate the metadata with the target name instead of the domain
           // name since the metadata is for the target name.
@@ -240,9 +246,9 @@ void DnsTaskResultsManager::ProcessDnsTransactionResults(
         break;
       }
       case net::HostResolverInternalResult::Type::kAlias: {
-        const bool updated_alias =
-            aliases_.insert(result->AsAlias().alias_target()).second;
-        aliases_updated |= updated_alias;
+        if (!aliases_.contains(result->AsAlias().alias_target())) {
+          new_aliases.emplace_back(result->AsAlias().alias_target());
+        }
 
         break;
       }
@@ -266,9 +272,19 @@ void DnsTaskResultsManager::ProcessDnsTransactionResults(
     }
   }
 
-  // Only fix up aliases if new ones were added.
-  if (aliases_updated) {
-    aliases_ = dns_alias_utility::FixUpDnsAliases(aliases_);
+  // Only fix up and insert aliases if new ones were added.
+  if (!new_aliases.empty()) {
+    base::flat_set<std::string> fixed_up_aliases =
+        dns_alias_utility::FixUpDnsAliases(
+            base::flat_set<std::string_view>(std::move(new_aliases)));
+    if (aliases_.empty()) {
+      aliases_ = std::move(fixed_up_aliases);
+    } else if (!fixed_up_aliases.empty()) {
+      std::vector<std::string> extracted_aliases =
+          std::move(fixed_up_aliases).extract();
+      aliases_.insert(std::make_move_iterator(extracted_aliases.begin()),
+                      std::make_move_iterator(extracted_aliases.end()));
+    }
   }
 
   should_update_endpoints |= (has_new_ipv4_hints && Ipv4HintsUsable()) ||
@@ -331,7 +347,7 @@ const std::vector<ServiceEndpoint>& DnsTaskResultsManager::GetCurrentEndpoints()
   return current_endpoints_;
 }
 
-const std::set<std::string>& DnsTaskResultsManager::GetAliases() const {
+const base::flat_set<std::string>& DnsTaskResultsManager::GetAliases() const {
   return aliases_;
 }
 
@@ -342,12 +358,8 @@ bool DnsTaskResultsManager::IsMetadataReady() const {
 DnsTaskResultsManager::PerDomainResult&
 DnsTaskResultsManager::GetOrCreatePerDomainResult(
     const std::string& domain_name) {
-  auto it = per_domain_results_.find(domain_name);
-  if (it == per_domain_results_.end()) {
-    it = per_domain_results_.try_emplace(it, domain_name,
-                                         std::make_unique<PerDomainResult>());
-  }
-  return *it->second;
+  return *base::GetOrCreate(per_domain_results_, domain_name,
+                            [] { return std::make_unique<PerDomainResult>(); });
 }
 
 void DnsTaskResultsManager::OnAaaaResolutionTimedout() {
@@ -365,7 +377,13 @@ void DnsTaskResultsManager::OnAaaaResolutionTimedout() {
 }
 
 void DnsTaskResultsManager::UpdateEndpoints() {
-  std::vector<ServiceEndpoint> new_endpoints;
+  // Tracks whether each endpoint's per-family addresses came from hints.
+  struct EndpointAndProvenance {
+    ServiceEndpoint endpoint;
+    bool ipv4_from_hints = false;
+    bool ipv6_from_hints = false;
+  };
+  std::vector<EndpointAndProvenance> new_endpoints;
 
   const bool ipv4_hints_usable = Ipv4HintsUsable();
   const bool ipv6_hints_usable = Ipv6HintsUsable();
@@ -373,56 +391,67 @@ void DnsTaskResultsManager::UpdateEndpoints() {
   for (const auto& [domain_name, per_domain_result] : per_domain_results_) {
     // Hint endpoints are used only until the corresponding address family's
     // response arrives.
+    const bool ipv4_from_hints =
+        ipv4_hints_usable && per_domain_result->ipv4_endpoints.empty() &&
+        !per_domain_result->ipv4_hint_endpoints.empty();
     const std::vector<IPEndPoint>& ipv4_endpoints =
-        (ipv4_hints_usable && per_domain_result->ipv4_endpoints.empty())
-            ? per_domain_result->ipv4_hint_endpoints
-            : per_domain_result->ipv4_endpoints;
+        ipv4_from_hints ? per_domain_result->ipv4_hint_endpoints
+                        : per_domain_result->ipv4_endpoints;
+    const bool ipv6_from_hints =
+        ipv6_hints_usable && per_domain_result->ipv6_endpoints.empty() &&
+        !per_domain_result->ipv6_hint_endpoints.empty();
     const std::vector<IPEndPoint>& ipv6_endpoints =
-        (ipv6_hints_usable && per_domain_result->ipv6_endpoints.empty())
-            ? per_domain_result->ipv6_hint_endpoints
-            : per_domain_result->ipv6_endpoints;
+        ipv6_from_hints ? per_domain_result->ipv6_hint_endpoints
+                        : per_domain_result->ipv6_endpoints;
 
     if (ipv4_endpoints.empty() && ipv6_endpoints.empty()) {
       continue;
     }
 
-    if (per_domain_result->metadatas.empty()) {
+    for (const auto& [priority, metadata] : per_domain_result->metadatas) {
       ServiceEndpoint endpoint;
       endpoint.ipv4_endpoints = ipv4_endpoints;
       endpoint.ipv6_endpoints = ipv6_endpoints;
-      new_endpoints.emplace_back(std::move(endpoint));
-    } else {
-      for (const auto& [priority, metadata] : per_domain_result->metadatas) {
-        ServiceEndpoint endpoint;
-        endpoint.ipv4_endpoints = ipv4_endpoints;
-        endpoint.ipv6_endpoints = ipv6_endpoints;
-        // TODO(crbug.com/41493696): Just adding per-domain metadata does not
-        // work properly when the target name of HTTPS is an alias, e.g:
-        //   example.com.     60 IN CNAME svc.example.com.
-        //   svc.example.com. 60 IN AAAA  2001:db8::1
-        //   svc.example.com. 60 IN HTTPS 1 example.com alpn="h2"
-        // In this case, svc.example.com should have metadata with alpn="h2" but
-        // the current logic doesn't do that. To handle it correctly we need to
-        // go though an alias tree for the domain name.
-        endpoint.metadata = metadata;
-        new_endpoints.emplace_back(std::move(endpoint));
-      }
+      // TODO(crbug.com/41493696): Just adding per-domain metadata does not
+      // work properly when the target name of HTTPS is an alias, e.g:
+      //   example.com.     60 IN CNAME svc.example.com.
+      //   svc.example.com. 60 IN AAAA  2001:db8::1
+      //   svc.example.com. 60 IN HTTPS 1 example.com alpn="h2"
+      // In this case, svc.example.com should have metadata with alpn="h2" but
+      // the current logic doesn't do that. To handle it correctly we need to
+      // go though an alias tree for the domain name.
+      endpoint.metadata = metadata;
+      new_endpoints.push_back(
+          {std::move(endpoint), ipv4_from_hints, ipv6_from_hints});
+    }
+
+    // Append non-SVCB endpoints for fallback. Ignore hint endpoints since they
+    // are part of SVCB/HTTPS records.
+    // See https://datatracker.ietf.org/doc/html/rfc9460#section-3-8 and
+    // HostCache::Entry::ConvertToServiceEndpoints().
+    if (!per_domain_result->ipv4_endpoints.empty() ||
+        !per_domain_result->ipv6_endpoints.empty()) {
+      ServiceEndpoint non_alternative_endpoint;
+      non_alternative_endpoint.ipv4_endpoints =
+          per_domain_result->ipv4_endpoints;
+      non_alternative_endpoint.ipv6_endpoints =
+          per_domain_result->ipv6_endpoints;
+      new_endpoints.push_back({std::move(non_alternative_endpoint),
+                               /*ipv4_from_hints=*/false,
+                               /*ipv6_from_hints=*/false});
     }
   }
 
-  // TODO(crbug.com/41493696): Determine how to handle non-SVCB connection
-  // fallback. See https://datatracker.ietf.org/doc/html/rfc9460#section-3-8
-  // HostCache::Entry::GetEndpoints() appends a final non-alternative endpoint
-  // at the end to ensure that the connection layer can fall back to non-SVCB
-  // connection. For ServiceEndpoint request API, the current plan is to handle
-  // non-SVCB connection fallback in the connection layer. The approach might
-  // not work when Chrome tries to support HTTPS follow-up queries and aliases.
-
-  // Stable sort preserves metadata priorities.
-  std::stable_sort(new_endpoints.begin(), new_endpoints.end(),
-                   CompareServiceEndpoint);
+  // Stable sort preserves metadata priorities and places endpoints with
+  // metadata before non-SVCB fallback endpoints.
+  std::ranges::stable_sort(new_endpoints, CompareServiceEndpoint,
+                           &EndpointAndProvenance::endpoint);
   const bool had_endpoints = !current_endpoints_.empty();
-  current_endpoints_ = std::move(new_endpoints);
+  current_endpoints_.clear();
+  current_endpoints_.reserve(new_endpoints.size());
+  for (EndpointAndProvenance& entry : new_endpoints) {
+    current_endpoints_.push_back(std::move(entry.endpoint));
+  }
 
   if (current_endpoints_.empty() && !had_endpoints) {
     return;
@@ -432,8 +461,15 @@ void DnsTaskResultsManager::UpdateEndpoints() {
                     [&] {
                       base::DictValue dict;
                       base::ListValue endpoints;
-                      for (const auto& endpoint : current_endpoints_) {
-                        endpoints.Append(endpoint.ToValue());
+                      for (size_t i = 0; i < current_endpoints_.size(); ++i) {
+                        base::DictValue value = current_endpoints_[i].ToValue();
+                        if (new_endpoints[i].ipv4_from_hints) {
+                          value.Set("ipv4_endpoints_from_hints", true);
+                        }
+                        if (new_endpoints[i].ipv6_from_hints) {
+                          value.Set("ipv6_endpoints_from_hints", true);
+                        }
+                        endpoints.Append(std::move(value));
                       }
                       dict.Set("endpoints", std::move(endpoints));
                       return dict;
@@ -478,6 +514,54 @@ bool DnsTaskResultsManager::HasIpv4Addresses() const {
         return !pair.second->ipv4_endpoints.empty() ||
                (ipv4_hints_usable && !pair.second->ipv4_hint_endpoints.empty());
       });
+}
+
+void DnsTaskResultsManager::RecordAddressHintsMetrics(
+    const HostResolverInternalMetadataResult::AddressHintsMap& address_hints,
+    bool is_terminal_transaction) {
+  bool has_ipv4_hints = false;
+  bool has_ipv6_hints = false;
+  for (const auto& [target_name, hints] : address_hints) {
+    has_ipv4_hints |= !hints.ipv4_hints.empty();
+    has_ipv6_hints |= !hints.ipv6_hints.empty();
+  }
+
+  HttpsRecordAddressHintsPresence presence;
+  if (has_ipv4_hints && has_ipv6_hints) {
+    presence = HttpsRecordAddressHintsPresence::kBoth;
+  } else if (has_ipv4_hints) {
+    presence = HttpsRecordAddressHintsPresence::kIPv4Only;
+  } else if (has_ipv6_hints) {
+    presence = HttpsRecordAddressHintsPresence::kIPv6Only;
+  } else {
+    presence = HttpsRecordAddressHintsPresence::kNoHints;
+  }
+  base::UmaHistogramEnumeration("Net.DNS.HttpsRecordAddressHints.Presence",
+                                presence);
+
+  if (has_ipv4_hints || has_ipv6_hints) {
+    const bool query_outstanding =
+        !is_terminal_transaction && ((has_ipv4_hints && Ipv4HintsUsable()) ||
+                                     (has_ipv6_hints && Ipv6HintsUsable()));
+    base::UmaHistogramBoolean(
+        "Net.DNS.HttpsRecordAddressHints.AddressQueryOutstanding",
+        query_outstanding);
+  }
+}
+
+void DnsTaskResultsManager::ProcessDnsTaskComplete(
+    const HostResolverDnsTask::Results& results) {
+  MaybeStopResolutionDelayTimer();
+
+  if (!is_metadata_ready_) {
+    for (const auto& result : results) {
+      if (result->type() == HostResolverInternalResult::Type::kMetadata) {
+        RecordAddressHintsMetrics(result->AsMetadata().address_hints(),
+                                  /*is_terminal_transaction=*/true);
+        break;
+      }
+    }
+  }
 }
 
 void DnsTaskResultsManager::RecordResolutionDelayResult(bool timedout) {

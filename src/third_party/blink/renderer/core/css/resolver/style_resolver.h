@@ -123,7 +123,7 @@ class CORE_EXPORT StyleResolver final : public GarbageCollected<StyleResolver> {
   //
   // If ignore_author_style is false, only the input print job settings will be
   // honored (to get default size and margins, and nothing else).
-  const ComputedStyle* StyleForPage(uint32_t page_index,
+  const ComputedStyle& StyleForPage(uint32_t page_index,
                                     const AtomicString& page_name,
                                     float page_fitting_scale = 1.0,
                                     bool ignore_author_style = false);
@@ -146,7 +146,7 @@ class CORE_EXPORT StyleResolver final : public GarbageCollected<StyleResolver> {
   // Returns `ComputedStyle` for rendering initial letter text.
   // `initial_letter_box_style` should have non-normal `initial-letter`
   // property.
-  const ComputedStyle* StyleForInitialLetterText(
+  const ComputedStyle& StyleForInitialLetterText(
       const ComputedStyle& initial_letter_box_style,
       const ComputedStyle& paragraph_style);
 
@@ -158,7 +158,7 @@ class CORE_EXPORT StyleResolver final : public GarbageCollected<StyleResolver> {
   ComputedStyleBuilder CreateAnonymousStyleBuilderWithDisplay(
       const ComputedStyle& parent_style,
       EDisplay);
-  const ComputedStyle* CreateAnonymousStyleWithDisplay(
+  const ComputedStyle& CreateAnonymousStyleWithDisplay(
       const ComputedStyle& parent_style,
       EDisplay display);
 
@@ -225,12 +225,14 @@ class CORE_EXPORT StyleResolver final : public GarbageCollected<StyleResolver> {
 
   // Return a computed value for the passed-in property:value pair in the
   // context of the current ComputedStyle of the 'element'.
-  // Returns nullptr for custom property values that are IACVT.
+  // Returns nullptr if 'element' has no ComputedStyle or for custom property
+  // values that are IACVT.
   static const CSSValue* ComputeValue(Element*,
                                       const CSSPropertyName&,
                                       const CSSValue&,
                                       CSSToLengthConversionData::Flags&,
-                                      bool& has_random);
+                                      bool& has_random,
+                                      bool& has_attr);
   static const CSSValue* ComputeValue(Element*,
                                       const CSSPropertyName&,
                                       const CSSValue&,
@@ -297,8 +299,6 @@ class CORE_EXPORT StyleResolver final : public GarbageCollected<StyleResolver> {
     return computed_style_bytes_used_;
   }
 
-  void ApplyTriggerData(StyleResolverState& state);
-
   void Trace(Visitor*) const;
 
  private:
@@ -325,8 +325,6 @@ class CORE_EXPORT StyleResolver final : public GarbageCollected<StyleResolver> {
   void ApplyInterpolations(StyleResolverState& state,
                            StyleCascade& cascade,
                            ActiveInterpolationsMap& interpolations);
-
-  void AddMatchedRulesToTracker(const ElementRuleCollector&);
 
   void CollectPseudoRulesForElement(const Element&,
                                     ElementRuleCollector&,
@@ -392,6 +390,14 @@ class CORE_EXPORT StyleResolver final : public GarbageCollected<StyleResolver> {
 
   void ExpandInheritedVisitedProperties(StyleResolverState& state);
 
+  void PropagateStyleBuilderFlags(const StyleResolverState& state);
+
+  // Inspect the difference of properties supported for precomputing :hover
+  // styles and return true if the compositor can update the differences.
+  // Otherwise, return false.
+  bool ValidPrecomputedHoverDiff(const ComputedStyleBuilder& builder,
+                                 const ComputedStyle& style);
+
   enum UASheetCacheKeyIndex {
     kHTMLUASheet,
     kSVGUASheet,
@@ -413,7 +419,7 @@ class CORE_EXPORT StyleResolver final : public GarbageCollected<StyleResolver> {
   MatchedPropertiesCache matched_properties_cache_;
 
   static void SetZoomedInitialLineWidths(float zoom, ComputedStyleBuilder&);
-  const ComputedStyle* CreateInitialStyle() const;
+  const ComputedStyle& CreateInitialStyle() const;
 
   // This member is on a hot-path for creating ComputedStyle objects.
   mutable Member<const ComputedStyle> initial_style_;

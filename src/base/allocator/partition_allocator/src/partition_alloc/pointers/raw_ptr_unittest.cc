@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -278,6 +279,19 @@ using CountingRawPtrUnprotectedInRelease =
 // the presence of `kIsUnprotectedInRelease`.
 static_assert(std::is_same_v<CountingRawPtrUnprotectedInRelease<int>::Impl,
                              RawPtrCountingImpl>);
+
+template <typename T>
+using CountingRawPtrUnprotectedInReleaseForPerformance =
+    raw_ptr<T,
+            base::RawPtrTraits::kUseCountingImplForTest |
+                base::RawPtrTraits::kAllowPtrArithmetic |
+                base::RawPtrTraits::kIsUnprotectedInReleaseForPerformance>;
+
+// Ensure that the `kUseCountingImplForTest` flag selects the test impl even in
+// the presence of `kIsUnprotectedInReleaseForPerformance`.
+static_assert(
+    std::is_same_v<CountingRawPtrUnprotectedInReleaseForPerformance<int>::Impl,
+                   RawPtrCountingImpl>);
 
 struct MyStruct {
   int x;
@@ -1098,13 +1112,15 @@ TEST_F(RawPtrTest, PlusOperator) {
 }
 
 TEST_F(RawPtrTest, MinusOperator) {
-  int foo[] = {42, 43, 44, 45};
-  CountingRawPtr<int> ptr = PA_UNSAFE_TODO(&foo[4]);
-  for (int i = 1; i <= 4; ++i) {
-    ASSERT_EQ(PA_UNSAFE_TODO(*(ptr - i)), 46 - i);
+  auto foo = std::to_array<int>({42, 43, 44, 45});
+  CountingRawPtr<int> end_ptr = base::to_address(foo.end());
+  for (int i = 1; i <= foo.size(); ++i) {
+    ASSERT_EQ(foo[foo.size() - i], 46 - i);
+    // SAFETY: we've verified the address is in bounds above.
+    ASSERT_EQ(PA_UNSAFE_BUFFERS(*(end_ptr - i)), 46 - i);
   }
   EXPECT_THAT((CountingRawPtrExpectations{
-                  .get_for_dereference_cnt = 4,
+                  .get_for_dereference_cnt = foo.size(),
                   .get_for_extraction_cnt = 0,
                   .get_for_comparison_cnt = 0,
               }),
@@ -1140,11 +1156,11 @@ TEST_F(RawPtrTest, MinusDeltaOperator) {
 }
 
 TEST_F(RawPtrTest, AdvanceString) {
-  const char kChars[] = "Hello";
-  std::string str = kChars;
+  std::string str = "Hello";
   CountingRawPtr<const char> ptr = str.c_str();
-  for (size_t i = 0; i < str.size(); ++i, PA_UNSAFE_TODO(++ptr)) {
-    ASSERT_EQ(*ptr, PA_UNSAFE_TODO(kChars[i]));
+  // SAFETY: `ptr` is incremented only up to `str.size()` times.
+  for (size_t i = 0; i < str.size(); ++i, PA_UNSAFE_BUFFERS(++ptr)) {
+    ASSERT_EQ(*ptr, str[i]);
   }
   EXPECT_THAT((CountingRawPtrExpectations{
                   .get_for_dereference_cnt = 5,
@@ -1699,10 +1715,12 @@ TEST_F(BackupRefPtrTest, Basic) {
   EXPECT_EQ(*raw_ptr1, *wrapped_ptr1);
 
   allocator_.root()->Free(raw_ptr1);
-#if DCHECK_IS_ON() || PA_BUILDFLAG(ENABLE_BACKUP_REF_PTR_SLOW_CHECKS)
+#if PA_BUILDFLAG(EXPENSIVE_DCHECKS_ARE_ON) || \
+    PA_BUILDFLAG(ENABLE_BACKUP_REF_PTR_SLOW_CHECKS)
   // In debug builds, the use-after-free should be caught immediately.
   EXPECT_DEATH_IF_SUPPORTED(g_volatile_int_to_ignore = *wrapped_ptr1, "");
-#else   // DCHECK_IS_ON() || PA_BUILDFLAG(ENABLE_BACKUP_REF_PTR_SLOW_CHECKS)
+#else   // PA_BUILDFLAG(EXPENSIVE_DCHECKS_ARE_ON) ||
+        // PA_BUILDFLAG(ENABLE_BACKUP_REF_PTR_SLOW_CHECKS)
   // The allocation should be poisoned since there's a raw_ptr alive.
   EXPECT_NE(*wrapped_ptr1, 42);
 
@@ -1718,7 +1736,8 @@ TEST_F(BackupRefPtrTest, Basic) {
   EXPECT_EQ(partition_alloc::UntagPtr(raw_ptr1),
             partition_alloc::UntagPtr(raw_ptr3));
   allocator_.root()->Free(raw_ptr3);
-#endif  // DCHECK_IS_ON() || PA_BUILDFLAG(ENABLE_BACKUP_REF_PTR_SLOW_CHECKS)
+#endif  // PA_BUILDFLAG(EXPENSIVE_DCHECKS_ARE_ON) ||
+        // PA_BUILDFLAG(ENABLE_BACKUP_REF_PTR_SLOW_CHECKS)
 }
 
 TEST_F(BackupRefPtrTest, ZeroSized) {

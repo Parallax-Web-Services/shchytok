@@ -81,7 +81,7 @@ class EvictionCandidate {
 
 constexpr base::MemoryConsumerTraits kInMemoryTraits(
     base::MemoryConsumerTraits::EstimatedMemoryUsage::kMedium,
-    base::MemoryConsumerTraits::ReleaseMemoryCost::kRequiresTraversal,
+    base::MemoryConsumerTraits::ReleaseMemoryDataAccess::kReads,
     base::MemoryConsumerTraits::InformationRetention::kLossless,
     base::MemoryConsumerTraits::ExecutionType::kAsynchronous,
     base::MemoryConsumerTraits::IsStateful::kYes);
@@ -271,7 +271,6 @@ void SharedDictionaryManagerInMemory::GetSharedDictionaryInfo(
   SharedDictionaryStorageInMemory* storage =
       reinterpret_cast<SharedDictionaryStorageInMemory*>(it->second.get());
 
-  std::vector<network::mojom::SharedDictionaryInfoPtr> dicts;
   for (const auto& it1 : storage->GetDictionaryMap()) {
     for (const auto& it2 : it1.second) {
       dictionaries.push_back(ToMojoSharedDictionaryInfo(it2.second));

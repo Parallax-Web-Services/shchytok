@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "base/compiler_specific.h"
+#include "base/dcheck_is_on.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
@@ -42,6 +43,10 @@ BASE_FEATURE(kAudioOutputControllerRequestBeforeRead,
 
 // Time in seconds between two successive measurements of audio power levels.
 constexpr base::TimeDelta kPowerMonitorLogInterval = base::Seconds(15);
+
+// Maximum time since the last `power_monitor_.Scan()` call before the cached
+// power reading is considered stale and silence is reported instead.
+constexpr base::TimeDelta kPowerMonitorStaleThreshold = base::Seconds(1);
 
 // Time in seconds between two successive glitch stat logs.
 constexpr base::TimeDelta kGlitchStatsLogInterval = base::Seconds(15);
@@ -209,14 +214,19 @@ OutputController::OutputController(
   DCHECK(audio_manager);
   DCHECK(handler_);
   DCHECK(sync_reader_);
-  DCHECK(task_runner_.get());
+  DCHECK(task_runner_);
 }
 
 OutputController::~OutputController() {
   DCHECK(task_runner_->BelongsToCurrentThread());
   DCHECK_EQ(kClosed, state_);
   DCHECK_EQ(nullptr, stream_);
-  DCHECK(snoopers_.empty());
+#if DCHECK_IS_ON()
+  {
+    base::AutoLock lock(snooper_lock_);
+    DCHECK(snoopers_.empty());
+  }
+#endif
   UMA_HISTOGRAM_LONG_TIMES("Media.AudioOutputController.LifeTime",
                            base::TimeTicks::Now() - construction_time_);
 }
@@ -413,6 +423,10 @@ void OutputController::StopStream() {
     // A stopped stream is silent, and power_montior_.Scan() is no longer being
     // called; so we must reset the power monitor.
     power_monitor_.Reset();
+    {
+      base::AutoLock lock(power_lock_);
+      last_power_monitor_scan_time_ = base::TimeTicks();
+    }
 
     state_ = kPaused;
   }
@@ -555,6 +569,10 @@ int OutputController::OnMoreData(base::TimeDelta delay,
     power_monitor_.Scan(*dest, frames);
 
     const auto now = base::TimeTicks::Now();
+    {
+      base::AutoLock lock(power_lock_);
+      last_power_monitor_scan_time_ = now;
+    }
     if ((now - last_audio_level_log_time_) > kPowerMonitorLogInterval) {
       LogAudioPowerLevel(__func__);
       last_audio_level_log_time_ = now;
@@ -618,8 +636,8 @@ void OutputController::StartSnooping(Snooper* snooper) {
 
   // The list will only update on this thread, and only be read on the realtime
   // audio thread.
-  DCHECK(!std::ranges::contains(snoopers_, snooper));
   base::AutoLock lock(snooper_lock_);
+  DCHECK(!std::ranges::contains(snoopers_, snooper));
   snoopers_.push_back(snooper);
 }
 
@@ -628,10 +646,10 @@ void OutputController::StopSnooping(Snooper* snooper) {
 
   // The list will only update on this thread, and only be read on the realtime
   // audio thread.
-  const auto it = std::ranges::find(snoopers_, snooper);
-  CHECK(it != snoopers_.end());
   // We also don't care about ordering, so swap and pop rather than erase.
   base::AutoLock lock(snooper_lock_);
+  const auto it = std::ranges::find(snoopers_, snooper);
+  CHECK(it != snoopers_.end());
   *it = snoopers_.back();
   snoopers_.pop_back();
 }
@@ -714,25 +732,28 @@ void OutputController::ProcessDeviceChange() {
         start_time;
   }
 
-  // Record to separate histograms depending on whether sleep occurred:
-  // - ProcessDeviceChangeTime2 uses UmaHistogramMediumTimes (up to 3 min)
-  //   to track normal execution latency without distortion from sleep.
-  // - ProcessDeviceChangeTime.Suspended uses UmaHistogramLongTimes (up to 1
-  //   hr) to capture wake-from-sleep latency, as sleep durations can span
-  //   minutes or hours.
+  // Record execution latency excluding intervals where the machine entered
+  // system sleep / suspend.
   const base::TimeDelta elapsed = base::TimeTicks::Now() - start_time;
   if (!was_suspended) {
     base::UmaHistogramMediumTimes(
         "Media.AudioOutputController.ProcessDeviceChangeTime2", elapsed);
-  } else {
-    base::UmaHistogramLongTimes(
-        "Media.AudioOutputController.ProcessDeviceChangeTime.Suspended",
-        elapsed);
   }
 }
 
 std::pair<float, bool> OutputController::ReadCurrentPowerAndClip() {
   DCHECK(will_monitor_audio_levels_);
+  base::TimeTicks last_scan;
+  {
+    base::AutoLock lock(power_lock_);
+    last_scan = last_power_monitor_scan_time_;
+  }
+  const base::TimeDelta stale_threshold =
+      std::max(params_.GetBufferDuration() * 2, kPowerMonitorStaleThreshold);
+  if (last_scan.is_null() ||
+      (base::TimeTicks::Now() - last_scan) > stale_threshold) {
+    return {media::AudioPowerMonitor::zero_power(), false};
+  }
   return power_monitor_.ReadCurrentPowerAndClip();
 }
 

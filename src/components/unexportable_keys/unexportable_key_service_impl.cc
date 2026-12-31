@@ -40,6 +40,7 @@
 #include "crypto/sign.h"
 #include "crypto/unexportable_key.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
+#include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
 
 namespace unexportable_keys {
 
@@ -179,7 +180,7 @@ std::string GetSpareKeyPoolHistogramName(std::string_view suffix) {
        suffix},
       ".");
 }
-// LINT.ThenChange(//tools/metrics/histograms/metadata/net/histograms.xml:UnexportableKeysSpareKeyPoolType)
+// LINT.ThenChange(//tools/metrics/histograms/metadata/crypto/histograms.xml:UnexportableKeysSpareKeyPoolType)
 
 // Wraps the original key generation callback with latency metrics tracking.
 // This records the duration from when the request was initiated until it is
@@ -669,7 +670,8 @@ class UnexportableKeyServiceImpl::SpareKeyPool {
 UnexportableKeyServiceImpl::UnexportableKeyServiceImpl(
     UnexportableKeyTaskManager& task_manager,
     BackgroundTaskOrigin task_origin,
-    crypto::UnexportableKeyProvider::Config config)
+    crypto::UnexportableKeyProvider::Config config,
+    bool enable_spare_attestation_key_pool)
     : task_manager_(task_manager),
       task_origin_(task_origin),
       config_(config),
@@ -682,10 +684,12 @@ UnexportableKeyServiceImpl::UnexportableKeyServiceImpl(
         CreateGenerateKeyCallbackForSparePool<RefCountedUnexportableSigningKey>(
             &task_manager, task_origin));
 
-    spare_attestation_key_pool_ = std::make_unique<SpareAttestationKeyPool>(
-        config_,
-        CreateGenerateKeyCallbackForSparePool<
-            RefCountedUnexportableAttestationKey>(&task_manager, task_origin));
+    if (enable_spare_attestation_key_pool) {
+      spare_attestation_key_pool_ = std::make_unique<SpareAttestationKeyPool>(
+          config_, CreateGenerateKeyCallbackForSparePool<
+                       RefCountedUnexportableAttestationKey>(&task_manager,
+                                                             task_origin));
+    }
   }
 }
 

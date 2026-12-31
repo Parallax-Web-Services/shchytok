@@ -5,6 +5,7 @@
 #ifndef CHROME_BROWSER_UI_VIEWS_PAGE_INFO_PAGE_INFO_BUBBLE_VIEW_BASE_H_
 #define CHROME_BROWSER_UI_VIEWS_PAGE_INFO_PAGE_INFO_BUBBLE_VIEW_BASE_H_
 
+#include "base/process/kill.h"
 #include "components/page_info/page_info_ui.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "ui/base/interaction/element_identifier.h"
@@ -48,11 +49,21 @@ class PageInfoBubbleViewBase : public views::BubbleDialogDelegateView,
   PageInfoBubbleViewBase(const PageInfoBubbleViewBase&) = delete;
   PageInfoBubbleViewBase& operator=(const PageInfoBubbleViewBase&) = delete;
 
-  // Returns the type of the bubble being shown. For testing only.
-  static BubbleType GetShownBubbleType();
+  // Returns true if a page info bubble is showing for the given WebContents.
+  static bool IsShowing(content::WebContents* web_contents);
 
-  // Returns the page info bubble being shown.
-  static views::BubbleDialogDelegateView* GetPageInfoBubbleForTesting();
+  // Returns the type of the bubble being shown for the given WebContents.
+  // For testing only.
+  static BubbleType GetShownBubbleTypeForTesting(
+      content::WebContents* web_contents);
+
+  // Returns the bubble instance being shown for the given WebContents. For
+  // testing only.
+  static views::BubbleDialogDelegateView* GetPageInfoBubbleForTesting(
+      content::WebContents* web_contents);
+
+  // Returns the specific bubble type for this instance.
+  BubbleType type() const { return type_; }
 
  protected:
   PageInfoBubbleViewBase(views::BubbleAnchor anchor,
@@ -65,16 +76,22 @@ class PageInfoBubbleViewBase : public views::BubbleDialogDelegateView,
   void OnWidgetDestroying(views::Widget* widget) override;
 
   // WebContentsObserver:
-  void WebContentsDestroyed() override;
+  void WebContentsDestroyed() final;
+
+  // Called from WebContentsDestroyed() before the bubble is synchronously
+  // closed. Subclasses may override this to record state prior to closure.
+  virtual void OnWebContentsDestroyed() {}
 
  private:
   friend class SafetyTipPageInfoBubbleViewBrowserTest;
 
   // WebContentsObserver:
-  void RenderFrameDeleted(content::RenderFrameHost* render_frame_host) override;
+  void PrimaryMainFrameRenderProcessGone(
+      base::TerminationStatus status) override;
   void OnVisibilityChanged(content::Visibility visibility) override;
   void PrimaryPageChanged(content::Page& page) override;
-  void DidChangeVisibleSecurityState() override;
+
+  const BubbleType type_ = BUBBLE_NONE;
 };
 
 #endif  // CHROME_BROWSER_UI_VIEWS_PAGE_INFO_PAGE_INFO_BUBBLE_VIEW_BASE_H_

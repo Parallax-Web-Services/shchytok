@@ -11,11 +11,15 @@ import static androidx.test.espresso.matcher.ViewMatchers.withId;
 import static org.hamcrest.CoreMatchers.allOf;
 
 import static org.chromium.base.test.transit.ViewSpec.viewSpec;
+import static org.chromium.chrome.browser.url_constants.UrlConstantResolver.getOriginalNativeNtpUrl;
+import static org.chromium.chrome.browser.url_constants.UrlConstantResolver.getOriginalNtpUrl;
 
 import android.app.Activity;
 import android.os.SystemClock;
+import android.view.KeyEvent;
 import android.view.View;
 
+import org.chromium.base.DeviceInfo;
 import org.chromium.base.test.transit.OptionalViewElement;
 import org.chromium.base.test.transit.TripBuilder;
 import org.chromium.base.test.transit.ViewElement;
@@ -23,6 +27,7 @@ import org.chromium.base.test.transit.ViewSpec;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.ChromeTabbedActivity;
+import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.incognito.IncognitoUtils;
 import org.chromium.chrome.browser.layouts.LayoutType;
 import org.chromium.chrome.browser.omnibox.UrlBar;
@@ -31,6 +36,7 @@ import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tab.TabSelectionType;
 import org.chromium.chrome.browser.tabmodel.TabModelUtils;
 import org.chromium.chrome.browser.toolbar.top.ToolbarControlContainer;
+import org.chromium.chrome.browser.url_constants.UrlOverrideUtils;
 import org.chromium.chrome.test.transit.ChromeTriggers;
 import org.chromium.chrome.test.transit.SoftKeyboardFacility;
 import org.chromium.chrome.test.transit.hub.IncognitoTabSwitcherStation;
@@ -40,6 +46,12 @@ import org.chromium.chrome.test.transit.ntp.IncognitoNewTabPageStation;
 import org.chromium.chrome.test.transit.ntp.RegularNewTabPageStation;
 import org.chromium.chrome.test.transit.omnibox.FakeOmniboxSuggestions;
 import org.chromium.chrome.test.transit.omnibox.OmniboxFacility;
+import org.chromium.chrome.test.transit.signin.SignedOutAccountMenuFacility;
+import org.chromium.chrome.test.transit.tab_search.TabSearchOverlayFacility;
+import org.chromium.chrome.test.transit.tab_strip.TabStripFacility;
+import org.chromium.chrome.test.transit.vertical_tabs.VerticalTabsFacility;
+import org.chromium.components.signin.SigninFeatureMap;
+import org.chromium.components.signin.SigninFeatures;
 import org.chromium.content_public.browser.test.util.TouchCommon;
 
 import java.util.function.Supplier;
@@ -58,8 +70,10 @@ public class CtaPageStation extends BasePageStation<ChromeTabbedActivity> {
             viewSpec(
                     withId(R.id.optional_toolbar_button),
                     withContentDescription(R.string.accessibility_toolbar_btn_mic));
+
     public final OptionalViewElement<View> optionalToolbarMicButtonElement;
     public final OptionalViewElement<View> homeButtonElement;
+    public final OptionalViewElement<View> signinButtonElement;
     // TODO(crbug.com/477035792): Temporarily nullable while the toolbar is being migrated.
     public final @Nullable ViewElement<ToolbarControlContainer> toolbarElement;
     public final ViewElement<View> tabSwitcherButtonElement;
@@ -108,6 +122,10 @@ public class CtaPageStation extends BasePageStation<ChromeTabbedActivity> {
 
         // The optional toolbar mic button specifically.
         optionalToolbarMicButtonElement = declareOptionalView(TOOLBAR_MIC_BUTTON);
+
+        // The sign-in button only appears when the toolbar sign-in button feature is enabled.
+        signinButtonElement =
+                declareOptionalView(withId(R.id.signin_button), ViewElement.unscopedOption());
     }
 
     /**
@@ -142,6 +160,77 @@ public class CtaPageStation extends BasePageStation<ChromeTabbedActivity> {
         recheckActiveConditions();
 
         return menuButtonElement.clickTo().enterFacility(new PageAppMenuFacility<>());
+    }
+
+    /**
+     * Opens the account menu popup by clicking the toolbar sign-in button on desktop while signed
+     * out.
+     */
+    public SignedOutAccountMenuFacility openSignedOutAccountMenu() {
+        assert DeviceInfo.isDesktop() : "The account menu is only available on desktop";
+        assert SigninFeatureMap.isEnabled(SigninFeatures.SIGNIN_BUTTON_PROFILE_MENU)
+                : "The account menu requires SIGNIN_BUTTON_PROFILE_MENU";
+        return signinButtonElement.clickTo().enterFacility(new SignedOutAccountMenuFacility());
+    }
+
+    /**
+     * Expects the horizontal tab strip. Only tablets and desktop have one.
+     *
+     * <p>Each call enters a new {@link TabStripFacility}, so keep the returned one instead of
+     * calling this again on the same Station.
+     */
+    public TabStripFacility<CtaPageStation> expectTabStrip() {
+        assert getActivity().isTablet() : "The tab strip is only shown on tablets and desktop";
+        return noopTo().enterFacility(new TabStripFacility<>());
+    }
+
+    /**
+     * Expects the vertical tabs rail, shown instead of the horizontal tab strip when vertical tabs
+     * are enabled.
+     */
+    public VerticalTabsFacility<CtaPageStation> expectVerticalTabs() {
+        return noopTo().enterFacility(new VerticalTabsFacility<>());
+    }
+
+    /**
+     * Opens the Tab Search overlay by clicking the tab search button in the horizontal tab strip.
+     *
+     * <p>With vertical tabs, use {@link VerticalTabsFacility#openTabSearchOverlay()}.
+     */
+    public TabSearchOverlayFacility<CtaPageStation> openTabSearchOverlay() {
+        recheckActiveConditions();
+        assert ChromeFeatureList.sTabSearchForDesktop.isEnabled();
+        return expectTabStrip().openTabSearchOverlay();
+    }
+
+    /** Opens the Tab Search overlay via keyboard shortcut (Alt+Shift+A). */
+    public TabSearchOverlayFacility<CtaPageStation> openTabSearchOverlayViaShortcut() {
+        recheckActiveConditions();
+        assert ChromeFeatureList.sTabSearchForDesktop.isEnabled();
+        return runOnUiThreadTo(
+                        () -> {
+                            ChromeTabbedActivity activity = getActivity();
+                            long now = SystemClock.uptimeMillis();
+                            int metaState = KeyEvent.META_ALT_ON | KeyEvent.META_SHIFT_ON;
+                            activity.dispatchKeyEvent(
+                                    new KeyEvent(
+                                            now,
+                                            now,
+                                            KeyEvent.ACTION_DOWN,
+                                            KeyEvent.KEYCODE_A,
+                                            0,
+                                            metaState));
+                            activity.dispatchKeyEvent(
+                                    new KeyEvent(
+                                            now,
+                                            now,
+                                            KeyEvent.ACTION_UP,
+                                            KeyEvent.KEYCODE_A,
+                                            0,
+                                            metaState));
+                        })
+                .withTimeout(TabSearchOverlayFacility.OPEN_TIMEOUT_MS)
+                .enterFacility(new TabSearchOverlayFacility<>());
     }
 
     /** Shortcut to open a new tab programmatically as if selecting "New Tab" from the app menu. */
@@ -258,6 +347,15 @@ public class CtaPageStation extends BasePageStation<ChromeTabbedActivity> {
         return loadPageProgrammatically(url, WebPageStation.newBuilder());
     }
 
+    /** Loads the regular NTP in the same tab and waits to transition. */
+    public RegularNewTabPageStation loadNtp() {
+        String ntpUrl =
+                UrlOverrideUtils.isWebUiNtpOverrideEnabled()
+                        ? getOriginalNtpUrl()
+                        : getOriginalNativeNtpUrl();
+        return loadPageProgrammatically(ntpUrl, RegularNewTabPageStation.newBuilder());
+    }
+
     public WebPageStation loadAboutBlank() {
         return loadWebPageProgrammatically("about:blank");
     }
@@ -282,6 +380,34 @@ public class CtaPageStation extends BasePageStation<ChromeTabbedActivity> {
      */
     public WebPageStation openFakeLinkToWebPage(String url) {
         return openFakeLink(url, WebPageStation.newBuilder());
+    }
+
+    /**
+     * Loads a |url| in a new tab as if opened from Chrome UI and waits to transition.
+     *
+     * <p>Unlike {@link #openFakeLink(String, Builder)}, which inserts the new tab next to the
+     * current one, this appends the new tab at the end of the tab model, like opening a new tab
+     * from the app menu does.
+     */
+    public <T extends CtaPageStation> T openUrlInNewTab(String url, Builder<T> builder) {
+        return runOnUiThreadTo(
+                        () ->
+                                getActivity()
+                                        .getTabCreator(mIsIncognito)
+                                        .launchUrl(url, TabLaunchType.FROM_CHROME_UI))
+                .arriveAt(
+                        builder.initOpeningNewTab()
+                                .withIncognito(mIsIncognito)
+                                .withExpectedUrlSubstring(url)
+                                .build());
+    }
+
+    /**
+     * Loads a |url| in a new tab leading to a webpage as if opened from Chrome UI and waits to
+     * transition. The new tab is appended at the end of the tab model.
+     */
+    public WebPageStation openWebPageInNewTab(String url) {
+        return openUrlInNewTab(url, WebPageStation.newBuilder());
     }
 
     /** Click the URL bar or Search Box to enter the Omnibox. */

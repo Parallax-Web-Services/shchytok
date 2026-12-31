@@ -11,10 +11,10 @@
 #include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/interaction/browser_elements.h"
 #include "chrome/browser/ui/layout_constants.h"
+#include "chrome/browser/ui/side_panel/side_panel_entry_id.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/toolbar_controller_util.h"
 #include "chrome/browser/ui/ui_features.h"
-#include "chrome/browser/ui/views/contextual_tasks/contextual_tasks_button.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/toolbar_button_provider.h"
 #include "chrome/browser/ui/views/frame/top_container_view.h"
@@ -104,10 +104,21 @@ IN_PROC_BROWSER_TEST_F(ToolbarViewUnitTest,
   BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser());
   ASSERT_TRUE(browser_view);
 
-  views::BubbleAnchor anchor =
-      browser_view->toolbar_button_provider()->GetBubbleAnchor(std::nullopt);
-  views::View* anchor_view = anchor.GetIfView();
-  EXPECT_EQ(anchor_view, browser_view->toolbar()->location_bar_view());
+  if (features::IsWebUILocationBarEnabled()) {
+    ASSERT_TRUE(base::test::RunUntil([&]() {
+      return browser_view->toolbar()->location_bar()->GetAnchorOrNull() !=
+             nullptr;
+    }));
+    views::BubbleAnchor anchor =
+        browser_view->toolbar_button_provider()->GetBubbleAnchor(std::nullopt);
+    EXPECT_EQ(anchor.GetIfElement(),
+              browser_view->toolbar()->location_bar()->GetAnchorOrNull());
+  } else {
+    views::BubbleAnchor anchor =
+        browser_view->toolbar_button_provider()->GetBubbleAnchor(std::nullopt);
+    views::View* anchor_view = anchor.GetIfView();
+    EXPECT_EQ(anchor_view, browser_view->toolbar()->location_bar_view());
+  }
 }
 
 IN_PROC_BROWSER_TEST_F(ToolbarViewUnitTest,
@@ -117,9 +128,13 @@ IN_PROC_BROWSER_TEST_F(ToolbarViewUnitTest,
 
   ToolbarView* toolbar = browser_view->toolbar();
   ASSERT_TRUE(toolbar);
-  ASSERT_TRUE(toolbar->location_bar_view());
   // Simulate app windows (no visible location bar) by hiding the location bar.
-  toolbar->location_bar_view()->SetVisible(false);
+  if (toolbar->location_bar_view()) {
+    toolbar->location_bar_view()->SetVisible(false);
+  } else {
+    ASSERT_TRUE(toolbar->GetWebUIToolbarViewForTesting());
+    toolbar->GetWebUIToolbarViewForTesting()->SetVisible(false);
+  }
 
   views::BubbleAnchor anchor =
       browser_view->toolbar_button_provider()->GetBubbleAnchor(std::nullopt);
@@ -136,9 +151,16 @@ IN_PROC_BROWSER_TEST_F(ToolbarViewUnitTest,
   ASSERT_TRUE(toolbar);
 
   // A point in the toolbar's empty area (beyond all children on the right)
-  // should be treated as caption.
+  // should be treated as caption. When the WebUI app menu button is enabled,
+  // `ToolbarView` zeroes its trailing layout margin (applying only visual
+  // spacing in CSS), so `WebUIToolbarWebView` spans to the trailing edge and
+  // `IsPositionInWindowCaption` treats `empty_area` as inside a child view.
   gfx::Point empty_area(toolbar->width() - 1, toolbar->height() / 2);
-  EXPECT_TRUE(toolbar->IsPositionInWindowCaption(empty_area));
+  if (!features::IsWebUIAppMenuButtonEnabled()) {
+    EXPECT_TRUE(toolbar->IsPositionInWindowCaption(empty_area));
+  } else {
+    EXPECT_FALSE(toolbar->IsPositionInWindowCaption(empty_area));
+  }
 
   // A point in the upper portion of empty area should also be caption.
   gfx::Point upper_empty(toolbar->width() - 1, 1);
@@ -227,6 +249,10 @@ IN_PROC_BROWSER_TEST_F(ToolbarViewUnitTest, PinnedToolbarActionsInPopup) {
 
 IN_PROC_BROWSER_TEST_F(ToolbarViewResponsiveTest,
                        OmniboxTwoStageFlexResizingAndButtonLifecycle) {
+  if (features::IsWebUIToolbarFullyEnabled()) {
+    GTEST_SKIP() << "C++ ToolbarController and FlexLayout overflow are "
+                    "disabled when WebUIToolbar is fully enabled.";
+  }
   browser()->GetProfile()->GetPrefs()->SetBoolean(prefs::kShowHomeButton, true);
   browser()->GetProfile()->GetPrefs()->SetBoolean(prefs::kShowForwardButton,
                                                   true);
@@ -278,7 +304,6 @@ IN_PROC_BROWSER_TEST_F(ToolbarViewResponsiveTest,
   // In a super wide toolbar, the omnibox absorbs all excess space beyond its
   // preferred width, and all responsive buttons remain visible.
   toolbar->SetSize(gfx::Size(super_wide_width, toolbar_height));
-  toolbar->DeprecatedLayoutImmediately();
   EXPECT_TRUE(is_forward_visible());
   EXPECT_TRUE(is_home_visible());
   EXPECT_GT(get_location_bar_width(), preferred_width);
@@ -286,7 +311,6 @@ IN_PROC_BROWSER_TEST_F(ToolbarViewResponsiveTest,
   // When resized down to a moderate width where all elements fit, the omnibox
   // shrinks down towards its preferred width while buttons remain visible.
   toolbar->SetSize(gfx::Size(all_fit_width, toolbar_height));
-  toolbar->DeprecatedLayoutImmediately();
   EXPECT_TRUE(is_forward_visible());
   EXPECT_TRUE(is_home_visible());
   EXPECT_GE(get_location_bar_width(), preferred_width);
@@ -295,7 +319,6 @@ IN_PROC_BROWSER_TEST_F(ToolbarViewResponsiveTest,
   // hidden and the omnibox shrinks down from its preferred width towards its
   // minimum width.
   toolbar->SetSize(gfx::Size(omnibox_resizing_width, toolbar_height));
-  toolbar->DeprecatedLayoutImmediately();
   EXPECT_FALSE(is_forward_visible());
   EXPECT_FALSE(is_home_visible());
   EXPECT_LT(get_location_bar_width(), preferred_width);
@@ -304,7 +327,6 @@ IN_PROC_BROWSER_TEST_F(ToolbarViewResponsiveTest,
   // At absolute minimum width, all responsive buttons remain hidden and the
   // omnibox reaches its minimum width.
   toolbar->SetSize(gfx::Size(min_width_bound, toolbar_height));
-  toolbar->DeprecatedLayoutImmediately();
   EXPECT_FALSE(is_forward_visible());
   EXPECT_FALSE(is_home_visible());
   EXPECT_EQ(get_location_bar_width(), min_width);
@@ -312,7 +334,6 @@ IN_PROC_BROWSER_TEST_F(ToolbarViewResponsiveTest,
   // When expanding to moderate width, responsive buttons reappear with
   // non-empty bounds and the omnibox recovers its preferred width.
   toolbar->SetSize(gfx::Size(all_fit_width, toolbar_height));
-  toolbar->DeprecatedLayoutImmediately();
   EXPECT_TRUE(is_forward_visible());
   EXPECT_TRUE(is_home_visible());
   EXPECT_GE(get_location_bar_width(), preferred_width);
@@ -320,7 +341,6 @@ IN_PROC_BROWSER_TEST_F(ToolbarViewResponsiveTest,
   // Expanding back to a super wide width allows the omnibox to expand into
   // excess space again.
   toolbar->SetSize(gfx::Size(super_wide_width, toolbar_height));
-  toolbar->DeprecatedLayoutImmediately();
   EXPECT_TRUE(is_forward_visible());
   EXPECT_TRUE(is_home_visible());
   EXPECT_GT(get_location_bar_width(), preferred_width);
@@ -355,7 +375,6 @@ IN_PROC_BROWSER_TEST_F(ToolbarViewResponsiveTest,
   const int constrained_height = toolbar->GetPreferredSize().height() - 4;
 
   toolbar->SetSize(gfx::Size(all_fit_width, constrained_height));
-  toolbar->DeprecatedLayoutImmediately();
 
   if (forward) {
     EXPECT_TRUE(forward->GetVisible());
@@ -423,149 +442,16 @@ class ToolbarViewInteriorMarginBrowserTestBase
     expected.set_right(0);
     EXPECT_EQ(flex_layout()->interior_margin(), expected);
   }
+
+  // Aligns the contextual tasks side panel to the right or left. The contextual
+  // tasks button is placed on the toolbar edge next to the side panel.
+  void SetContextualTasksRightAligned(bool right_aligned) {
+    ScopedDictPrefUpdate(browser()->GetProfile()->GetPrefs(),
+                         prefs::kSidePanelAlignmentOverrides)
+        ->Set(SidePanelEntryIdToString(SidePanelEntryId::kContextualTasks),
+              right_aligned);
+  }
 };
-
-class ToolbarViewContextualTasksInteriorMarginBrowserTest
-    : public ToolbarViewInteriorMarginBrowserTestBase {
- public:
-  ToolbarViewContextualTasksInteriorMarginBrowserTest() {
-    feature_list_.InitWithFeaturesAndParameters(
-        /*enabled_features=*/{{contextual_tasks::kContextualTasks, {}},
-                              {contextual_tasks::
-                                   kContextualTasksEphemeralBrandedEntryPoint,
-                               {{contextual_tasks::kShowEntryPoint.name,
-                                 "toolbar-ephemeral-branded"}}}},
-        /*disabled_features=*/{features::kWebUIBackForwardButton});
-  }
-
- private:
-  base::test::ScopedFeatureList feature_list_;
-};
-
-IN_PROC_BROWSER_TEST_P(ToolbarViewContextualTasksInteriorMarginBrowserTest,
-                       InteriorMarginRespectsVisibilityAndDirection) {
-  const bool is_rtl = GetParam();
-  EXPECT_EQ(base::i18n::IsRTL(), is_rtl);
-
-  ToolbarButton* button = toolbar()->contextual_tasks_button();
-  ASSERT_TRUE(button);
-
-  // 1. By default, the contextual tasks button is not visible. Neither margin
-  // should be zeroed out (fixing the 4px Back button gap in both LTR and RTL).
-  EXPECT_FALSE(button->GetVisible());
-  ExpectDefaultMargins();
-
-  // 2. When the contextual tasks button becomes visible, only the leading
-  // margin is zeroed out (left in logical DIPs for both LTR and RTL). The
-  // trailing margin remains untouched.
-  button->SetVisible(true);
-  toolbar()->DeprecatedLayoutImmediately();
-  ExpectLeadingMarginZeroed();
-
-  // 3. When the button is hidden again, the margin is restored to the default.
-  button->SetVisible(false);
-  toolbar()->DeprecatedLayoutImmediately();
-  ExpectDefaultMargins();
-}
-
-IN_PROC_BROWSER_TEST_P(ToolbarViewContextualTasksInteriorMarginBrowserTest,
-                       InteriorMarginWithVerticalTabsEnabled) {
-  ToolbarButton* button = toolbar()->contextual_tasks_button();
-  ASSERT_TRUE(button);
-
-  auto* vts_controller = tabs::VerticalTabStripStateController::From(browser());
-  if (vts_controller) {
-    vts_controller->SetVerticalTabsEnabled(true);
-    button->SetVisible(true);
-    toolbar()->DeprecatedLayoutImmediately();
-
-    // In vertical tab strip mode, the tab strip is positioned vertically along
-    // the side, so the contextual tasks button does not sit flush at the window
-    // edge. The default interior margin must remain untouched even if visible.
-    ExpectDefaultMargins();
-  }
-}
-
-IN_PROC_BROWSER_TEST_P(ToolbarViewContextualTasksInteriorMarginBrowserTest,
-                       BackButtonLeadingMarginInMaximizedWindow) {
-  const bool is_rtl = GetParam();
-  EXPECT_EQ(base::i18n::IsRTL(), is_rtl);
-
-  ToolbarButton* contextual_tasks_btn = toolbar()->contextual_tasks_button();
-  ASSERT_TRUE(contextual_tasks_btn);
-  ToolbarButton* back_button = toolbar_button_provider()->GetBackButton();
-  ASSERT_TRUE(back_button);
-
-  const gfx::Insets* insets =
-      back_button->GetProperty(views::kInternalPaddingKey);
-  ASSERT_TRUE(insets);
-
-  // In windowed mode, leading and trailing margins are always 0.
-  EXPECT_EQ(insets->left(), 0);
-  EXPECT_EQ(insets->right(), 0);
-
-  // Maximize the browser window to test Fitts' law leading margin.
-  browser()->GetWindow()->Maximize();
-  toolbar()->DeprecatedLayoutImmediately();
-
-  if (browser()->GetWindow()->IsMaximized()) {
-    const int expected_leading_margin = default_margin().left();
-
-    // 1. When contextual tasks is hidden, Back button is the leading button and
-    // extends to the screen edge with the leading interior margin (left in
-    // logical coordinates). The trailing side padding must remain 0.
-    EXPECT_FALSE(contextual_tasks_btn->GetVisible());
-    EXPECT_EQ(insets->left(), expected_leading_margin);
-    EXPECT_EQ(insets->right(), 0);
-
-    // 2. When contextual tasks becomes visible, Back button is no longer the
-    // leading button, so Fitts' law is suppressed (leading margin reset to 0).
-    contextual_tasks_btn->SetVisible(true);
-    toolbar()->DeprecatedLayoutImmediately();
-    EXPECT_EQ(insets->left(), 0);
-    EXPECT_EQ(insets->right(), 0);
-
-    // 3. When contextual tasks is hidden again, Back button's leading margin is
-    // restored.
-    contextual_tasks_btn->SetVisible(false);
-    toolbar()->DeprecatedLayoutImmediately();
-    EXPECT_EQ(insets->left(), expected_leading_margin);
-    EXPECT_EQ(insets->right(), 0);
-  }
-}
-
-IN_PROC_BROWSER_TEST_P(ToolbarViewContextualTasksInteriorMarginBrowserTest,
-                       TrailingButtonInteriorMargin) {
-  const bool is_rtl = GetParam();
-  EXPECT_EQ(base::i18n::IsRTL(), is_rtl);
-
-  ToolbarButton* contextual_tasks_btn = toolbar()->contextual_tasks_button();
-  ASSERT_TRUE(contextual_tasks_btn);
-
-  // Move the button to the trailing position.
-  toolbar()->ReorderChildView(contextual_tasks_btn,
-                              toolbar()->children().size());
-
-  // 1. By default, the trailing button is not visible. Neither margin should be
-  // zeroed out.
-  EXPECT_FALSE(contextual_tasks_btn->GetVisible());
-  ExpectDefaultMargins();
-
-  // 2. When the trailing button becomes visible, only the trailing margin is
-  // zeroed out (right in logical DIPs).
-  contextual_tasks_btn->SetVisible(true);
-  toolbar()->DeprecatedLayoutImmediately();
-  ExpectTrailingMarginZeroed();
-
-  // 3. When hidden again, default margin is restored.
-  contextual_tasks_btn->SetVisible(false);
-  toolbar()->DeprecatedLayoutImmediately();
-  ExpectDefaultMargins();
-}
-
-INSTANTIATE_TEST_SUITE_P(All,
-                         ToolbarViewContextualTasksInteriorMarginBrowserTest,
-                         testing::Bool());
 
 // Tests the baseline scenario without the ContextualTasks feature enabled in
 // both LTR and RTL modes.
@@ -579,8 +465,10 @@ class ToolbarViewDefaultInteriorMarginBrowserTest
             contextual_tasks::kContextualTasks,
             contextual_tasks::kContextualTasksSidePanel,
             contextual_tasks::kContextualTasksRearchitecture,
+            contextual_tasks::kContextualTasksSidePanelRearchitecture,
             contextual_tasks::kContextualTasksEphemeralBrandedEntryPoint,
-            features::kWebUIBackForwardButton});
+            features::kWebUIToolbar, features::kWebUIBackForwardButton,
+            features::kWebUIAppMenuButton});
   }
 
  private:
@@ -592,139 +480,9 @@ IN_PROC_BROWSER_TEST_P(ToolbarViewDefaultInteriorMarginBrowserTest,
   const bool is_rtl = GetParam();
   EXPECT_EQ(base::i18n::IsRTL(), is_rtl);
 
-  // Without ContextualTasks, the button does not exist.
-  EXPECT_EQ(toolbar()->contextual_tasks_button(), nullptr);
   ExpectDefaultMargins();
 }
 
 INSTANTIATE_TEST_SUITE_P(All,
                          ToolbarViewDefaultInteriorMarginBrowserTest,
-                         testing::Bool());
-
-class ToolbarViewCircularContextualTasksBrowserTest
-    : public ToolbarViewInteriorMarginBrowserTestBase {
- public:
-  ToolbarViewCircularContextualTasksBrowserTest() {
-    feature_list_.InitWithFeaturesAndParameters(
-        /*enabled_features=*/
-        {{contextual_tasks::kContextualTasks, {}},
-         {contextual_tasks::kContextualTasksEphemeralBrandedEntryPoint,
-          {{contextual_tasks::kShowEntryPoint.name,
-            "toolbar-ephemeral-branded"},
-           {contextual_tasks::kEnableCircularEphemeralButtonNextToBatterySaver
-                .name,
-            "true"}}}},
-        /*disabled_features=*/{features::kWebUIBackForwardButton});
-  }
-
-  void SetUpOnMainThread() override {
-    ToolbarViewInteriorMarginBrowserTestBase::SetUpOnMainThread();
-    SetContextualTasksRightAligned(true);
-  }
-
-  void SetContextualTasksRightAligned(bool right_aligned) {
-    ScopedDictPrefUpdate(browser()->GetProfile()->GetPrefs(),
-                         prefs::kSidePanelAlignmentOverrides)
-        ->Set("kContextualTasks", right_aligned);
-    browser()->GetProfile()->GetPrefs()->SetBoolean(
-        prefs::kSidePanelHorizontalAlignment, right_aligned);
-  }
-
- private:
-  base::test::ScopedFeatureList feature_list_;
-};
-
-IN_PROC_BROWSER_TEST_P(ToolbarViewCircularContextualTasksBrowserTest,
-                       CircularButtonRetainsInteriorMarginsAndPosition) {
-  const bool is_rtl = GetParam();
-  EXPECT_EQ(base::i18n::IsRTL(), is_rtl);
-
-  ToolbarButton* button = toolbar()->contextual_tasks_button();
-  ASSERT_TRUE(button);
-
-  auto* contextual_tasks_button = static_cast<ContextualTasksButton*>(button);
-  EXPECT_EQ(contextual_tasks_button->GetShape(),
-            ContextualTasksButton::Shape::kCircle);
-
-  // Positioned to the left of profile (and glic button if visible).
-  views::View* anchor = nullptr;
-  if (toolbar()->GetGlicButton() && toolbar()->GetGlicButton()->GetVisible()) {
-    anchor = toolbar()->GetGlicButton();
-  } else if (toolbar()->avatar_toolbar_button()) {
-    anchor = toolbar()->avatar_toolbar_button();
-  }
-  if (anchor) {
-    std::optional<size_t> button_idx = toolbar()->GetIndexOf(button);
-    std::optional<size_t> anchor_idx = toolbar()->GetIndexOf(anchor);
-    ASSERT_TRUE(button_idx.has_value());
-    ASSERT_TRUE(anchor_idx.has_value());
-    EXPECT_EQ(*button_idx, *anchor_idx - 1);
-  }
-
-  // Neither margin should be zeroed out when hidden.
-  EXPECT_FALSE(button->GetVisible());
-  ExpectDefaultMargins();
-
-  // Neither margin should be zeroed out when visible.
-  button->SetVisible(true);
-  toolbar()->DeprecatedLayoutImmediately();
-  ExpectDefaultMargins();
-  EXPECT_FALSE(toolbar()->IsTrailingContextualTasksButtonVisible());
-
-  // App menu should still apply Fitts' law when maximized because the button
-  // is not trailing.
-  browser()->GetWindow()->Maximize();
-  toolbar()->DeprecatedLayoutImmediately();
-  if (browser()->GetWindow()->IsMaximized()) {
-    EXPECT_TRUE(toolbar()->ShouldAppMenuApplyFittsLaw(true));
-  }
-
-  button->SetVisible(false);
-  toolbar()->DeprecatedLayoutImmediately();
-  ExpectDefaultMargins();
-}
-
-IN_PROC_BROWSER_TEST_P(ToolbarViewCircularContextualTasksBrowserTest,
-                       LeftSidePanelUsesOriginalLeftButton) {
-  const bool is_rtl = GetParam();
-  EXPECT_EQ(base::i18n::IsRTL(), is_rtl);
-
-  ToolbarButton* button = toolbar()->contextual_tasks_button();
-  ASSERT_TRUE(button);
-
-  auto* contextual_tasks_button = static_cast<ContextualTasksButton*>(button);
-
-  // Switch side panel alignment to the left.
-  SetContextualTasksRightAligned(false);
-  toolbar()->PositionContextualTasksButton();
-
-  EXPECT_FALSE(contextual_tasks_button->IsSidePanelRightAligned());
-  EXPECT_EQ(contextual_tasks_button->GetShape(),
-            ContextualTasksButton::Shape::kFlatEdgeLeft);
-
-  // In LTR, the button is on the leading edge (index 0).
-  if (!is_rtl) {
-    EXPECT_EQ(toolbar()->GetIndexOf(button), 0u);
-  }
-
-  // Neither margin should be zeroed out when hidden.
-  EXPECT_FALSE(button->GetVisible());
-  ExpectDefaultMargins();
-
-  // When visible on the leading edge (in LTR), the leading margin is zeroed
-  // out.
-  button->SetVisible(true);
-  toolbar()->DeprecatedLayoutImmediately();
-  if (!is_rtl) {
-    EXPECT_TRUE(toolbar()->IsLeadingContextualTasksButtonVisible());
-    ExpectLeadingMarginZeroed();
-  }
-
-  button->SetVisible(false);
-  toolbar()->DeprecatedLayoutImmediately();
-  ExpectDefaultMargins();
-}
-
-INSTANTIATE_TEST_SUITE_P(All,
-                         ToolbarViewCircularContextualTasksBrowserTest,
                          testing::Bool());

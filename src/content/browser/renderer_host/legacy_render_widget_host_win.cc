@@ -128,8 +128,9 @@ void LegacyRenderWidgetHostHWND::UpdateParent(HWND new_parent) {
   // call altogether.
   const HWND current_parent = GetParent();
   if (current_parent != new_parent) {
-    // ::SetParent and CreateDirectManipulationHelper (CoCreateInstance /
-    // IDirectManipulationManager::Activate / Enable) can synchronously dispatch
+    // ::SetParent, CreateDirectManipulationHelper (CoCreateInstance /
+    // IDirectManipulationManager::Activate / Enable), and UpdateTooltip
+    // (NotifyWinEvent / UiaRaiseAutomationEvent) can synchronously dispatch
     // window messages. Re-entrant dispatch may reach
     // RenderWidgetHostViewAura::OnWindowDestroying ->
     // LegacyRenderWidgetHostHWND::Destroy() -> ::DestroyWindow() ->
@@ -153,6 +154,9 @@ void LegacyRenderWidgetHostHWND::UpdateParent(HWND new_parent) {
     // Reset tooltips when parent changed; otherwise tooltips could stay open as
     // the former parent wouldn't be forwarded any mouse leave messages.
     host_->UpdateTooltip(std::u16string());
+    if (!ref) {
+      return;
+    }
 
     // Store parent before hide to reroute pointer events while hidden.
     // See comment in OnPointer for more details.
@@ -239,7 +243,7 @@ bool LegacyRenderWidgetHostHWND::InitOrDeleteSelf(HWND parent) {
   set_window_class_name(ui::kLegacyRenderWidgetHostHwnd);
   set_window_name(L"Chrome Legacy Window");
 
-  // WindowImpl::Init (::CreateWindowEx), NotifyWinEvent, and
+  // WindowImpl::Init (::CreateWindowEx), NotifyWinEvent, UpdateTooltip, and
   // DirectManipulationHelper::CreateInstance (CoCreateInstance / Activate /
   // Enable) can synchronously dispatch window messages. Re-entrant dispatch may
   // reach RenderWidgetHostViewAura::OnWindowDestroying ->
@@ -316,6 +320,9 @@ bool LegacyRenderWidgetHostHWND::InitOrDeleteSelf(HWND parent) {
   base::win::DisableFlicks(hwnd());
 
   host_->UpdateTooltip(std::u16string());
+  if (!ref) {
+    return false;
+  }
 
   // Instruct aura::WindowTreeHost to use the HWND's parent for lookup.
   window_tree_host_prop_ = std::make_unique<ui::ViewProp>(
@@ -606,6 +613,16 @@ LRESULT LegacyRenderWidgetHostHWND::OnPointer(UINT message,
     return 0;
   }
 
+  if (message == WM_POINTERDOWN) {
+    // We should never be adding to the down pointers set if we are hidden.
+    CHECK(!parent_before_hide_);
+    // Record the down pointer before dispatching: HandlePointerMessage() can
+    // hide this window synchronously, and UpdateParent() only stores
+    // `parent_before_hide_` for pointers already in
+    // `down_pointers_before_hide_`.
+    down_pointers_before_hide_.insert(pointer_id);
+  }
+
   bool msg_handled = false;
   base::WeakPtr<LegacyRenderWidgetHostHWND> ref(
       msg_handler_weak_factory_.GetWeakPtr());
@@ -618,11 +635,7 @@ LRESULT LegacyRenderWidgetHostHWND::OnPointer(UINT message,
 
   SetMsgHandled(msg_handled);
 
-  if (message == WM_POINTERDOWN) {
-    // We should never be adding to the down pointers set if we are hidden.
-    CHECK(!parent_before_hide_);
-    down_pointers_before_hide_.insert(pointer_id);
-  } else if (message == WM_POINTERUP) {
+  if (message == WM_POINTERUP) {
     down_pointers_before_hide_.erase(pointer_id);
   }
 

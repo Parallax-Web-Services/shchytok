@@ -30,7 +30,6 @@ import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.profiles.Profile;
-import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.settings.SettingsCustomTabLauncherImpl;
 import org.chromium.chrome.browser.sync.SyncServiceFactory;
 import org.chromium.chrome.browser.sync.SyncSettingsUtils;
@@ -74,9 +73,7 @@ public class PassphraseDialogFragment extends DialogFragment {
     private Profile getProfile() {
         Profile profile = getDelegate().getProfile();
         assert profile != null : "Attempting to use PassphraseDialogFragment with a null profile";
-        // TODO(crbug/327687076): Remove the following profile fallback assuming no asserts are
-        //                        triggered for the above profile assert.
-        return profile == null ? ProfileManager.getLastUsedRegularProfile() : profile;
+        return profile;
     }
 
     @Initializer
@@ -190,8 +187,8 @@ public class PassphraseDialogFragment extends DialogFragment {
 
     private Delegate getDelegate() {
         Fragment target = getTargetFragment();
-        if (target instanceof Delegate) {
-            return (Delegate) target;
+        if (target instanceof Delegate delegate) {
+            return delegate;
         }
         return (Delegate) getActivity();
     }

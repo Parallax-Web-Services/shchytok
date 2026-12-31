@@ -35,6 +35,7 @@
 #include "chrome/browser/password_manager/android/password_store_android_backend_bridge_helper.h"
 #include "chrome/browser/password_manager/android/password_store_android_backend_dispatcher_bridge.h"
 #include "components/affiliations/core/browser/affiliation_utils.h"
+#include "components/affiliations/core/browser/match_type.h"
 #include "components/autofill/core/common/autofill_regexes.h"
 #include "components/password_manager/core/browser/features/password_features.h"
 #include "components/password_manager/core/browser/password_form.h"
@@ -177,13 +178,13 @@ void ProcessGroupedLoginsAndReply(
       case MatchResult::FEDERATED_MATCH:
         // Rewrite match type completely for exact matches so it won't be
         // confused as other types.
-        form.match_type = PasswordForm::MatchType::kExact;
+        form.match_type = affiliations::MatchType::kExact;
         break;
       case MatchResult::PSL_MATCH:
       case MatchResult::FEDERATED_PSL_MATCH:
         // PSL match is only possible if form was marked as grouped match.
         CHECK(form.match_type.has_value());
-        form.match_type |= PasswordForm::MatchType::kPSL;
+        form.match_type |= affiliations::MatchType::kPSL;
         break;
     }
   }
@@ -406,7 +407,7 @@ PasswordStoreAndroidBackend::PasswordStoreAndroidBackend(
     std::unique_ptr<PasswordManagerLifecycleHelper> lifecycle_helper)
     : lifecycle_helper_(std::move(lifecycle_helper)),
       bridge_helper_(std::move(bridge_helper)) {
-  DCHECK(bridge_helper_);
+  CHECK(bridge_helper_, base::NotFatalUntil::M161);
   bridge_helper_->SetConsumer(weak_ptr_factory_.GetWeakPtr());
 }
 
@@ -818,7 +819,7 @@ void PasswordStoreAndroidBackend::OnCompleteWithLogins(
 
   last_error_ = ActionableError::kNoError;
   reply->RecordMetrics(/*error=*/std::nullopt);
-  DCHECK(reply->Holds<LoginsOrErrorReply>());
+  CHECK(reply->Holds<LoginsOrErrorReply>(), base::NotFatalUntil::M161);
 
   main_task_runner_->PostTask(
       FROM_HERE, base::BindOnce(std::move(*reply).Get<LoginsOrErrorReply>(),
@@ -834,7 +835,7 @@ void PasswordStoreAndroidBackend::OnLoginsChanged(
     return;  // Task cleaned up after returning from background.
   }
   reply->RecordMetrics(/*error=*/std::nullopt);
-  DCHECK(reply->Holds<PasswordChangesOrErrorReply>());
+  CHECK(reply->Holds<PasswordChangesOrErrorReply>(), base::NotFatalUntil::M161);
 
   last_error_ = ActionableError::kNoError;
   main_task_runner_->PostTask(
@@ -858,7 +859,8 @@ void PasswordStoreAndroidBackend::OnError(JobId job_id,
       PasswordStoreBackendErrorType::kUncategorized);
 
   if (error.api_error_code.has_value()) {
-    DCHECK_EQ(AndroidBackendErrorType::kExternalError, error.type);
+    CHECK_EQ(AndroidBackendErrorType::kExternalError, error.type,
+             base::NotFatalUntil::M161);
     int api_error = error.api_error_code.value();
     reported_error.android_backend_api_error = api_error;
     auto api_error_code = static_cast<AndroidBackendAPIErrorCode>(api_error);
@@ -1054,7 +1056,7 @@ PasswordChangesOrErrorReply PasswordStoreAndroidBackend::
 
 void PasswordStoreAndroidBackend::OnForegroundSessionStart() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(main_sequence_checker_);
-  DCHECK(stored_passwords_changed_);
+  CHECK(stored_passwords_changed_, base::NotFatalUntil::M163);
 
   // Clear outdated pending tasks before the store queues a new request.
   ClearZombieTasks();

@@ -4,20 +4,24 @@
 
 #include "chrome/browser/glic/suggestions/contextual_cueing_helper.h"
 
-#include "base/command_line.h"
 #include "base/feature_list.h"
 #include "base/test/scoped_feature_list.h"
 #include "build/build_config.h"
+#include "chrome/browser/glic/public/glic_enabling.h"
+#include "chrome/browser/glic/public/glic_provider.h"
+#include "chrome/browser/glic/public/glic_provider_spec.h"
 #include "chrome/browser/glic/suggestions/contextual_cueing_features.h"
 #include "chrome/browser/glic/suggestions/contextual_cueing_service.h"
 #include "chrome/browser/glic/suggestions/contextual_cueing_service_factory.h"
 #include "chrome/browser/glic/suggestions/mock_contextual_cueing_service.h"
+#include "chrome/browser/glic/test_support/glic_test_environment.h"
+#include "chrome/browser/glic/test_support/scoped_glic_provider_override.h"
 #include "chrome/browser/global_features.h"
 #include "chrome/browser/optimization_guide/mock_optimization_guide_keyed_service.h"
 #include "chrome/browser/optimization_guide/optimization_guide_keyed_service_factory.h"
 #include "chrome/browser/page_content_annotations/page_content_extraction_service_factory.h"
+#include "chrome/browser/signin/identity_test_environment_profile_adaptor.h"
 #include "chrome/browser/ui/ui_features.h"
-#include "chrome/common/chrome_switches.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
 #include "chrome/test/base/testing_browser_process.h"
 #include "chrome/test/base/testing_profile_manager.h"
@@ -27,18 +31,12 @@
 #include "content/public/test/navigation_simulator.h"
 #include "ui/base/unowned_user_data/unowned_user_data_host.h"
 
-#if !BUILDFLAG(IS_ANDROID)
-#include "chrome/browser/glic/test_support/glic_test_environment.h"
-#endif  // !BUILDFLAG(IS_ANDROID)
-
 #if BUILDFLAG(IS_CHROMEOS)
 #include "chrome/browser/ash/test/glic_user_session_test_helper.h"
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
 namespace glic {
 namespace {
-
-#if !BUILDFLAG(IS_ANDROID)
 
 using ::testing::Return;
 
@@ -77,9 +75,6 @@ class ContextualCueingHelperTest : public ChromeRenderViewHostTestHarness {
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
     ChromeRenderViewHostTestHarness::SetUp();
-
-    // Bypass glic eligibility check.
-    base::CommandLine::ForCurrentProcess()->AppendSwitch(::switches::kGlicDev);
 
     glic_test_env_.SetupProfile(profile());
   }
@@ -121,16 +116,18 @@ class ContextualCueingHelperTest : public ChromeRenderViewHostTestHarness {
   }
 
   TestingProfile::TestingFactories GetTestingFactories() const override {
-    return {TestingProfile::TestingFactory{
-                OptimizationGuideKeyedServiceFactory::GetInstance(),
-                base::BindRepeating(&CreateOptimizationGuideKeyedService)},
-            TestingProfile::TestingFactory{
-                page_content_annotations::PageContentExtractionServiceFactory::
-                    GetInstance(),
-                base::BindRepeating(&CreatePageContentExtractionService)},
-            TestingProfile::TestingFactory{
-                ContextualCueingServiceFactory::GetInstance(),
-                base::BindRepeating(&CreateContextualCueingService)}};
+    return IdentityTestEnvironmentProfileAdaptor::
+        GetIdentityTestEnvironmentFactoriesWithAppendedFactories(
+            {TestingProfile::TestingFactory{
+                 OptimizationGuideKeyedServiceFactory::GetInstance(),
+                 base::BindRepeating(&CreateOptimizationGuideKeyedService)},
+             TestingProfile::TestingFactory{
+                 page_content_annotations::PageContentExtractionServiceFactory::
+                     GetInstance(),
+                 base::BindRepeating(&CreatePageContentExtractionService)},
+             TestingProfile::TestingFactory{
+                 ContextualCueingServiceFactory::GetInstance(),
+                 base::BindRepeating(&CreateContextualCueingService)}});
   }
 
   std::unique_ptr<ContextualCueingHelper> CreateContextualCueingHelper() {
@@ -141,6 +138,7 @@ class ContextualCueingHelperTest : public ChromeRenderViewHostTestHarness {
   }
 
  private:
+  GlicEnabling::ScopedBypassEnablementChecksForTesting scoped_glic_bypass_;
   // Declared before `tab_` so the host outlives references handed to helpers
   // attached to the mock tab.
   ui::UnownedUserDataHost user_data_host_;
@@ -158,6 +156,28 @@ TEST_F(ContextualCueingHelperTest, TabHelperStartsUp) {
   std::unique_ptr<ContextualCueingHelper> contextual_cueing_helper =
       CreateContextualCueingHelper();
   EXPECT_NE(nullptr, contextual_cueing_helper);
+}
+
+// Like `ContextualCueingHelperTest`, but the profile is latched to Gemini
+// Enterprise.
+class ContextualCueingHelperGeminiEnterpriseTest
+    : public ContextualCueingHelperTest {
+ private:
+  ScopedGlicProviderOverride provider_override_{
+      GlicProvider::kGeminiEnterprise};
+};
+
+// Gemini Enterprise supports neither contextual cueing nor zero state
+// suggestions, so no helper is created.
+TEST_F(ContextualCueingHelperGeminiEnterpriseTest, TabHelperNotCreated) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures({kContextualCueing, kGlicZeroStateSuggestions},
+                                {});
+  ASSERT_EQ(GetGlicProviderSpec(profile()).GetSettingsSectionId(),
+            kGeminiEnterpriseSettingsSectionId);
+  EXPECT_FALSE(IsContextualCueingEnabled(profile()));
+  EXPECT_FALSE(IsZeroStateSuggestionsEnabled(profile()));
+  EXPECT_EQ(nullptr, CreateContextualCueingHelper());
 }
 
 TEST_F(ContextualCueingHelperTest, Committed404Page) {
@@ -198,7 +218,6 @@ TEST_F(ContextualCueingHelperTest, Committed404Page) {
   navigation_simulator->Commit();
 }
 
-#endif  // !BUILDFLAG(IS_ANDROID)
 
 }  // namespace
 }  // namespace glic

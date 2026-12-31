@@ -6,7 +6,7 @@ The native system shell is **Ash**, the ChromeOS window manager and system UI al
 
 ## Remote desktop
 
-Open the main browser menu and choose **Remote desktop → Your computers** or **Remote desktop → One-time support**. Each command opens the [Google access page](https://remotedesktop.google.com/access) or [support page](https://remotedesktop.google.com/support) in the current browser profile. Choosing the same destination again focuses its tab if the URL still matches. An active session at another URL keeps its own tab. Sign-in, approval, the PIN and disconnection stay with the site.
+Choose **Remote desktop → Your computers** to open [Station computers](https://slipstream.codes/station/computers) with your Parallax account. Choose **One-time support with Google** for [Chrome Remote Desktop support](https://remotedesktop.google.com/support). The browser reuses a matching tab in the current profile and leaves active sessions at other URLs alone.
 
 Use `python3 parallax/tools/launch.py --configuration os-development --remote-desktop access` to start directly on the access page. Use `support` for one-time help. The Linux desktop entry includes both actions.
 
@@ -85,7 +85,7 @@ The intended sequence is:
 - Build and boot a ChromiumOS VM image with the Parallax browser.
 - Add device enrollment, update/recovery infrastructure, and hardware targets.
 
-Upstream references: [pinned ChromeOS/Ash development instructions](https://chromium.googlesource.com/chromium/src/+/5869fe313571d75152b77813cf0a4ee26a4e6df0/docs/chromeos_build_instructions.md), [ChromiumOS developer guide](https://www.chromium.org/chromium-os/developer-library/guides/development/developer-guide/).
+Upstream references: [pinned ChromeOS/Ash development instructions](https://chromium.googlesource.com/chromium/src/+/d5259508ce2741a8a95a777bc5322901f84ffbf2/docs/chromeos_build_instructions.md), [ChromiumOS developer guide](https://www.chromium.org/chromium-os/developer-library/guides/development/developer-guide/).
 
 ## Windows reference VM with WHPX
 
@@ -154,7 +154,7 @@ The initial `max` CPU trial initialized WHPX but the executing guest paused with
 qemu64,+ssse3,+sse4.1,+sse4.2,+aes,+pclmulqdq,+popcnt,+cx16,+lahf_lm,-xsave,-xsaveopt,-xsavec,-xsaves,-avx,-avx2
 ```
 
-This conservative baseline has booted the upstream **R155-16820.30.0** test image (**Chromium 155.0.8059.78**) headlessly on the local Windows WHPX host. Validation confirmed an active fake test session and a framebuffer screenshot showing the Ash shelf, launcher, clock and a Chromium browser window at `chrome://version`. The same desktop check passed after a clean shutdown and restart with the final helper in GTK window mode. This is upstream reference-guest evidence; the repository's Chromium **155.0.8059.84** Parallax Station browser/system build has not been boot-validated.
+This conservative baseline has booted the upstream **R155-16820.30.0** test image (**Chromium 155.0.8059.78**) headlessly on the local Windows WHPX host. Validation confirmed an active fake test session and a framebuffer screenshot showing the Ash shelf, launcher, clock and a Chromium browser window at `chrome://version`. The same desktop check passed after a clean shutdown and restart with the final helper in GTK window mode. This is upstream reference-guest evidence; the repository's Chromium **159.0.8154.113** Parallax Station browser/system build has not been boot-validated.
 
 The reference test session used the official test image's `autologin.py -w` flow and upstream public test access. This establishes a fake development session without exercising a personal account or Parallax authentication. No key material or credentials are included here.
 

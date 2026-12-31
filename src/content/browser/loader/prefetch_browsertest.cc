@@ -9,6 +9,7 @@
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/run_loop.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/stringprintf.h"
 #include "base/test/bind.h"
@@ -31,7 +32,6 @@
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/content_browser_test.h"
 #include "content/public/test/content_browser_test_utils.h"
-#include "content/public/test/fenced_frame_test_util.h"
 #include "content/public/test/test_frame_navigation_observer.h"
 #include "content/public/test/url_loader_monitor.h"
 #include "content/shell/browser/shell.h"
@@ -79,18 +79,23 @@ class PrefetchBrowserTest
         split_cache_test_case_(GetParam()),
         split_cache_experiment_feature_list_(GetParam(),
                                              kTestCaseToFeatureMapping) {
-    std::vector<base::test::FeatureRef> enabled_features;
+    std::vector<base::test::FeatureRefAndParams> enabled_features;
     std::vector<base::test::FeatureRef> disabled_features;
     if (IsSplitCacheEnabled()) {
       enabled_features.emplace_back(
-          net::features::kSplitCacheByNetworkIsolationKey);
+          net::features::kSplitCacheByNetworkIsolationKey,
+          base::FieldTrialParams());
     } else {
       disabled_features.emplace_back(
           net::features::kSplitCacheByNetworkIsolationKey);
     }
-    enabled_features.emplace_back(net::features::kHttpCacheNoVarySearch);
-    split_cache_enabled_feature_list_.InitWithFeatures(enabled_features,
-                                                       disabled_features);
+    enabled_features.emplace_back(net::features::kHttpCacheNoVarySearch,
+                                  base::FieldTrialParams());
+    enabled_features.emplace_back(
+        blink::features::kRestrictLinkHeaderOnSubresource,
+        base::FieldTrialParams{{"disable_resource_load", "false"}});
+    split_cache_enabled_feature_list_.InitWithFeaturesAndParameters(
+        enabled_features, disabled_features);
   }
 
   PrefetchBrowserTest(const PrefetchBrowserTest&) = delete;
@@ -968,9 +973,10 @@ IN_PROC_BROWSER_TEST_P(PrefetchBrowserTest, SignedExchangeWithPreload) {
       target_sxg_path,
       // We mock the SignedExchangeHandler, so just return a HTML content
       // as "application/signed-exchange;v=b3".
-      ResponseEntry(MockSignedExchangeHandler::kMockSxgPrefix +
-                        "<head><title>Prefetch Target (SXG)</title><script "
-                        "src=\"./preload.js\"></script></head>",
+      ResponseEntry(base::StrCat({MockSignedExchangeHandler::kMockSxgPrefix,
+                                  "<head><title>Prefetch Target (SXG)</title>"
+                                  "<script src=\"./preload.js\"></script>"
+                                  "</head>"}),
                     "application/signed-exchange;v=b3",
                     {{"x-content-type-options", "nosniff"}}));
   RegisterResponse(preload_path_in_sxg,
@@ -1032,9 +1038,10 @@ IN_PROC_BROWSER_TEST_P(PrefetchBrowserTest,
       target_sxg_path,
       // We mock the SignedExchangeHandler, so just return a HTML content
       // as "application/signed-exchange;v=b3".
-      ResponseEntry(MockSignedExchangeHandler::kMockSxgPrefix +
-                        "<head><title>Prefetch Target (SXG)</title><script "
-                        "src=\"./preload.js\"></script></head>",
+      ResponseEntry(base::StrCat({MockSignedExchangeHandler::kMockSxgPrefix,
+                                  "<head><title>Prefetch Target (SXG)</title>"
+                                  "<script src=\"./preload.js\"></script>"
+                                  "</head>"}),
                     "application/signed-exchange;v=b3",
                     {{"x-content-type-options", "nosniff"}}));
   RegisterResponse(preload_path_in_sxg,

@@ -30,9 +30,10 @@ namespace base::i18n_internal {
 // i.e. the subtags that come before extensions have already been consumed.
 // It checks that the first subtag is a singleton (a subtag of length 1) and
 // then consumes all the subtags after that until it reaches a subtag that is
-// not a extension subtag (see the function `IsExtensionSubtag` for more info).
-// It does that repeatedly as there can be multiple extensions in a BCP47 tag.
-// There are also two cases where the parsing would fail (std::nullopt is
+// not a extension subtag (see the function
+// `Bcp47SubtagParser::IsSubtagType(SubtagType::kExtensionSubtag)` for more
+// info). It does that repeatedly as there can be multiple extensions in a BCP47
+// tag. There are also two cases where the parsing would fail (std::nullopt is
 // returned):
 // - Repeated singleton: there are more than one extension with the same
 // singleton, this is not allowed by the BCP47 standard.
@@ -42,15 +43,14 @@ constexpr std::optional<base::flat_map<char, std::vector<std::string_view>>>
 ParseBcp47Extensions(SubtagsReader& subtags) {
   base::flat_map<char, std::vector<std::string_view>> result;
   std::string_view singleton;
-  while (!(singleton = subtags.Read(SubtagsReader::Type::kExtensionSingleton))
-              .empty()) {
+  while (!(singleton = subtags.Read(SubtagType::kExtensionSingleton)).empty()) {
     char normalized_singleton = base::ToLowerASCII(singleton.front());
     auto [it, inserted] = result.try_emplace(normalized_singleton);
     // There cannot be two extensions with the same singleton in a language tag.
     if (!inserted) {
       return std::nullopt;
     }
-    it->second = subtags.ReadSubtags(SubtagsReader::Type::kExtensionSubtag);
+    it->second = subtags.ReadSubtags(SubtagType::kExtensionSubtag);
   }
 
   return result;
@@ -58,31 +58,37 @@ ParseBcp47Extensions(SubtagsReader& subtags) {
 
 // Assumes that the first subtag is the "x" singleton subtag. It parses all the
 // following subtags by checking whether they are valid private-use subtags (see
-// the `IsPrivateUseSubtag` function for more details). If the "x" singleton is
-// not followed by any valid subtag, parsing fails (std::nullopt is returned) as
-// this is not allowed by the BCP47 standard.
+// the `Bcp47SubtagParser::IsSubtagType(SubtagType::kPrivateUseSubtag)` function
+// for more details). If the "x" singleton is not followed by any valid subtag,
+// parsing fails (std::nullopt is returned) as this is not allowed by the BCP47
+// standard.
 constexpr std::vector<std::string_view> ParseBcp47PrivateUse(
     SubtagsReader& subtags) {
-  if (subtags.Read(SubtagsReader::Type::kPrivateUseSingleton).empty()) {
+  if (subtags.Read(SubtagType::kPrivateUseSingleton).empty()) {
     return std::vector<std::string_view>();
   }
 
-  return subtags.ReadSubtags(SubtagsReader::Type::kPrivateUseSubtag);
+  return subtags.ReadSubtags(SubtagType::kPrivateUseSubtag);
 }
 
 // The parsed BCP47 tag. It is a view on the actual input string.
 struct ParsedBcp47Tag {
-  // See the comments in `IsLanguageSubtag`.
+  // See the comments in
+  // `Bcp47SubtagParser::IsSubtagType(SubtagType::kLanguage)`.
   std::string_view language;
-  // See the comments in `IsScriptSubtag`.
+  // See the comments in `Bcp47SubtagParser::IsSubtagType(SubtagType::kScript)`.
   std::string_view script;
-  // See the comments in `IsRegionSubtag`.
+  // See the comments in `Bcp47SubtagParser::IsSubtagType(SubtagType::kRegion)`.
   std::string_view region;
-  // See the comments in `IsVariantSubtag`.
+  // See the comments in
+  // `Bcp47SubtagParser::IsSubtagType(SubtagType::kVariant)`.
   std::vector<std::string_view> variants;
-  // See the comments in `IsExtensionSingleton` and `IsExtensionSubtag`.
+  // See the comments in
+  // `Bcp47SubtagParser::IsSubtagType(SubtagType::kExtensionSingleton)` and
+  // `Bcp47SubtagParser::IsSubtagType(SubtagType::kExtensionSubtag)`.
   base::flat_map<char, std::vector<std::string_view>> extensions;
-  // See the comments in `IsPrivateUseSubtag`.
+  // See the comments in
+  // `Bcp47SubtagParser::IsSubtagType(SubtagType::kPrivateUseSubtag)`.
   std::vector<std::string_view> private_use;
 };
 
@@ -110,14 +116,14 @@ constexpr bool AreSubtagsKnown(const ParsedBcp47Tag& parsed_tag) {
 //   language["-"script]["-"region]*("-"variant)*["-"extensions]["-"private_use]
 constexpr std::optional<ParsedBcp47Tag> ParseBcp47Tag(SubtagsReader subtags) {
   ParsedBcp47Tag parsed_tag;
-  parsed_tag.language = subtags.Read(SubtagsReader::Type::kLanguage);
+  parsed_tag.language = subtags.Read(SubtagType::kLanguage);
   if (parsed_tag.language.empty()) {
     return std::nullopt;
   }
 
-  parsed_tag.script = subtags.Read(SubtagsReader::Type::kScript);
-  parsed_tag.region = subtags.Read(SubtagsReader::Type::kRegion);
-  parsed_tag.variants = subtags.ReadSubtags(SubtagsReader::Type::kVariant);
+  parsed_tag.script = subtags.Read(SubtagType::kScript);
+  parsed_tag.region = subtags.Read(SubtagType::kRegion);
+  parsed_tag.variants = subtags.ReadSubtags(SubtagType::kVariant);
 
   std::optional<base::flat_map<char, std::vector<std::string_view>>>
       extensions = ParseBcp47Extensions(subtags);
@@ -144,7 +150,7 @@ constexpr std::optional<ParsedBcp47Tag> ParseBcp47Tag(
   if (tag.empty()) {
     return std::nullopt;
   }
-  return ParseBcp47Tag(SubtagsReader(tag));
+  return ParseBcp47Tag(SubtagsReader::Create(tag));
 }
 
 // Reconstructs the BCP47 tag's individual subtags and hyphen separators from

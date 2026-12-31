@@ -163,7 +163,7 @@ void ProcessRankPolicyAndroid::OnGuestViewAssociated(
 }
 
 void ProcessRankPolicyAndroid::OnPassedToGraph(Graph* graph) {
-  DCHECK(graph->HasOnlySystemNode());
+  CHECK(graph->HasOnlySystemNode(), base::NotFatalUntil::M163);
   graph->AddPageNodeObserver(this);
 }
 
@@ -279,6 +279,10 @@ void ProcessRankPolicyAndroid::OnEmbedderFrameNodeChanged(
 }
 
 void ProcessRankPolicyAndroid::OnIsActiveTabChanged(const PageNode* page_node) {
+  UpdateProcessRank(page_node);
+}
+
+void ProcessRankPolicyAndroid::OnIsDiscardedChanged(const PageNode* page_node) {
   UpdateProcessRank(page_node);
 }
 

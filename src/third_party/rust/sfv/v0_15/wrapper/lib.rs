@@ -3,131 +3,138 @@
 // found in the LICENSE file.
 
 use sfv::{BareItemFromInput, KeyRef};
+use std::collections::hash_map::{Entry, HashMap};
 use std::convert::Infallible;
 use std::pin::Pin;
 
 /// C++ bindings
 #[cxx::bridge(namespace=sfv)]
 mod ffi {
+    struct ItemParts<'a> {
+        bare_item: Pin<&'a mut BareItem>,
+        params: Pin<&'a mut Parameters>,
+    }
+
+    struct InnerListParts<'a> {
+        items: Pin<&'a mut InnerListItems>,
+        params: Pin<&'a mut Parameters>,
+    }
+
     // From the `wrapper_functions` target.
     unsafe extern "C++" {
         include!("third_party/rust/sfv/v0_15/wrapper/functions.h");
 
+        type BareItem;
         type Dictionary;
+        type InnerListItems;
         type List;
-        type Member;
         type Parameters;
 
-        fn list_append_member(ctx: Pin<&mut List>) -> Pin<&mut Member>;
+        fn list_append_item(ctx: Pin<&mut List>) -> ItemParts<'_>;
+        fn list_append_inner_list(ctx: Pin<&mut List>) -> InnerListParts<'_>;
 
-        fn dictionary_reset_key<'a>(ctx: Pin<&'a mut Dictionary>, key: &str)
-            -> Pin<&'a mut Member>;
+        fn dictionary_append_item<'a>(ctx: Pin<&'a mut Dictionary>, key: &str) -> ItemParts<'a>;
+        fn dictionary_set_item(ctx: Pin<&mut Dictionary>, index: usize) -> ItemParts<'_>;
+        fn dictionary_append_inner_list<'a>(
+            ctx: Pin<&'a mut Dictionary>,
+            key: &str,
+        ) -> InnerListParts<'a>;
+        fn dictionary_set_inner_list(ctx: Pin<&mut Dictionary>, index: usize)
+            -> InnerListParts<'_>;
 
-        fn set_member_boolean(ctx: Pin<&mut Member>, val: bool);
-        fn set_member_integer(ctx: Pin<&mut Member>, val: i64);
-        fn set_member_decimal(ctx: Pin<&mut Member>, val: f64);
-        fn set_member_string(ctx: Pin<&mut Member>, val: &str);
-        fn set_member_token(ctx: Pin<&mut Member>, val: &str);
-        fn set_member_byte_sequence(ctx: Pin<&mut Member>, val: &[u8]);
+        fn set_bare_item_boolean(ctx: Pin<&mut BareItem>, val: bool);
+        fn set_bare_item_integer(ctx: Pin<&mut BareItem>, val: i64);
+        fn set_bare_item_decimal(ctx: Pin<&mut BareItem>, val: f64);
+        fn set_bare_item_string(ctx: Pin<&mut BareItem>, val: &str);
+        fn set_bare_item_token(ctx: Pin<&mut BareItem>, val: &str);
+        fn set_bare_item_byte_sequence(ctx: Pin<&mut BareItem>, val: &[u8]);
 
-        fn set_member_inner_list(ctx: Pin<&mut Member>);
+        fn inner_list_append_item(ctx: Pin<&mut InnerListItems>) -> ItemParts<'_>;
 
-        fn get_member_params(ctx: Pin<&mut Member>) -> Pin<&mut Parameters>;
-        fn get_item_params(ctx: Pin<&mut Member>) -> Pin<&mut Parameters>;
-
-        fn set_parameter_boolean(ctx: Pin<&mut Parameters>, key: &str, val: bool);
-        fn set_parameter_integer(ctx: Pin<&mut Parameters>, key: &str, val: i64);
-        fn set_parameter_decimal(ctx: Pin<&mut Parameters>, key: &str, val: f64);
-        fn set_parameter_string(ctx: Pin<&mut Parameters>, key: &str, val: &str);
-        fn set_parameter_token(ctx: Pin<&mut Parameters>, key: &str, val: &str);
-        fn set_parameter_byte_sequence(ctx: Pin<&mut Parameters>, key: &str, val: &[u8]);
+        fn params_append<'a>(ctx: Pin<&'a mut Parameters>, key: &str) -> Pin<&'a mut BareItem>;
+        fn params_get(ctx: Pin<&mut Parameters>, index: usize) -> Pin<&mut BareItem>;
     }
 
     extern "Rust" {
-        fn decode_item(input: &[u8], ctx: Pin<&mut Member>) -> bool;
+        fn decode_item(input: &[u8], item: ItemParts<'_>, strict: bool) -> bool;
 
-        fn decode_list(input: &[u8], ctx: Pin<&mut List>) -> bool;
+        fn decode_list(input: &[u8], ctx: Pin<&mut List>, strict: bool) -> bool;
 
-        fn decode_dictionary(input: &[u8], ctx: Pin<&mut Dictionary>) -> bool;
+        fn decode_dictionary(input: &[u8], ctx: Pin<&mut Dictionary>, strict: bool) -> bool;
     }
 }
 
-pub type Dictionary = ffi::Dictionary;
-pub type List = ffi::List;
-pub type Member = ffi::Member;
-pub type Parameters = ffi::Parameters;
-
-struct MemberVisitor<'a> {
-    member: Pin<&'a mut Member>,
-    is_inner: bool,
+fn set_bare_item(out: Pin<&mut ffi::BareItem>, bare_item: BareItemFromInput<'_>) {
+    match bare_item {
+        BareItemFromInput::Decimal(v) => ffi::set_bare_item_decimal(out, f64::from(v)),
+        BareItemFromInput::Integer(v) => ffi::set_bare_item_integer(out, i64::from(v)),
+        BareItemFromInput::String(ref v) => ffi::set_bare_item_string(out, v.as_str()),
+        BareItemFromInput::ByteSequence(ref v) => ffi::set_bare_item_byte_sequence(out, v),
+        BareItemFromInput::Boolean(v) => ffi::set_bare_item_boolean(out, v),
+        BareItemFromInput::Token(v) => ffi::set_bare_item_token(out, v.as_str()),
+        // RFC 8941 does not define these types; only RFC 9651 does.
+        BareItemFromInput::Date(_) | BareItemFromInput::DisplayString(_) => unreachable!(),
+    }
 }
 
-impl<'de> sfv::visitor::ItemVisitor<'de> for MemberVisitor<'_> {
-    type Out = ();
-    type Error = Infallible;
+const SMALL_INDEX_MAP_CAPACITY: usize = 16;
 
-    fn bare_item(
-        mut self,
-        bare_item: BareItemFromInput<'de>,
-    ) -> Result<impl sfv::visitor::ParameterVisitor<'de, Out = Self::Out>, Self::Error> {
-        match bare_item {
-            BareItemFromInput::Decimal(v) => {
-                ffi::set_member_decimal(self.member.as_mut(), f64::from(v))
+#[allow(clippy::large_enum_variant)]
+enum KeyIndexMap<'de> {
+    Small { keys: [&'de str; SMALL_INDEX_MAP_CAPACITY], len: usize },
+    Large(HashMap<&'de str, usize>),
+}
+
+impl<'de> KeyIndexMap<'de> {
+    fn new() -> Self {
+        Self::Small { keys: [""; SMALL_INDEX_MAP_CAPACITY], len: 0 }
+    }
+
+    /// Looks up `key` in the map. Returns `Some(index)` if already present, or
+    /// inserts `key` at the next sequential index and returns `None`.
+    fn get_or_insert(&mut self, key: &'de str) -> Option<usize> {
+        match self {
+            Self::Small { keys, len } => {
+                if let Some(index) = keys[..*len].iter().position(|&k| k == key) {
+                    return Some(index);
+                }
+                if let Some(slot) = keys.get_mut(*len) {
+                    *slot = key;
+                    *len += 1;
+                    return None;
+                }
+                let mut map = HashMap::with_capacity(SMALL_INDEX_MAP_CAPACITY * 2);
+                map.extend(keys.iter().copied().zip(0..));
+                map.insert(key, SMALL_INDEX_MAP_CAPACITY);
+                *self = Self::Large(map);
+                None
             }
-            BareItemFromInput::Integer(v) => {
-                ffi::set_member_integer(self.member.as_mut(), i64::from(v))
+            Self::Large(map) => {
+                let next_index = map.len();
+                match map.entry(key) {
+                    Entry::Occupied(entry) => Some(*entry.get()),
+                    Entry::Vacant(entry) => {
+                        entry.insert(next_index);
+                        None
+                    }
+                }
             }
-            BareItemFromInput::String(ref v) => {
-                ffi::set_member_string(self.member.as_mut(), v.as_str())
-            }
-            BareItemFromInput::ByteSequence(ref v) => {
-                ffi::set_member_byte_sequence(self.member.as_mut(), v)
-            }
-            BareItemFromInput::Boolean(v) => ffi::set_member_boolean(self.member.as_mut(), v),
-            BareItemFromInput::Token(v) => ffi::set_member_token(self.member.as_mut(), v.as_str()),
-            // RFC 8941 does not define these types; only RFC 9651 does.
-            BareItemFromInput::Date(_) | BareItemFromInput::DisplayString(_) => unreachable!(),
-        };
-        let params = if self.is_inner {
-            ffi::get_item_params(self.member)
-        } else {
-            ffi::get_member_params(self.member)
-        };
-        Ok(ParameterVisitor { params })
+        }
     }
 }
 
-impl<'de> sfv::visitor::EntryVisitor<'de> for MemberVisitor<'_> {
-    type Error = Infallible;
+struct ParamVisitor<'a, 'de> {
+    params: Pin<&'a mut ffi::Parameters>,
+    indices: KeyIndexMap<'de>,
+}
 
-    fn item(self) -> Result<impl sfv::visitor::ItemVisitor<'de>, Self::Error> {
-        Ok(self)
-    }
-
-    fn inner_list(mut self) -> Result<impl sfv::visitor::InnerListVisitor<'de>, Self::Error> {
-        ffi::set_member_inner_list(self.member.as_mut());
-        Ok(self)
+impl<'a> ParamVisitor<'a, '_> {
+    fn new(params: Pin<&'a mut ffi::Parameters>) -> Self {
+        Self { params, indices: KeyIndexMap::new() }
     }
 }
 
-impl<'de> sfv::visitor::InnerListVisitor<'de> for MemberVisitor<'_> {
-    type Error = Infallible;
-
-    fn item(&mut self) -> Result<impl sfv::visitor::ItemVisitor<'de>, Self::Error> {
-        Ok(MemberVisitor { member: self.member.as_mut(), is_inner: true })
-    }
-
-    fn finish(self) -> Result<impl sfv::visitor::ParameterVisitor<'de>, Self::Error> {
-        let params = ffi::get_member_params(self.member);
-        Ok(ParameterVisitor { params })
-    }
-}
-
-struct ParameterVisitor<'a> {
-    params: Pin<&'a mut Parameters>,
-}
-
-impl<'de> sfv::visitor::ParameterVisitor<'de> for ParameterVisitor<'_> {
+impl<'de> sfv::visitor::ParameterVisitor<'de> for ParamVisitor<'_, 'de> {
     type Out = ();
     type Error = Infallible;
 
@@ -136,27 +143,11 @@ impl<'de> sfv::visitor::ParameterVisitor<'de> for ParameterVisitor<'_> {
         key: &'de KeyRef,
         value: BareItemFromInput<'de>,
     ) -> Result<(), Self::Error> {
-        match value {
-            BareItemFromInput::Decimal(v) => {
-                ffi::set_parameter_decimal(self.params.as_mut(), key.as_str(), f64::from(v))
-            }
-            BareItemFromInput::Integer(v) => {
-                ffi::set_parameter_integer(self.params.as_mut(), key.as_str(), i64::from(v))
-            }
-            BareItemFromInput::String(ref v) => {
-                ffi::set_parameter_string(self.params.as_mut(), key.as_str(), v.as_str())
-            }
-            BareItemFromInput::ByteSequence(ref v) => {
-                ffi::set_parameter_byte_sequence(self.params.as_mut(), key.as_str(), v)
-            }
-            BareItemFromInput::Boolean(v) => {
-                ffi::set_parameter_boolean(self.params.as_mut(), key.as_str(), v)
-            }
-            BareItemFromInput::Token(v) => {
-                ffi::set_parameter_token(self.params.as_mut(), key.as_str(), v.as_str())
-            }
-            BareItemFromInput::Date(_) | BareItemFromInput::DisplayString(_) => unreachable!(),
-        }
+        let out = match self.indices.get_or_insert(key.as_str()) {
+            Some(index) => ffi::params_get(self.params.as_mut(), index),
+            None => ffi::params_append(self.params.as_mut(), key.as_str()),
+        };
+        set_bare_item(out, value);
         Ok(())
     }
 
@@ -165,17 +156,49 @@ impl<'de> sfv::visitor::ParameterVisitor<'de> for ParameterVisitor<'_> {
     }
 }
 
-struct ListVisitor<'a> {
-    list: Pin<&'a mut List>,
+impl<'de> sfv::visitor::ItemVisitor<'de> for ffi::ItemParts<'_> {
+    type Out = ();
+    type Error = Infallible;
+
+    fn bare_item(
+        self,
+        bare_item: BareItemFromInput<'de>,
+    ) -> Result<impl sfv::visitor::ParameterVisitor<'de, Out = Self::Out>, Self::Error> {
+        set_bare_item(self.bare_item, bare_item);
+        Ok(ParamVisitor::new(self.params))
+    }
 }
 
-impl<'de> sfv::visitor::ListVisitor<'de> for ListVisitor<'_> {
+impl<'de> sfv::visitor::InnerListVisitor<'de> for ffi::InnerListParts<'_> {
+    type Error = Infallible;
+
+    fn item(&mut self) -> Result<impl sfv::visitor::ItemVisitor<'de>, Self::Error> {
+        Ok(ffi::inner_list_append_item(self.items.as_mut()))
+    }
+
+    fn finish(self) -> Result<impl sfv::visitor::ParameterVisitor<'de>, Self::Error> {
+        Ok(ParamVisitor::new(self.params))
+    }
+}
+
+impl<'de> sfv::visitor::EntryVisitor<'de> for Pin<&mut ffi::List> {
+    type Error = Infallible;
+
+    fn item(self) -> Result<impl sfv::visitor::ItemVisitor<'de>, Self::Error> {
+        Ok(ffi::list_append_item(self))
+    }
+
+    fn inner_list(self) -> Result<impl sfv::visitor::InnerListVisitor<'de>, Self::Error> {
+        Ok(ffi::list_append_inner_list(self))
+    }
+}
+
+impl<'de> sfv::visitor::ListVisitor<'de> for Pin<&mut ffi::List> {
     type Out = ();
     type Error = Infallible;
 
     fn entry(&mut self) -> Result<impl sfv::visitor::EntryVisitor<'de>, Self::Error> {
-        let member = ffi::list_append_member(self.list.as_mut());
-        Ok(MemberVisitor { member, is_inner: false })
+        Ok(self.as_mut())
     }
 
     fn finish(self) -> Result<Self::Out, Self::Error> {
@@ -183,11 +206,38 @@ impl<'de> sfv::visitor::ListVisitor<'de> for ListVisitor<'_> {
     }
 }
 
-struct DictionaryVisitor<'a> {
-    dictionary: Pin<&'a mut Dictionary>,
+struct DictionaryEntryVisitor<'a, 'de> {
+    dict: Pin<&'a mut ffi::Dictionary>,
+    indices: &'a mut KeyIndexMap<'de>,
+    key: &'de str,
 }
 
-impl<'de> sfv::visitor::DictionaryVisitor<'de> for DictionaryVisitor<'_> {
+impl<'de> sfv::visitor::EntryVisitor<'de> for DictionaryEntryVisitor<'_, 'de> {
+    type Error = Infallible;
+
+    fn item(self) -> Result<impl sfv::visitor::ItemVisitor<'de>, Self::Error> {
+        let item = match self.indices.get_or_insert(self.key) {
+            Some(index) => ffi::dictionary_set_item(self.dict, index),
+            None => ffi::dictionary_append_item(self.dict, self.key),
+        };
+        Ok(item)
+    }
+
+    fn inner_list(self) -> Result<impl sfv::visitor::InnerListVisitor<'de>, Self::Error> {
+        let inner_list = match self.indices.get_or_insert(self.key) {
+            Some(index) => ffi::dictionary_set_inner_list(self.dict, index),
+            None => ffi::dictionary_append_inner_list(self.dict, self.key),
+        };
+        Ok(inner_list)
+    }
+}
+
+struct DictVisitor<'a, 'de> {
+    dict: Pin<&'a mut ffi::Dictionary>,
+    indices: KeyIndexMap<'de>,
+}
+
+impl<'de> sfv::visitor::DictionaryVisitor<'de> for DictVisitor<'_, 'de> {
     type Out = ();
     type Error = Infallible;
 
@@ -195,8 +245,11 @@ impl<'de> sfv::visitor::DictionaryVisitor<'de> for DictionaryVisitor<'_> {
         &mut self,
         key: &'de KeyRef,
     ) -> Result<impl sfv::visitor::EntryVisitor<'de>, Self::Error> {
-        let member = ffi::dictionary_reset_key(self.dictionary.as_mut(), key.as_str());
-        Ok(MemberVisitor { member, is_inner: false })
+        Ok(DictionaryEntryVisitor {
+            dict: self.dict.as_mut(),
+            indices: &mut self.indices,
+            key: key.as_str(),
+        })
     }
 
     fn finish(self) -> Result<Self::Out, Self::Error> {
@@ -207,12 +260,12 @@ impl<'de> sfv::visitor::DictionaryVisitor<'de> for DictionaryVisitor<'_> {
 /// Decodes a Structured Header Item from the input bytes using RFC 8941.
 ///
 /// Returns true if decoding was successful, and false otherwise.
-/// On success, the result is stored in the provided `Member`.
-pub fn decode_item(input: &[u8], member: Pin<&mut Member>) -> bool {
+/// On success, the result is stored in the provided `ItemParts`.
+pub fn decode_item(input: &[u8], item: ffi::ItemParts<'_>, strict: bool) -> bool {
     sfv::Parser::new(input)
         .with_version(sfv::Version::Rfc8941)
-        .with_lenient_mode(true)
-        .parse_item_with_visitor(MemberVisitor { member, is_inner: false })
+        .with_lenient_mode(!strict)
+        .parse_item_with_visitor(item)
         .is_ok()
 }
 
@@ -220,11 +273,11 @@ pub fn decode_item(input: &[u8], member: Pin<&mut Member>) -> bool {
 ///
 /// Returns true if decoding was successful, and false otherwise.
 /// On success, the result is stored in the provided `List`.
-pub fn decode_list(input: &[u8], list: Pin<&mut List>) -> bool {
+pub fn decode_list(input: &[u8], list: Pin<&mut ffi::List>, strict: bool) -> bool {
     sfv::Parser::new(input)
         .with_version(sfv::Version::Rfc8941)
-        .with_lenient_mode(true)
-        .parse_list_with_visitor(ListVisitor { list })
+        .with_lenient_mode(!strict)
+        .parse_list_with_visitor(list)
         .is_ok()
 }
 
@@ -232,10 +285,17 @@ pub fn decode_list(input: &[u8], list: Pin<&mut List>) -> bool {
 ///
 /// Returns true if decoding was successful, and false otherwise.
 /// On success, the result is stored in the provided `Dictionary`.
-pub fn decode_dictionary(input: &[u8], dictionary: Pin<&mut Dictionary>) -> bool {
+pub fn decode_dictionary(
+    input: &[u8],
+    dictionary: Pin<&mut ffi::Dictionary>,
+    strict: bool,
+) -> bool {
     sfv::Parser::new(input)
         .with_version(sfv::Version::Rfc8941)
-        .with_lenient_mode(true)
-        .parse_dictionary_with_visitor(DictionaryVisitor { dictionary })
+        .with_lenient_mode(!strict)
+        .parse_dictionary_with_visitor(DictVisitor {
+            dict: dictionary,
+            indices: KeyIndexMap::new(),
+        })
         .is_ok()
 }

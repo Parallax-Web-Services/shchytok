@@ -34,7 +34,9 @@
 #include "build/build_config.h"
 #include "components/os_crypt/async/browser/key_provider.h"
 #include "components/os_crypt/async/browser/os_crypt_async.h"
+#include "components/os_crypt/async/browser/test_key_provider.h"
 #include "components/os_crypt/async/browser/test_utils.h"
+#include "components/os_crypt/async/common/algorithm.mojom.h"
 #include "components/os_crypt/async/common/encryptor.h"
 #include "content/browser/storage_partition_impl.h"
 #include "content/public/browser/browser_context.h"
@@ -116,7 +118,6 @@ class WebUITestWebUIControllerFactory : public WebUIControllerFactory {
   std::unique_ptr<WebUIController> CreateWebUIControllerForURL(
       WebUI* web_ui,
       const GURL& url) override {
-    std::string foo(url.GetPath());
     if (url.GetPath() == "/nobinding/") {
       web_ui->SetBindings(BindingsPolicySet());
     }
@@ -944,6 +945,8 @@ static const FailureType kFailureTypes[] = {
 
 static const base::FilePath::CharType kCookieDatabaseName[] =
     FILE_PATH_LITERAL("TestCookies");
+static const base::FilePath::CharType kDeviceBoundSessionsDatabaseName[] =
+    FILE_PATH_LITERAL("TestDeviceBoundSessions");
 static const base::FilePath::CharType kNetworkSubpath[] =
     FILE_PATH_LITERAL("Network");
 
@@ -1398,6 +1401,97 @@ IN_PROC_BROWSER_TEST_F(MAYBE_NetworkServiceDataMigrationBrowserTest,
   EXPECT_EQ(kCookieValue, cookies[0].Value());
 }
 
+// Creates a network context that reads from `dir`/Network, migrating from
+// `dir`, and waits until the migration has finished. Device bound sessions are
+// not enabled for the context, so nothing opens the database and its bytes can
+// be compared afterwards.
+void MigrateDeviceBoundSessionsIn(const base::FilePath& dir) {
+  auto file_paths = network::mojom::NetworkContextFilePaths::New();
+  file_paths->data_directory = dir.Append(kNetworkSubpath);
+  file_paths->unsandboxed_data_path = dir;
+  file_paths->cookie_database_name = base::FilePath(kCookieDatabaseName);
+  file_paths->device_bound_sessions_database_name =
+      base::FilePath(kDeviceBoundSessionsDatabaseName);
+  file_paths->trigger_migration = true;
+
+  mojo::Remote<network::mojom::NetworkContext> network_context(
+      CreateNetworkContextForPaths(std::move(file_paths),
+                                   dir.Append(FILE_PATH_LITERAL("Cache"))));
+  mojo::Remote<network::mojom::CookieManager> cookie_manager;
+  network_context->GetCookieManager(
+      cookie_manager.BindNewPipeAndPassReceiver());
+  GetCookies(cookie_manager);
+}
+
+// The device bound sessions database must move together with the cookies that
+// its sessions protect.
+IN_PROC_BROWSER_TEST_F(MAYBE_NetworkServiceDataMigrationBrowserTest,
+                       MigratesDeviceBoundSessions) {
+  base::ScopedAllowBlockingForTesting allow_blocking;
+
+  base::FilePath tempdir;
+  ASSERT_TRUE(base::CreateTemporaryDirInDir(
+      shell()->web_contents()->GetBrowserContext()->GetPath(),
+      /*prefix=*/FILE_PATH_LITERAL(""), &tempdir));
+  const base::FilePath old_db =
+      tempdir.Append(kDeviceBoundSessionsDatabaseName);
+  const base::FilePath new_db =
+      tempdir.Append(kNetworkSubpath).Append(kDeviceBoundSessionsDatabaseName);
+  ASSERT_TRUE(base::WriteFile(old_db, "database"));
+  ASSERT_TRUE(base::WriteFile(sql::Database::JournalPath(old_db), "journal"));
+
+  base::HistogramTester histogram_tester;
+  MigrateDeviceBoundSessionsIn(tempdir);
+  histogram_tester.ExpectUniqueSample("NetworkService.GrantSandboxResult",
+                                      /*sample=kSuccess=*/0,
+                                      /*expected_bucket_count=*/1);
+
+  std::string contents;
+  ASSERT_TRUE(base::ReadFileToString(new_db, &contents));
+  EXPECT_EQ("database", contents);
+  ASSERT_TRUE(
+      base::ReadFileToString(sql::Database::JournalPath(new_db), &contents));
+  EXPECT_EQ("journal", contents);
+  EXPECT_FALSE(base::PathExists(old_db));
+  EXPECT_FALSE(base::PathExists(sql::Database::JournalPath(old_db)));
+}
+
+// Earlier versions migrated without the device bound sessions database and left
+// it behind. The stale copy is deleted and must not replace the database that
+// has been in use since.
+IN_PROC_BROWSER_TEST_F(MAYBE_NetworkServiceDataMigrationBrowserTest,
+                       DeletesDeviceBoundSessionsLeftBehind) {
+  base::ScopedAllowBlockingForTesting allow_blocking;
+
+  base::FilePath tempdir;
+  ASSERT_TRUE(base::CreateTemporaryDirInDir(
+      shell()->web_contents()->GetBrowserContext()->GetPath(),
+      /*prefix=*/FILE_PATH_LITERAL(""), &tempdir));
+  const base::FilePath network_dir = tempdir.Append(kNetworkSubpath);
+  const base::FilePath old_db =
+      tempdir.Append(kDeviceBoundSessionsDatabaseName);
+  const base::FilePath new_db =
+      network_dir.Append(kDeviceBoundSessionsDatabaseName);
+  ASSERT_TRUE(base::CreateDirectory(network_dir));
+  ASSERT_TRUE(base::WriteFile(network_dir.Append(kCheckpointFileName), ""));
+  ASSERT_TRUE(base::WriteFile(old_db, "stale"));
+  ASSERT_TRUE(base::WriteFile(sql::Database::JournalPath(old_db), "stale"));
+  ASSERT_TRUE(base::WriteFile(new_db, "current"));
+
+  base::HistogramTester histogram_tester;
+  MigrateDeviceBoundSessionsIn(tempdir);
+  histogram_tester.ExpectUniqueSample("NetworkService.GrantSandboxResult",
+                                      /*sample=kMigrationAlreadySucceeded=*/10,
+                                      /*expected_bucket_count=*/1);
+
+  std::string contents;
+  ASSERT_TRUE(base::ReadFileToString(new_db, &contents));
+  EXPECT_EQ("current", contents);
+  EXPECT_FALSE(base::PathExists(sql::Database::JournalPath(new_db)));
+  EXPECT_FALSE(base::PathExists(old_db));
+  EXPECT_FALSE(base::PathExists(sql::Database::JournalPath(old_db)));
+}
+
 // A test where a caller specifies both `data_directory` and
 // `unsandboxed_data_path` but does not wish migration to occur. The data should
 // be in `unsandboxed_data_path` in this case.
@@ -1817,24 +1911,6 @@ class NetworkServiceCookieEncryptionBrowserTest : public ContentBrowserTest {
     host_resolver()->AddRule("*", "127.0.0.1");
     ASSERT_TRUE(embedded_test_server()->Start());
   }
-
-  // A test key provider that takes a fixed key.
-  class TestKeyProvider : public os_crypt_async::KeyProvider {
-   public:
-    explicit TestKeyProvider(base::span<const uint8_t> key)
-        : key_(key.begin(), key.end()) {}
-
-   private:
-    void GetKey(KeyCallback callback) final {
-      std::move(callback).Run(
-          "_", os_crypt_async::Encryptor::Key(
-                   key_, os_crypt_async::mojom::Algorithm::kAES256GCM));
-    }
-
-    bool UseForEncryption() final { return true; }
-
-    const std::vector<uint8_t> key_;
-  };
 };
 
 // This test verifies that when a cookie encryption provider is set when
@@ -1868,8 +1944,12 @@ IN_PROC_BROWSER_TEST_F(NetworkServiceCookieEncryptionBrowserTest,
   std::vector<std::pair<size_t, std::unique_ptr<os_crypt_async::KeyProvider>>>
       providers;
 
-  providers.emplace_back(/*precedence=*/10u,
-                         std::make_unique<TestKeyProvider>(key_data));
+  providers.emplace_back(
+      /*precedence=*/10u,
+      std::make_unique<os_crypt_async::TestKeyProvider>(
+          "_", /*use_for_encryption=*/true,
+          os_crypt_async::Encryptor::Key(
+              key_data, os_crypt_async::mojom::Algorithm::kAES256GCM)));
 
   os_crypt_async::OSCryptAsync os_crypt_async(std::move(providers));
   EXPECT_CALL(provider, GetEncryptor)

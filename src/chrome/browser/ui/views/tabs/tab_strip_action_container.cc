@@ -10,13 +10,9 @@
 #include "base/notimplemented.h"
 #include "base/task/single_thread_task_runner.h"
 #include "chrome/browser/actor/ui/actor_ui_metrics.h"
-#include "chrome/browser/actor/ui/task_list_bubble/actor_task_list_bubble.h"
-#include "chrome/browser/actor/ui/task_list_bubble/actor_task_list_bubble_controller.h"
-#include "chrome/browser/geic/geic_button.h"
-#include "chrome/browser/geic/geic_enabling.h"
+#include "chrome/browser/glic/browser_ui/activity_list_bubble/glic_activity_list_bubble.h"
+#include "chrome/browser/glic/browser_ui/activity_list_bubble/glic_activity_list_bubble_controller.h"
 #include "chrome/browser/glic/browser_ui/glic_actor_nudge_controller.h"
-#include "chrome/browser/glic/browser_ui/glic_actor_task_icon_manager.h"
-#include "chrome/browser/glic/browser_ui/glic_actor_task_icon_manager_factory.h"
 #include "chrome/browser/glic/browser_ui/glic_nudge_controller.h"
 #include "chrome/browser/glic/browser_ui/glic_split_button_controller.h"
 #include "chrome/browser/glic/glic_profile_manager.h"
@@ -29,6 +25,7 @@
 #include "chrome/browser/glic/public/glic_keyed_service.h"
 #include "chrome/browser/glic/public/glic_keyed_service_factory.h"
 #include "chrome/browser/glic/public/service/glic_instance_coordinator.h"
+#include "chrome/browser/glic/public/service/legacy_glic_activity_manager.h"
 #include "chrome/browser/tab_list/tab_list_interface.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/browser_window.h"
@@ -38,6 +35,7 @@
 #include "chrome/browser/ui/tabs/tab_style.h"
 #include "chrome/browser/ui/user_education/browser_user_education_interface.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/views/frame/frame_separator.h"
 #include "chrome/browser/ui/views/glic/glic_actor_task_icon.h"
 #include "chrome/browser/ui/views/tabs/glic/glic_and_actor_buttons_container.h"
 #include "chrome/browser/ui/views/tabs/glic/tab_strip_glic_actor_task_icon.h"
@@ -242,8 +240,9 @@ TabStripActionContainer::TabStripActionContainer(
           browser_window_interface_->GetProfile()) &&
       !base::FeatureList::IsEnabled(
           features::kGlicHorizontalTabToolbarButton)) {
-    if (base::FeatureList::IsEnabled(features::kGlicActorUi) &&
-        features::kGlicActorUiTaskIcon.Get()) {
+    if ((base::FeatureList::IsEnabled(features::kGlicActorUi) &&
+         features::kGlicActorUiTaskIcon.Get()) ||
+        base::FeatureList::IsEnabled(features::kGlicActivityHub)) {
       glic_actor_button_container_ =
           AddChildView(CreateGlicActorButtonContainer());
       glic_actor_task_icon_ =
@@ -252,21 +251,16 @@ TabStripActionContainer::TabStripActionContainer(
       glic_actor_button_container_->SetVisible(false);
     }
     glic_button_ = AddChildView(CreateGlicButton());
-  } else if (geic::IsGeicEnabled(browser_window_interface_->GetProfile())) {
-    geic_button_ =
-        AddChildView(geic::GeicButton::Create(browser_window_interface_));
   }
 
   if (glic::GlicEnabling::IsProfileEligible(
-          browser_window_interface_->GetProfile()) ||
-      geic_button_) {
+          browser_window_interface_->GetProfile())) {
 #if !BUILDFLAG(IS_MAC)
-    std::unique_ptr<views::Separator> separator =
-        std::make_unique<views::Separator>();
+    auto* const separator = AddChildView(std::make_unique<FrameSeparator>());
     separator->SetBorderRadius(TabStyle::Get()->GetSeparatorCornerRadius());
     separator->SetPreferredSize(TabStyle::Get()->GetSeparatorSize());
-
     separator->SetColorId(kColorTabDividerFrameActive);
+    separator->SetInactiveColorId(kColorTabDividerFrameInactive);
 
     gfx::Insets margin;
     margin.set_left_right(kLargeSpaceBetweenSeparatorLeft,
@@ -274,14 +268,7 @@ TabStripActionContainer::TabStripActionContainer(
 
     separator->SetProperty(views::kMarginsKey, margin);
 
-    subscriptions_.push_back(browser_window_interface_->RegisterDidBecomeActive(
-        base::BindRepeating(&TabStripActionContainer::DidBecomeActive,
-                            base::Unretained(this))));
-    subscriptions_.push_back(
-        browser_window_interface_->RegisterDidBecomeInactive(
-            base::BindRepeating(&TabStripActionContainer::DidBecomeInactive,
-                                base::Unretained(this))));
-    separator_ = AddChildView(std::move(separator));
+    separator_ = separator;
     UpdateSeparatorVisibility();
 #endif  // !BUILDFLAG(IS_MAC)
   }
@@ -310,10 +297,13 @@ TabStripActionContainer::~TabStripActionContainer() {
 
 void TabStripActionContainer::AddedToWidget() {
   views::View::AddedToWidget();
-  if (glic_split_button_controller_ &&
-      glic_split_button_controller_->actor_nudge_controller()) {
-    glic_split_button_controller_->actor_nudge_controller()
-        ->UpdateCurrentActorNudgeState();
+  if (glic_split_button_controller_) {
+    if (glic_split_button_controller_->actor_nudge_controller()) {
+      glic_split_button_controller_->actor_nudge_controller()
+          ->UpdateCurrentActorNudgeState();
+    } else if (base::FeatureList::IsEnabled(features::kGlicActivityHub)) {
+      glic_split_button_controller_->UpdateSplitButtonState();
+    }
   }
 }
 
@@ -361,15 +351,6 @@ void TabStripActionContainer::SetGlicPanelIsOpen(bool open) {
   }
 
   glic_button_->SetGlicPanelIsOpen(open);
-
-  if (base::FeatureList::IsEnabled(features::kGlicButtonPressedState) &&
-      features::kGlicButtonContainerBackground.Get()) {
-    if (glic_actor_button_container_) {
-      glic_actor_button_container_->SetBackgroundColor(
-          glic_button_->GetBackgroundColor());
-      glic_actor_button_container_->SetHighlighted(open);
-    }
-  }
 }
 
 void TabStripActionContainer::ShowGlicActorTaskIcon() {
@@ -388,7 +369,9 @@ void TabStripActionContainer::ShowGlicActorTaskIcon() {
       glic_actor_button_container_->InsertGlicButton(glic_button_.get());
   UpdateGlicActorVisibility(true);
   UpdateGlicButtonVisibility(true);
-  glic_button_->Collapse();
+  if (!base::FeatureList::IsEnabled(features::kGlicActivityHub)) {
+    glic_button_->Collapse();
+  }
   glic_button_->SetSplitButtonCornerStyling();
   UpdateGlicActorButtonContainerBorders();
 
@@ -480,37 +463,40 @@ void TabStripActionContainer::SetGlicActorNudgePressedState(bool pressed) {
   glic_actor_task_icon_->SetPressedState(pressed);
 }
 
-void TabStripActionContainer::ShowActorTaskListBubble() {
+void TabStripActionContainer::UpdateGlicSplitButtonUi(
+    const glic::GlicSplitButtonUiState& state) {
+  if (glic_actor_task_icon_) {
+    glic_actor_task_icon_->UpdateSplitButtonUi(state, *this);
+  }
+}
+
+void TabStripActionContainer::ShowActivityListBubble() {
   if (!glic_actor_task_icon_) {
     return;
   }
-  if (!actor_task_list_bubble_) {
-    Profile* profile = browser_window_interface_->GetProfile();
-    auto* manager =
-        glic::GlicActorTaskIconManagerFactory::GetForProfile(profile);
-    auto* controller =
-        ActorTaskListBubbleController::From(browser_window_interface_);
-    if (manager && controller) {
-      actor_task_list_bubble_ = std::make_unique<ActorTaskListBubble>(
-          profile, browser_window_interface_,
-          manager->actor_task_list_bubble_rows(),
-          base::BindRepeating(&ActorTaskListBubbleController::OnTaskRowClicked,
-                              base::Unretained(controller)));
-    }
+  if (activity_list_bubble_) {
+    activity_list_bubble_->Close();
+    activity_list_bubble_.reset();
   }
-  if (actor_task_list_bubble_) {
-    actor_task_list_bubble_->Show(glic_actor_task_icon_);
+  if (auto* controller = glic::GlicActivityListBubbleController::From(
+          browser_window_interface_)) {
+    activity_list_bubble_ = std::make_unique<glic::GlicActivityListBubble>(
+        controller->CreateRowViewModels(),
+        base::BindRepeating(
+            &glic::GlicActivityListBubbleController::OnBubbleDestroyed,
+            controller->GetWeakPtr()));
+    activity_list_bubble_->Show(glic_actor_task_icon_);
   }
 }
 
-void TabStripActionContainer::CloseActorTaskListBubble() {
-  if (actor_task_list_bubble_) {
-    actor_task_list_bubble_->Close();
+void TabStripActionContainer::CloseActivityListBubble() {
+  if (activity_list_bubble_) {
+    activity_list_bubble_->Close();
   }
 }
 
-bool TabStripActionContainer::IsActorTaskListBubbleShowing() {
-  return actor_task_list_bubble_ && actor_task_list_bubble_->IsShowing();
+bool TabStripActionContainer::IsActivityListBubbleShowing() {
+  return activity_list_bubble_ && activity_list_bubble_->IsShowing();
 }
 
 void TabStripActionContainer::ShowGlicActorNudge(
@@ -531,18 +517,7 @@ void TabStripActionContainer::UpdateButtonBorders(
 
   if (glic_button_) {
     UpdateGlicActorButtonContainerBorders();
-  } else if (geic_button_) {
-    UpdateGeicButtonBorders();
   }
-}
-
-void TabStripActionContainer::DidBecomeActive(BrowserWindowInterface* browser) {
-  separator_->SetColorId(kColorTabDividerFrameActive);
-}
-
-void TabStripActionContainer::DidBecomeInactive(
-    BrowserWindowInterface* browser) {
-  separator_->SetColorId(kColorTabDividerFrameInactive);
 }
 
 void TabStripActionContainer::ShowTabStripNudge(TabStripNudgeButton* button) {
@@ -670,20 +645,31 @@ TabStripActionContainer::CreateGlicActorTaskIcon() {
 }
 
 void TabStripActionContainer::OnGlicActorTaskIconClicked() {
+  if (base::FeatureList::IsEnabled(features::kGlicActivityHub)) {
+    if (glic_split_button_controller_ && glic_actor_task_icon_) {
+      glic_actor_task_icon_->ToggleActivityBubble(
+          *glic_split_button_controller_);
+    }
+    return;
+  }
+
   Profile* const profile = browser_window_interface_->GetProfile();
-  auto* icon_manager =
-      glic::GlicActorTaskIconManagerFactory::GetForProfile(profile);
-  CHECK(icon_manager);
+  auto* activity_manager = glic::LegacyGlicActivityManager::Get(profile);
+  if (!activity_manager) {
+    return;
+  }
 
   // Only show the bubble if the button is not currently pressed. Clicking on
   // the pressed button should dismiss the nudge.
   if (!glic_actor_task_icon_->GetIsPressed()) {
-    ActorTaskListBubbleController* controller =
-        ActorTaskListBubbleController::From(browser_window_interface_);
-    controller->ShowBubble(glic_actor_task_icon_);
+    if (auto* controller = glic::GlicActivityListBubbleController::From(
+            browser_window_interface_)) {
+      controller->ShowBubble();
+    }
   }
 
-  auto current_task_nudge_state = icon_manager->GetCurrentActorTaskNudgeState();
+  auto current_task_nudge_state =
+      activity_manager->GetCurrentActorTaskNudgeState();
   actor::ui::LogGlobalTaskIndicatorClick(current_task_nudge_state);
 }
 
@@ -735,20 +721,6 @@ void TabStripActionContainer::UpdateGlicActorButtonContainerBorders() {
   glic_button_->RefreshBackground();
 }
 
-void TabStripActionContainer::UpdateGeicButtonBorders() {
-  CHECK(geic_button_);
-  gfx::Insets border_insets = border_insets_;
-  int min_vertical_inset =
-      std::min(border_insets.top(), border_insets.bottom());
-  border_insets.set_top_bottom(min_vertical_inset, min_vertical_inset);
-
-  gfx::Insets geic_border = gfx::Insets().set_left_right(
-                                border_insets.top(), border_insets.bottom()) +
-                            border_insets;
-  geic_button_->SetBorder(views::CreateEmptyBorder(geic_border));
-  geic_button_->RefreshBackground();
-}
-
 void TabStripActionContainer::OnTabStripNudgeButtonTimeout(
     TabStripNudgeButton* button) {
   // Hide the button if not pressed. Use locked expansion mode to avoid
@@ -793,9 +765,8 @@ void TabStripActionContainer::ExecuteShowTabStripNudge(
   if (!can_show_modal_ui && animation_session_ &&
       animation_session_->button() == glic_actor_task_icon_ &&
       animation_session_->session_type() ==
-          TabStripNudgeAnimationSession::AnimationSessionType::kShow &&
-      glic_actor_task_icon_->GetAnimationMode() ==
-          TaskIconAnimationMode::kEntry) {
+          TabStripNudgeAnimationSession::AnimationSessionType::kShow) {
+    glic_actor_task_icon_->SetAnimationMode(TaskIconAnimationMode::kNudge);
     can_show_modal_ui = true;
   }
   if (!can_show_modal_ui) {
@@ -841,6 +812,10 @@ void TabStripActionContainer::ExecuteHideTabStripNudge(
       animation_session_->button() == button) {
     hide_tab_strip_nudge_timer_.Stop();
     animation_session_->Hide();
+    if (button == glic_actor_task_icon_ && glic_button_ &&
+        base::FeatureList::IsEnabled(features::kGlicActivityHub)) {
+      glic_button_->Expand();
+    }
     return;
   }
 
@@ -875,6 +850,10 @@ void TabStripActionContainer::ExecuteHideTabStripNudge(
   // Stop the timer since the chip might be getting hidden on user actions like
   // dismissal or click and not timeout.
   hide_tab_strip_nudge_timer_.Stop();
+  if (button == glic_actor_task_icon_ && glic_button_ &&
+      base::FeatureList::IsEnabled(features::kGlicActivityHub)) {
+    glic_button_->Expand();
+  }
   if (!ButtonOwnsAnimation(button)) {
     animation_session_ = std::make_unique<TabStripNudgeAnimationSession>(
         button, this,
@@ -942,11 +921,15 @@ void TabStripActionContainer::FinalizeHideGlicActorTaskIcon() {
     return;
   }
   // 1. Reset Nudge State
+  // If snap-hiding interrupts an in-flight animation owned by this icon, cancel
+  // the session and release the modal UI lock it acquired (since
+  // `OnAnimationSessionEnded()` will not run).
+  if (animation_session_ &&
+      animation_session_->button() == glic_actor_task_icon_) {
+    animation_session_.reset();
+    scoped_tab_strip_modal_ui_.reset();
+  }
   if (glic_actor_task_icon_->GetIsShowingNudge()) {
-    if (animation_session_ &&
-        animation_session_->button() == glic_actor_task_icon_) {
-      animation_session_.reset();
-    }
     glic_actor_task_icon_->SetIsShowingNudge(false);
   }
   UpdateGlicActorVisibility(false);
@@ -1000,9 +983,7 @@ void TabStripActionContainer::UpdateSeparatorVisibility() {
     return;
   }
 
-  const bool has_visible_button =
-      (glic_button_ && glic_button_->GetVisible()) ||
-      (geic_button_ && geic_button_->GetVisible());
+  const bool has_visible_button = glic_button_ && glic_button_->GetVisible();
   separator_->SetVisible(has_visible_button);
 }
 

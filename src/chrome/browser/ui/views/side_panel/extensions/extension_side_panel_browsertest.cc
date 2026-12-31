@@ -21,6 +21,8 @@
 #include "chrome/browser/extensions/extension_browsertest.h"
 #include "chrome/browser/extensions/extension_context_menu_model.h"
 #include "chrome/browser/extensions/extension_tab_util.h"
+#include "chrome/browser/extensions/extension_util.h"
+#include "chrome/browser/extensions/extension_view_host_factory.h"
 #include "chrome/browser/metrics/critical_user_journeys/critical_user_journey_session.h"
 #include "chrome/browser/metrics/critical_user_journeys/features.h"
 #include "chrome/browser/ui/browser_actions.h"
@@ -37,7 +39,6 @@
 #include "chrome/browser/ui/side_panel/side_panel_entry_observer.h"
 #include "chrome/browser/ui/side_panel/side_panel_registry.h"
 #include "chrome/browser/ui/side_panel/side_panel_ui.h"
-#include "chrome/browser/ui/tabs/public/tab_features.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
@@ -54,18 +55,22 @@
 #include "chrome/browser/web_applications/test/os_integration_test_override_impl.h"
 #include "chrome/browser/web_applications/test/web_app_install_test_utils.h"
 #include "chrome/browser/web_applications/web_app_install_info.h"
+#include "chrome/common/chrome_features.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/test/base/ui_test_utils.h"
 #include "components/crx_file/id_util.h"
 #include "components/sessions/content/session_tab_helper.h"
 #include "components/sessions/core/session_id.h"
+#include "components/tabs/public/tab_interface.h"
 #include "components/web_modal/web_contents_modal_dialog_manager.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/test_utils.h"
 #include "extensions/browser/api_test_utils.h"
 #include "extensions/browser/extension_host_test_helper.h"
+#include "extensions/browser/extension_util.h"
 #include "extensions/browser/test_event_router_observer.h"
+#include "extensions/browser/test_extension_registry_observer.h"
 #include "extensions/browser/test_image_loader.h"
 #include "extensions/common/constants.h"
 #include "extensions/common/extension_builder.h"
@@ -74,9 +79,9 @@
 #include "extensions/test/test_extension_dir.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
 #include "ui/actions/actions.h"
+#include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/base/ui_base_features.h"
-#include "ui/base/window_open_disposition.h"
 #include "ui/gfx/image/image_unittest_util.h"
 #include "ui/shell_dialogs/select_file_dialog.h"
 #include "ui/shell_dialogs/select_file_dialog_factory.h"
@@ -201,7 +206,7 @@ class ExtensionSidePanelBrowserTest : public ExtensionBrowserTest {
     int tab_count = browser()->GetTabStripModel()->count();
     ui_test_utils::NavigateToURLWithDisposition(
         browser(), GURL("http://example.com"),
-        WindowOpenDisposition::NEW_FOREGROUND_TAB,
+        ui::mojom::WindowOpenDisposition::kNewForegroundTab,
         ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
     ASSERT_EQ(tab_count + 1, browser()->GetTabStripModel()->count());
   }
@@ -276,31 +281,21 @@ class ExtensionSidePanelBrowserTest : public ExtensionBrowserTest {
     return action_item;
   }
 
-  ExtensionsToolbarDesktop* GetExtensionsToolbarDesktop() const {
-    return BrowserView::GetBrowserViewForBrowser(browser())
-        ->toolbar()
-        ->extensions_container();
+  // Returns the platform-abstract extensions container for `browser()`. This
+  // works regardless of whether the toolbar hosts the Views-based
+  // ExtensionsToolbarDesktop or the WebUI extensions container.
+  ExtensionsContainer* GetExtensionsContainer() {
+    ExtensionsContainer* container = ExtensionsContainer::From(*browser());
+    CHECK(container);
+    return container;
   }
 
-  void WaitForSidePanelToolbarCloseButtonVisibility(bool visible) {
-    auto* container = GetExtensionsToolbarDesktop();
-    auto* button = container->GetCloseSidePanelButtonForTesting();
-    if (visible == false && !container->GetVisible()) {
-      return;
-    }
-
-    if (button->GetVisible() == visible) {
-      return;
-    }
-
-    base::RunLoop run_loop;
-    auto button_subscription =
-        button->AddVisibleChangedCallback(run_loop.QuitClosure());
-    auto container_subscription =
-        container->AddVisibleChangedCallback(run_loop.QuitClosure());
-    run_loop.Run();
-    bool is_visible = button->GetVisible() && container->GetVisible();
-    EXPECT_EQ(visible, is_visible);
+  // Returns the view model for the action of `extension_id`.
+  ToolbarActionViewModel* GetActionViewModel(const ExtensionId& extension_id) {
+    ToolbarActionViewModel* view_model =
+        GetExtensionsContainer()->GetActionForId(extension_id);
+    CHECK(view_model) << "No toolbar action for extension " << extension_id;
+    return view_model;
   }
 
   void WaitForSidePanelClose() {
@@ -314,9 +309,7 @@ class ExtensionSidePanelBrowserTest : public ExtensionBrowserTest {
   extensions::ExtensionContextMenuModel* GetContextMenuForExtension(
       const ExtensionId& extension_id) {
     return static_cast<extensions::ExtensionContextMenuModel*>(
-        GetExtensionsToolbarDesktop()
-            ->GetToolbarViewModel()
-            ->GetActionForId(extension_id)
+        GetActionViewModel(extension_id)
             ->GetContextMenu(extensions::ExtensionContextMenuModel::
                                  ContextMenuSource::kMenuItem));
   }
@@ -325,9 +318,8 @@ class ExtensionSidePanelBrowserTest : public ExtensionBrowserTest {
       const ExtensionId& extension_id,
       content::WebContents* web_contents) {
     auto* manager = web_contents
-                        ? tabs::TabInterface::GetFromContents(web_contents)
-                              ->GetTabFeatures()
-                              ->extension_side_panel_manager()
+                        ? ExtensionSidePanelManager::From(
+                              tabs::TabInterface::GetFromContents(web_contents))
                         : ExtensionSidePanelManager::From(browser());
     return manager->GetExtensionCoordinatorForTesting(extension_id);
   }
@@ -503,6 +495,133 @@ IN_PROC_BROWSER_TEST_F(ExtensionSidePanelBrowserTest,
   EXPECT_FALSE(
       SidePanelRegistry::From(browser())->GetEntryForKey(extension_key));
   EXPECT_FALSE(GetActionItemForExtension(extension.get(), browser_actions));
+}
+
+// Tests that closing a window with an extension side panel cleanly tears down
+// the coordinator and deregisters the entry from the registry without
+// use-after-free. Regression test for
+// https://issues.chromium.org/issues/570026889.
+IN_PROC_BROWSER_TEST_F(ExtensionSidePanelBrowserTest,
+                       CloseWindowWithCachedSidePanelCleanTeardown) {
+  scoped_refptr<const extensions::Extension> extension = LoadExtension(
+      test_data_dir_.AppendASCII("api_test/side_panel/simple_default"));
+  ASSERT_TRUE(extension);
+
+  SidePanelEntry::Key extension_key = GetKey(extension->id());
+
+  // Create a second browser window so that closing it does not exit the test.
+  BrowserWindowInterface* second_browser =
+      CreateBrowser(browser()->GetProfile());
+  ASSERT_TRUE(second_browser);
+
+  SidePanelRegistry* const second_registry =
+      SidePanelRegistry::From(second_browser);
+  ASSERT_TRUE(second_registry);
+  SidePanelEntry* const entry = second_registry->GetEntryForKey(extension_key);
+  ASSERT_TRUE(entry);
+
+  ExtensionSidePanelCoordinator* const coordinator =
+      ExtensionSidePanelManager::From(second_browser)
+          ->GetExtensionCoordinatorForTesting(extension->id());
+  ASSERT_TRUE(coordinator);
+
+  // Populate a cached view while the side panel is closed. Because the side
+  // panel is closed, TearDownPreBrowserWindowDestruction() is a no-op
+  // during window closure, ensuring that ~ExtensionSidePanelCoordinator() is
+  // what deregisters the entry and tears down the cached view cleanly before
+  // ExtensionViewHost is destroyed.
+  entry->CacheView(entry->GetContent());
+  EXPECT_TRUE(entry->CachedView());
+  EXPECT_TRUE(coordinator->GetHostWebContentsForTesting());
+
+  // Close the browser window. During teardown of BrowserWindowFeatures,
+  // ExtensionSidePanelManager is destroyed before SidePanelRegistry.
+  // The coordinator's destructor must deregister the entry and destroy the
+  // cached view cleanly while ExtensionViewHost is still alive.
+  CloseBrowserSynchronously(second_browser);
+}
+
+// Test that an extension's SidePanelEntry, coordinator, and action item are not
+// registered for an incognito window or tab when the extension is not allowed
+// to run in incognito.
+// Regression test for crbug.com/513758047.
+IN_PROC_BROWSER_TEST_F(ExtensionSidePanelBrowserTest,
+                       NoEntryInIncognitoBrowserWithoutIncognitoAccess) {
+  // Load an extension that is not allowed to run in incognito.
+  scoped_refptr<const extensions::Extension> extension = LoadExtension(
+      test_data_dir_.AppendASCII("api_test/side_panel/simple_default"));
+  ASSERT_TRUE(extension);
+  ASSERT_FALSE(util::IsIncognitoEnabled(extension->id(), profile()));
+  SidePanelEntry::Key extension_key = GetKey(extension->id());
+
+  // The extension's entry is registered for the on-the-record browser.
+  EXPECT_TRUE(
+      SidePanelRegistry::From(browser())->GetEntryForKey(extension_key));
+
+  // Open an incognito browser window.
+  BrowserWindowInterface* incognito_browser =
+      OpenURLOffTheRecord(browser()->GetProfile(), GURL("about:blank"));
+  ASSERT_TRUE(incognito_browser);
+
+  // The extension's entry, coordinator, and action item should not be
+  // registered for the incognito window or its active tab.
+  EXPECT_FALSE(SidePanelRegistry::From(incognito_browser)
+                   ->GetEntryForKey(extension_key));
+  EXPECT_FALSE(
+      SidePanelRegistry::From(incognito_browser->GetActiveTabInterface())
+          ->GetEntryForKey(extension_key));
+  EXPECT_FALSE(ExtensionSidePanelManager::From(incognito_browser)
+                   ->GetExtensionCoordinatorForTesting(extension->id()));
+  EXPECT_FALSE(GetActionItemForExtension(
+      extension.get(), BrowserActions::From(incognito_browser)));
+
+  // Enable the extension in incognito while the incognito window is already
+  // open.
+  {
+    TestExtensionRegistryObserver observer(ExtensionRegistry::Get(profile()),
+                                           extension->id());
+    util::SetIsIncognitoEnabled(extension->id(), profile(), true);
+    extension = observer.WaitForExtensionLoaded();
+  }
+  ASSERT_TRUE(util::IsIncognitoEnabled(extension->id(), profile()));
+
+  // The extension's entry, coordinator, and action item should now be
+  // registered for the already-open incognito window (without creating a new
+  // side panel registry).
+  EXPECT_TRUE(SidePanelRegistry::From(incognito_browser)
+                  ->GetEntryForKey(extension_key));
+  EXPECT_TRUE(ExtensionSidePanelManager::From(incognito_browser)
+                  ->GetExtensionCoordinatorForTesting(extension->id()));
+  EXPECT_TRUE(GetActionItemForExtension(
+      extension.get(), BrowserActions::From(incognito_browser)));
+}
+
+// Test that an extension's SidePanelEntry, coordinator, and action item are
+// registered for an incognito window when the extension is allowed to run in
+// incognito.
+IN_PROC_BROWSER_TEST_F(ExtensionSidePanelBrowserTest,
+                       EntryInIncognitoBrowserWithIncognitoAccess) {
+  // Load an extension that is allowed to run in incognito.
+  scoped_refptr<const extensions::Extension> extension = LoadExtension(
+      test_data_dir_.AppendASCII("api_test/side_panel/simple_default"),
+      {.allow_in_incognito = true});
+  ASSERT_TRUE(extension);
+  ASSERT_TRUE(util::IsIncognitoEnabled(extension->id(), profile()));
+  SidePanelEntry::Key extension_key = GetKey(extension->id());
+
+  // Open an incognito browser window.
+  BrowserWindowInterface* incognito_browser =
+      OpenURLOffTheRecord(browser()->GetProfile(), GURL("about:blank"));
+  ASSERT_TRUE(incognito_browser);
+
+  // The extension's entry, coordinator, and action item should be registered
+  // for the incognito window.
+  EXPECT_TRUE(SidePanelRegistry::From(incognito_browser)
+                  ->GetEntryForKey(extension_key));
+  EXPECT_TRUE(ExtensionSidePanelManager::From(incognito_browser)
+                  ->GetExtensionCoordinatorForTesting(extension->id()));
+  EXPECT_TRUE(GetActionItemForExtension(
+      extension.get(), BrowserActions::From(incognito_browser)));
 }
 
 // Test that the shared action item is created when the first SidePanelEntry
@@ -1417,9 +1536,9 @@ IN_PROC_BROWSER_TEST_F(ExtensionSidePanelBrowserTest,
     RunSetOptions(*extension, first_tab_id, "default_path.html",
                   /*enabled=*/true);
     waiter.WaitForRegistration();
-    SidePanelCoordinator::From(browser())->Show(
-        {browser()->GetActiveTabInterface()->GetHandle(), extension_key},
-        /*open_trigger=*/std::nullopt, /*suppress_animations=*/true);
+    SidePanelUI::From(browser())->Show(extension_key,
+                                       /*open_trigger=*/std::nullopt,
+                                       /*suppress_animations=*/true);
 
     ASSERT_TRUE(default_path_listener.WaitUntilSatisfied());
 
@@ -1637,7 +1756,55 @@ IN_PROC_BROWSER_TEST_F(ExtensionSidePanelBrowserTest,
   }
 }
 
-IN_PROC_BROWSER_TEST_F(ExtensionSidePanelBrowserTest,
+// Fixture for tests that exercise the Views-based ExtensionsToolbarDesktop
+// (e.g. its close side panel button). ToolbarView only creates that container
+// when features::IsWebUIExtensionsContainerEnabled() is false, so the feature
+// is explicitly disabled here.
+class ExtensionSidePanelViewsToolbarBrowserTest
+    : public ExtensionSidePanelBrowserTest {
+ public:
+  ExtensionSidePanelViewsToolbarBrowserTest() {
+    scoped_feature_list_.InitAndDisableFeature(
+        features::kWebUIExtensionsContainer);
+  }
+  ~ExtensionSidePanelViewsToolbarBrowserTest() override = default;
+
+ protected:
+  ExtensionsToolbarDesktop* GetExtensionsToolbarDesktop() const {
+    ExtensionsToolbarDesktop* container =
+        BrowserView::GetBrowserViewForBrowser(browser())
+            ->toolbar()
+            ->extensions_container_for_testing();
+    CHECK(container);
+    return container;
+  }
+
+  void WaitForSidePanelToolbarCloseButtonVisibility(bool visible) {
+    auto* container = GetExtensionsToolbarDesktop();
+    auto* button = container->GetCloseSidePanelButtonForTesting();
+    if (!visible && !container->GetVisible()) {
+      return;
+    }
+
+    if (button->GetVisible() == visible) {
+      return;
+    }
+
+    base::RunLoop run_loop;
+    auto button_subscription =
+        button->AddVisibleChangedCallback(run_loop.QuitClosure());
+    auto container_subscription =
+        container->AddVisibleChangedCallback(run_loop.QuitClosure());
+    run_loop.Run();
+    bool is_visible = button->GetVisible() && container->GetVisible();
+    EXPECT_EQ(visible, is_visible);
+  }
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
+
+IN_PROC_BROWSER_TEST_F(ExtensionSidePanelViewsToolbarBrowserTest,
                        CloseSidePanelButtonVisibleWhenExtensionsSidePanelOpen) {
   ExtensionTestMessageListener default_path_listener("default_path");
 
@@ -2413,7 +2580,23 @@ IN_PROC_BROWSER_TEST_F(
   }
 }
 
-IN_PROC_BROWSER_TEST_F(ExtensionOpenSidePanelBrowserTest,
+// Fixture for tests that press the Views-based ExtensionsToolbarButton, which
+// ToolbarView only creates when features::IsWebUIExtensionsContainerEnabled()
+// is false.
+class ExtensionOpenSidePanelViewsToolbarBrowserTest
+    : public ExtensionOpenSidePanelBrowserTest {
+ public:
+  ExtensionOpenSidePanelViewsToolbarBrowserTest() {
+    scoped_feature_list_.InitAndDisableFeature(
+        features::kWebUIExtensionsContainer);
+  }
+  ~ExtensionOpenSidePanelViewsToolbarBrowserTest() override = default;
+
+ private:
+  base::test::ScopedFeatureList scoped_feature_list_;
+};
+
+IN_PROC_BROWSER_TEST_F(ExtensionOpenSidePanelViewsToolbarBrowserTest,
                        PinExtensionViaSidePanelJourneyCompletion) {
   // Intentionally navigate and commit a new tab. The first tab in the browser
   // does not do this, this causes a failure in the origin_ CHECK since a tuple
@@ -2440,6 +2623,7 @@ IN_PROC_BROWSER_TEST_F(ExtensionOpenSidePanelBrowserTest,
 
   ExtensionsToolbarButton* const extensions_button =
       browser_view->toolbar()->GetExtensionsButton();
+  ASSERT_TRUE(extensions_button);
 
   // Start the pin extension journey by clicking the extensions toolbar button.
   views::test::InteractionTestUtilSimulatorViews::PressButton(
@@ -2745,7 +2929,8 @@ IN_PROC_BROWSER_TEST_F(ExtensionCloseSidePanelBrowserTest,
 
   // Open a second tab.
   ui_test_utils::NavigateToURLWithDisposition(
-      browser(), GURL("about:blank"), WindowOpenDisposition::NEW_FOREGROUND_TAB,
+      browser(), GURL("about:blank"),
+      ui::mojom::WindowOpenDisposition::kNewForegroundTab,
       ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
   content::WebContents* second_tab_contents =
       browser()->GetTabStripModel()->GetActiveWebContents();
@@ -2896,7 +3081,8 @@ IN_PROC_BROWSER_TEST_F(ExtensionOnOpenedEventSidePanelBrowserTest,
 
   // Open a new tab, which hides the panel.
   ui_test_utils::NavigateToURLWithDisposition(
-      browser(), GURL("about:blank"), WindowOpenDisposition::NEW_FOREGROUND_TAB,
+      browser(), GURL("about:blank"),
+      ui::mojom::WindowOpenDisposition::kNewForegroundTab,
       ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
   EXPECT_FALSE(side_panel_ui->IsSidePanelEntryShowing(extension_key));
 
@@ -2908,8 +3094,8 @@ IN_PROC_BROWSER_TEST_F(ExtensionOnOpenedEventSidePanelBrowserTest,
   EXPECT_TRUE(side_panel_ui->IsSidePanelEntryShowing(extension_key));
 
   // Verify that the onOpened event key is NOT in the dispatched events.
-  EXPECT_EQ(0, observer.dispatched_events().count(
-                   api::side_panel::OnOpened::kEventName));
+  EXPECT_EQ(0u, observer.dispatched_events().count(
+                    api::side_panel::OnOpened::kEventName));
 }
 
 // Tests that the sidePanel.onOpened event fires with the correct event payload.
@@ -3041,7 +3227,8 @@ IN_PROC_BROWSER_TEST_F(ExtensionOnClosedEventSidePanelBrowserTest,
                        OnClosedEvent_TabClosed) {
   // Open a new tab first to prevent the browser from shutting down.
   ui_test_utils::NavigateToURLWithDisposition(
-      browser(), GURL("about:blank"), WindowOpenDisposition::NEW_FOREGROUND_TAB,
+      browser(), GURL("about:blank"),
+      ui::mojom::WindowOpenDisposition::kNewForegroundTab,
       ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP);
   ASSERT_EQ(2, browser()->GetTabStripModel()->count());
 

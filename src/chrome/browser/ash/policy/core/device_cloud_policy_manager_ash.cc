@@ -272,7 +272,7 @@ void DeviceCloudPolicyManagerAsh::StartConnection(
                                                     task_runner_),
         task_runner_, GetSystemLogUploadUrl());
     metric_reporting_manager_ = reporting::MetricReportingManager::Create(
-        local_state_, network_quality_tracker, managed_session_service_.get());
+        network_quality_tracker, managed_session_service_.get());
     os_updates_reporter_ = reporting::OsUpdatesReporter::Create();
     event_based_log_manager_ =
         std::make_unique<EventBasedLogManager>(local_state_, this);
@@ -313,7 +313,7 @@ void DeviceCloudPolicyManagerAsh::OnUserManagerWillBeDestroyed() {
   // DeviceStatusCollector internally holds the reference to the
   // ReportingUserTracker instance, so should be released via Shutdown()
   // before this is reached.
-  DCHECK(!status_uploader_);
+  CHECK(!status_uploader_, base::NotFatalUntil::M160);
   reporting_user_tracker_.reset();
   user_manager_observation_.Reset();
 }

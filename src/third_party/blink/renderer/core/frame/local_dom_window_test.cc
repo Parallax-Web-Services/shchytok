@@ -40,16 +40,30 @@
 #include "third_party/blink/public/web/web_window_features.h"
 #include "third_party/blink/renderer/bindings/core/v8/isolated_world_csp.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_core.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_promise_rejection_event_init.h"
+#include "third_party/blink/renderer/core/dom/events/event.h"
+#include "third_party/blink/renderer/core/event_type_names.h"
+#include "third_party/blink/renderer/core/events/error_event.h"
+#include "third_party/blink/renderer/core/events/promise_rejection_event.h"
 #include "third_party/blink/renderer/core/execution_context/agent.h"
 #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
+#include "third_party/blink/renderer/core/frame/settings.h"
+#include "third_party/blink/renderer/core/frame/web_feature.h"
 #include "third_party/blink/renderer/core/inspector/console_message.h"
 #include "third_party/blink/renderer/core/inspector/console_message_storage.h"
+#include "third_party/blink/renderer/core/loader/empty_clients.h"
+#include "third_party/blink/renderer/core/script/classic_script.h"
 #include "third_party/blink/renderer/core/testing/core_unit_test_helper.h"
 #include "third_party/blink/renderer/core/testing/mock_policy_container_host.h"
 #include "third_party/blink/renderer/core/testing/page_test_base.h"
+#include "third_party/blink/renderer/platform/bindings/dom_wrapper_world.h"
+#include "third_party/blink/renderer/platform/bindings/exception_code.h"
+#include "third_party/blink/renderer/platform/bindings/exception_state.h"
+#include "third_party/blink/renderer/platform/bindings/script_state.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/scheduler/public/event_loop.h"
+#include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/unit_test_helpers.h"
 #include "third_party/blink/renderer/platform/weborigin/security_origin.h"
 #include "third_party/blink/renderer/platform/wtf/threading.h"
@@ -335,6 +349,65 @@ TEST_F(LocalDOMWindowTest, StorageAccessApiStatus) {
             net::StorageAccessApiStatus::kAccessViaAPI);
 }
 
+TEST_F(LocalDOMWindowTest, EventRespectsWorldOfCurrentEvent) {
+  LocalFrame* frame = &GetFrame();
+  LocalDOMWindow* window = frame->DomWindow();
+  ScriptState* main_world_script_state = ToScriptStateForMainWorld(frame);
+  v8::Isolate* isolate = main_world_script_state->GetIsolate();
+
+  constexpr int kIsolatedWorldId = 1;
+  DOMWrapperWorld* isolated_world =
+      DOMWrapperWorld::EnsureIsolatedWorld(isolate, kIsolatedWorldId);
+  ASSERT_TRUE(isolated_world->IsIsolatedWorld());
+  ScriptState* isolated_world_script_state =
+      ToScriptState(frame, *isolated_world);
+
+  auto event_visible_in = [window](ScriptState* script_state) {
+    ScriptState::Scope scope(script_state);
+    return !window->event(script_state).IsUndefined();
+  };
+
+  // An event with no world binding is visible in every world.
+  window->SetCurrentEvent(Event::Create(event_type_names::kChange));
+  EXPECT_TRUE(event_visible_in(main_world_script_state));
+  EXPECT_TRUE(event_visible_in(isolated_world_script_state));
+
+  // An ErrorEvent bound to an isolated world is only visible in that world.
+  {
+    ScriptState::Scope scope(isolated_world_script_state);
+    window->SetCurrentEvent(ErrorEvent::Create(isolated_world_script_state));
+  }
+  EXPECT_FALSE(event_visible_in(main_world_script_state));
+  EXPECT_TRUE(event_visible_in(isolated_world_script_state));
+
+  // An ErrorEvent bound to the main world is only visible in the main world.
+  {
+    ScriptState::Scope scope(main_world_script_state);
+    window->SetCurrentEvent(ErrorEvent::Create(main_world_script_state));
+  }
+  EXPECT_TRUE(event_visible_in(main_world_script_state));
+  EXPECT_FALSE(event_visible_in(isolated_world_script_state));
+
+  // A PromiseRejectionEvent bound to an isolated world is only visible in
+  // that world.
+  {
+    ScriptState::Scope scope(isolated_world_script_state);
+    v8::Local<v8::Promise::Resolver> resolver =
+        v8::Promise::Resolver::New(isolated_world_script_state->GetContext())
+            .ToLocalChecked();
+    auto* init = PromiseRejectionEventInit::Create();
+    init->setPromise(
+        MemberScriptPromise<IDLAny>(isolate, resolver->GetPromise()));
+    window->SetCurrentEvent(PromiseRejectionEvent::Create(
+        isolated_world_script_state, event_type_names::kUnhandledrejection,
+        init));
+  }
+  EXPECT_FALSE(event_visible_in(main_world_script_state));
+  EXPECT_TRUE(event_visible_in(isolated_world_script_state));
+
+  window->SetCurrentEvent(nullptr);
+}
+
 TEST_F(LocalDOMWindowTest, CanExecuteScriptsDuringDetach) {
   GetFrame().Loader().DetachDocument();
   EXPECT_NE(GetFrame().DomWindow(), nullptr);
@@ -352,15 +425,161 @@ TEST_F(LocalDOMWindowTest, CanExecuteScriptsDuringDetach) {
       GetFrame().DomWindow()->CanExecuteScripts(kAboutToExecuteScript));
 }
 
-TEST_F(LocalDOMWindowTest, AlwaysOnTop) {
+TEST_F(LocalDOMWindowTest, AlwaysOnTopPopup) {
   LocalDOMWindow* window = GetFrame().DomWindow();
-  EXPECT_FALSE(window->alwaysOnTop());
+  EXPECT_FALSE(window->alwaysOnTopPopup());
 
-  GetFrame().GetPage()->SetAlwaysOnTop(true);
-  EXPECT_TRUE(window->alwaysOnTop());
+  GetFrame().GetPage()->SetAlwaysOnTopPopup(true);
+  EXPECT_TRUE(window->alwaysOnTopPopup());
 
-  GetFrame().GetPage()->SetAlwaysOnTop(false);
-  EXPECT_FALSE(window->alwaysOnTop());
+  GetFrame().GetPage()->SetAlwaysOnTopPopup(false);
+  EXPECT_FALSE(window->alwaysOnTopPopup());
+}
+
+TEST_F(LocalDOMWindowTest, AlwaysOnTopUseCounters) {
+  ScopedWindowOpenAlwaysOnTopForTest always_on_top_enabled{true};
+  GetFrame().GetSettings()->SetScriptEnabled(true);
+
+  EXPECT_FALSE(GetDocument().IsUseCounted(WebFeature::kWindowAlwaysOnTopPopup));
+  ClassicScript::CreateUnspecifiedScript("window.alwaysOnTopPopup")
+      ->RunScript(GetFrame().DomWindow());
+  EXPECT_TRUE(GetDocument().IsUseCounted(WebFeature::kWindowAlwaysOnTopPopup));
+
+  EXPECT_FALSE(GetDocument().IsUseCounted(WebFeature::kWindowOpenAlwaysOnTop));
+  ClassicScript::CreateUnspecifiedScript(
+      "window.open('about:blank', '_blank', 'popup,alwaysOnTop=false')")
+      ->RunScript(GetFrame().DomWindow());
+  EXPECT_FALSE(GetDocument().IsUseCounted(WebFeature::kWindowOpenAlwaysOnTop));
+
+  ClassicScript::CreateUnspecifiedScript(
+      "window.open('about:blank', '_blank', 'popup,alwaysOnTop=true')")
+      ->RunScript(GetFrame().DomWindow());
+  EXPECT_TRUE(GetDocument().IsUseCounted(WebFeature::kWindowOpenAlwaysOnTop));
+}
+
+namespace {
+
+class MoveResizeRecordingChromeClient : public EmptyChromeClient {
+ public:
+  void SetWindowRect(const gfx::Rect& rect, LocalFrame&) override {
+    window_rect_ = rect;
+    ++set_window_rect_count_;
+  }
+  void MoveWindowTo(const gfx::Point& origin, LocalFrame&) override {
+    window_rect_.set_origin(origin);
+    ++move_count_;
+  }
+  void ResizeWindowTo(const gfx::Size& size, LocalFrame&) override {
+    window_rect_.set_size(size);
+    ++resize_count_;
+  }
+  gfx::Rect RootWindowRect(LocalFrame&) override { return window_rect_; }
+
+  const gfx::Rect& window_rect() const { return window_rect_; }
+  int move_count() const { return move_count_; }
+  int resize_count() const { return resize_count_; }
+  int set_window_rect_count() const { return set_window_rect_count_; }
+
+ private:
+  gfx::Rect window_rect_{10, 20, 300, 200};
+  int move_count_ = 0;
+  int resize_count_ = 0;
+  int set_window_rect_count_ = 0;
+};
+
+class LocalDOMWindowMoveResizeTest : public LocalDOMWindowTest {
+ protected:
+  void SetUp() override {
+    chrome_client_ = MakeGarbageCollected<MoveResizeRecordingChromeClient>();
+    SetupPageWithClients(chrome_client_);
+  }
+
+  Persistent<MoveResizeRecordingChromeClient> chrome_client_;
+};
+
+}  // namespace
+
+TEST_F(LocalDOMWindowMoveResizeTest,
+       AlwaysOnTopPopupMoveAndResizeRestrictions) {
+  LocalDOMWindow* window = GetFrame().DomWindow();
+  GetFrame().GetPage()->SetAlwaysOnTopPopup(true);
+  ASSERT_TRUE(window->alwaysOnTopPopup());
+
+  // 1. moveTo() and moveBy() are no-ops without user activation.
+  window->moveTo(100, 150);
+  window->moveBy(50, 60);
+  EXPECT_EQ(gfx::Point(10, 20), chrome_client_->window_rect().origin());
+  EXPECT_EQ(0, chrome_client_->move_count());
+  EXPECT_EQ(0, chrome_client_->set_window_rect_count());
+
+  // 2. moveTo() and moveBy() remain no-ops even with transient user activation.
+  LocalFrame::NotifyUserActivation(
+      &GetFrame(), mojom::blink::UserActivationNotificationType::kTest);
+  ASSERT_TRUE(LocalFrame::HasTransientUserActivation(&GetFrame()));
+  window->moveTo(100, 150);
+  window->moveBy(50, 60);
+  EXPECT_EQ(gfx::Point(10, 20), chrome_client_->window_rect().origin());
+  EXPECT_EQ(0, chrome_client_->move_count());
+  EXPECT_EQ(0, chrome_client_->set_window_rect_count());
+
+  // Clear transient user activation before testing resize without activation.
+  EXPECT_TRUE(LocalFrame::ConsumeTransientUserActivation(&GetFrame()));
+  ASSERT_FALSE(LocalFrame::HasTransientUserActivation(&GetFrame()));
+
+  // 3. resizeTo() and resizeBy() throw NotAllowedError without transient user
+  // activation.
+  {
+    DummyExceptionStateForTesting exception_state;
+    window->resizeTo(400, 300, exception_state);
+    EXPECT_TRUE(exception_state.HadException());
+    EXPECT_EQ(DOMExceptionCode::kNotAllowedError,
+              exception_state.CodeAs<DOMExceptionCode>());
+    EXPECT_EQ(gfx::Size(300, 200), chrome_client_->window_rect().size());
+    EXPECT_EQ(0, chrome_client_->resize_count());
+  }
+  {
+    DummyExceptionStateForTesting exception_state;
+    window->resizeBy(50, 40, exception_state);
+    EXPECT_TRUE(exception_state.HadException());
+    EXPECT_EQ(DOMExceptionCode::kNotAllowedError,
+              exception_state.CodeAs<DOMExceptionCode>());
+    EXPECT_EQ(gfx::Size(300, 200), chrome_client_->window_rect().size());
+    EXPECT_EQ(0, chrome_client_->resize_count());
+  }
+
+  // 4. resizeTo() succeeds with transient user activation and consumes it.
+  LocalFrame::NotifyUserActivation(
+      &GetFrame(), mojom::blink::UserActivationNotificationType::kTest);
+  ASSERT_TRUE(LocalFrame::HasTransientUserActivation(&GetFrame()));
+  {
+    DummyExceptionStateForTesting exception_state;
+    window->resizeTo(400, 300, exception_state);
+    EXPECT_FALSE(exception_state.HadException());
+    EXPECT_EQ(gfx::Size(400, 300), chrome_client_->window_rect().size());
+    EXPECT_FALSE(LocalFrame::HasTransientUserActivation(&GetFrame()));
+  }
+
+  // A subsequent resizeTo() without new user activation must fail.
+  {
+    DummyExceptionStateForTesting exception_state;
+    window->resizeTo(500, 400, exception_state);
+    EXPECT_TRUE(exception_state.HadException());
+    EXPECT_EQ(DOMExceptionCode::kNotAllowedError,
+              exception_state.CodeAs<DOMExceptionCode>());
+    EXPECT_EQ(gfx::Size(400, 300), chrome_client_->window_rect().size());
+  }
+
+  // 5. resizeBy() succeeds with transient user activation and consumes it.
+  LocalFrame::NotifyUserActivation(
+      &GetFrame(), mojom::blink::UserActivationNotificationType::kTest);
+  ASSERT_TRUE(LocalFrame::HasTransientUserActivation(&GetFrame()));
+  {
+    DummyExceptionStateForTesting exception_state;
+    window->resizeBy(50, 40, exception_state);
+    EXPECT_FALSE(exception_state.HadException());
+    EXPECT_EQ(gfx::Size(450, 340), chrome_client_->window_rect().size());
+    EXPECT_FALSE(LocalFrame::HasTransientUserActivation(&GetFrame()));
+  }
 }
 
 TEST_F(LocalDOMWindowTest, OutgoingReferrerUrlCaching) {

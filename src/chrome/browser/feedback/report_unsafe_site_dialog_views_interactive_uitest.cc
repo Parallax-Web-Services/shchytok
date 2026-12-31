@@ -5,10 +5,9 @@
 #include "chrome/browser/feedback/report_unsafe_site_dialog_views.h"
 
 #include "base/functional/callback.h"
+#include "base/strings/stringprintf.h"
 #include "base/test/mock_callback.h"
-#include "base/test/scoped_feature_list.h"
 #include "build/branding_buildflags.h"
-#include "chrome/browser/browser_features.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/feedback/report_unsafe_site_dialog.h"
 #include "chrome/browser/profiles/profile.h"
@@ -108,10 +107,6 @@ class ReportUnsafeSiteDialogInteractiveUiTest : public InteractiveBrowserTest {
     return InAnyContext(ClickDialogElement("#cancel-button"),
                         WaitForDialogHide());
   }
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_{
-      features::kReportUnsafeSite};
 };
 
 #if BUILDFLAG(GOOGLE_CHROME_BRANDING)

@@ -17,7 +17,7 @@ namespace {
 
 // Array of features exposed through the Java UiAndroidFeatureMap API.
 const base::Feature* const kFeaturesExposedToJava[] = {
-    &ui::kAndroidResourceMemoryOptimization,
+    &ui::kAndroidPreserveStatusBarInsetsWhenUnfocused,
     &ui::kAndroidUseCorrectDisplayWorkArea,
     &ui::kAndroidUseCorrectWindowBounds,
     &ui::kAndroidUseDisplayTopology,
@@ -26,11 +26,12 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &ui::kBottomSheetRemeasureFix,
     &ui::kCachedGestureNavMetrics,
     &ui::kCheckIntentCallerPermission,
+    &ui::kCheckLocalNetworkPermissionRevokedCompat,
     &ui::kClipboardConfusedDeputyDefenseText,
     &ui::kClipboardConfusedDeputyDefenseImages,
     &ui::kClipboardConfusedDeputyDefenseFiles,
     &ui::kClipboardOversizedPayloadProvider,
-    &ui::kDeprecatedExternalPickerFunction,
+    &ui::kConnectedDisplayDensityDebugLogs,
     &ui::kDisablePhotoPickerForVideoCapture,
     &ui::kHasContentUri,
     &ui::kMaximumWindowForGestureNavDetection,
@@ -40,9 +41,9 @@ const base::Feature* const kFeaturesExposedToJava[] = {
     &ui::kReportBottomOverscrolls,
     &ui::kRequireLeadingInTextViewWithLeading,
     &ui::kAndroidUpdateDisplayForContext,
+    &ui::kSubmenuTypeOverride,
     &ui::kSupportKeyboard,
     &ui::kAndroidTouchpadOverscrollHistoryNavigation,
-    &ui::kUpdatePaddingForDisplayCalculation,
 };
 
 // static

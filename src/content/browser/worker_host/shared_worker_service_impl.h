@@ -6,6 +6,7 @@
 #define CONTENT_BROWSER_WORKER_HOST_SHARED_WORKER_SERVICE_IMPL_H_
 
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -14,7 +15,6 @@
 #include "base/gtest_prod_util.h"
 #include "base/memory/raw_ptr.h"
 #include "base/observer_list.h"
-#include "content/browser/service_worker/service_worker_context_wrapper.h"
 #include "content/browser/worker_host/shared_worker_host.h"
 #include "content/common/content_export.h"
 #include "content/public/browser/global_routing_id.h"
@@ -22,15 +22,16 @@
 #include "content/public/common/child_process_id.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "net/storage_access_api/status.h"
+#include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/mojom/loader/fetch_client_settings_object.mojom.h"
+#include "third_party/blink/public/mojom/security_context/outside_context_csp_violation_reporter.mojom.h"
 #include "third_party/blink/public/mojom/worker/shared_worker_connector.mojom.h"
 #include "third_party/blink/public/mojom/worker/shared_worker_factory.mojom.h"
 #include "third_party/blink/public/mojom/worker/worker_main_script_load_params.mojom.h"
 
 namespace blink {
 class MessagePortChannel;
-class StorageKey;
 }  // namespace blink
 
 namespace url {
@@ -39,6 +40,7 @@ class Origin;
 
 namespace content {
 
+class ServiceWorkerContextWrapper;
 class SharedWorkerHost;
 class SharedWorkerInstance;
 class StoragePartitionImpl;
@@ -75,6 +77,8 @@ class CONTENT_EXPORT SharedWorkerServiceImpl : public SharedWorkerService {
                        const blink::StorageKey& storage_key,
                        const blink::mojom::SharedWorkerSameSiteCookies
                            same_site_cookies) override;
+  void TerminateWorkersForStorageKey(
+      const blink::StorageKey& storage_key) override;
   void Shutdown() override;
 
   // Uses |url_loader_factory| to load workers' scripts instead of
@@ -84,7 +88,8 @@ class CONTENT_EXPORT SharedWorkerServiceImpl : public SharedWorkerService {
 
   // Creates the worker if necessary or connects to an already existing worker.
   // `storage_key_override` is used to grant access to unpartitioned workers
-  // in a partitioned context.
+  // in a partitioned context. Passed by value so it cannot dangle if the
+  // calling connector is destroyed during synchronous embedder checks.
   void ConnectToWorker(
       GlobalRenderFrameHostId client_render_frame_host_id,
       blink::mojom::SharedWorkerInfoPtr info,
@@ -92,7 +97,7 @@ class CONTENT_EXPORT SharedWorkerServiceImpl : public SharedWorkerService {
       blink::mojom::SharedWorkerCreationContextType creation_context_type,
       const blink::MessagePortChannel& port,
       scoped_refptr<network::SharedURLLoaderFactory> blob_url_loader_factory,
-      const std::optional<blink::StorageKey>& storage_key_override);
+      std::optional<blink::StorageKey> storage_key_override);
 
   // Returns the SharedWorkerHost associated with this token. Clients should
   // not hold on to the pointer, as it may become invalid when the worker exits.
@@ -142,16 +147,21 @@ class CONTENT_EXPORT SharedWorkerServiceImpl : public SharedWorkerService {
           content_security_policies,
       blink::mojom::FetchClientSettingsObjectPtr
           outside_fetch_client_settings_object,
+      mojo::PendingRemote<blink::mojom::OutsideContextCSPViolationReporter>
+          outside_settings_reporter,
       const std::string& storage_domain,
       const blink::MessagePortChannel& message_port,
       scoped_refptr<network::SharedURLLoaderFactory> blob_url_loader_factory,
       const std::optional<blink::StorageKey>& storage_key_override);
 
-  void StartWorker(base::WeakPtr<SharedWorkerHost> host,
-                   const blink::MessagePortChannel& message_port,
-                   blink::mojom::FetchClientSettingsObjectPtr
-                       outside_fetch_client_settings_object,
-                   std::optional<WorkerScriptFetcherResult> result);
+  void StartWorker(
+      base::WeakPtr<SharedWorkerHost> host,
+      const blink::MessagePortChannel& message_port,
+      blink::mojom::FetchClientSettingsObjectPtr
+          outside_fetch_client_settings_object,
+      mojo::PendingRemote<blink::mojom::OutsideContextCSPViolationReporter>
+          outside_settings_reporter,
+      std::optional<WorkerScriptFetcherResult> result);
 
   // Returns nullptr if there is no such host.
   SharedWorkerHost* FindMatchingSharedWorkerHost(
@@ -160,7 +170,7 @@ class CONTENT_EXPORT SharedWorkerServiceImpl : public SharedWorkerService {
       const blink::StorageKey& storage_key,
       const blink::mojom::SharedWorkerSameSiteCookies same_site_cookies);
 
-  void ScriptLoadFailed(
+  static void ScriptLoadFailed(
       mojo::PendingRemote<blink::mojom::SharedWorkerClient> client,
       const std::string& error_message);
 

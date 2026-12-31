@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "base/callback_list.h"
 #include "base/functional/callback_helpers.h"
@@ -132,6 +133,8 @@ class TabContextualizationController : public content::WebContentsObserver {
   // content::WebContentsObserver:
   void PrimaryPageChanged(content::Page& page) override;
   void DocumentOnLoadCompletedInPrimaryMainFrame() override;
+  void DidFirstVisuallyNonEmptyPaint() override;
+  void DOMContentLoaded(content::RenderFrameHost* render_frame_host) override;
   void DidFinishNavigation(
       content::NavigationHandle* navigation_handle) override;
   void DidStopLoading() override;
@@ -148,8 +151,15 @@ class TabContextualizationController : public content::WebContentsObserver {
                   tabs::TabInterface::DetachReason reason);
 
   PageContextAvailability GetPageContextAvailability() const;
+  bool ReloadTabIfPossible();
   void MaybeCompleteDeferredPageContextRequests();
   void CompleteDeferredPageContextRequests(bool should_extract);
+  GetPageContextCallback WrapInFlightPageContextCallback(
+      GetPageContextCallback callback);
+  void CompleteInFlightPageContextRequest(
+      const base::UnguessableToken& request_id,
+      std::unique_ptr<lens::ContextualInputData> data);
+  void CancelInFlightPageContextRequests();
 
   // Gets the annotated page content from the page context eligibility API.
   void GetAnnotatedPageContent(GetAnnotatedPageContentCallback callback);
@@ -208,8 +218,19 @@ class TabContextualizationController : public content::WebContentsObserver {
   scoped_refptr<base::TaskRunner> screenshot_task_runner_;
 
   bool is_page_context_eligible_ = false;
+  bool did_first_visually_non_empty_paint_ = false;
+
+  // Whether the primary main frame has dispatched DOMContentLoaded for the
+  // current page. Reset in PrimaryPageChanged().
+  bool did_dom_content_loaded_ = false;
 
   struct DeferredPageContextRequest {
+    std::optional<base::UnguessableToken> cancellation_id;
+    GetPageContextCallback callback;
+  };
+
+  struct InFlightPageContextRequest {
+    base::UnguessableToken request_id;
     std::optional<base::UnguessableToken> cancellation_id;
     GetPageContextCallback callback;
   };
@@ -218,6 +239,10 @@ class TabContextualizationController : public content::WebContentsObserver {
   // Page content extraction is deferred until the loading completes after which
   // these callbacks will be used.
   std::vector<DeferredPageContextRequest> deferred_page_context_requests_;
+
+  // Callbacks for active asynchronous page context extractions. Completed with
+  // nullptr if the tab navigates, is discarded, detaches, or is destroyed.
+  std::vector<InFlightPageContextRequest> in_flight_page_context_requests_;
 
   std::optional<base::UnguessableToken> scoped_cancellation_id_;
 

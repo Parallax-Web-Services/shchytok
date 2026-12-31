@@ -4,6 +4,9 @@
 
 #include "chrome/browser/ui/page_action/page_action_properties_provider.h"
 
+#include <algorithm>
+#include <array>
+
 #include "base/containers/fixed_flat_map.h"
 #include "chrome/browser/ui/actions/chrome_action_id.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
@@ -24,7 +27,7 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
             .type = PageActionIconType::kAiMode,
             .element_identifier = kAiModePageActionIconElementId,
             .priority =
-                page_actions::PageActionPriorityCategory::kCoreSiteUtility,
+                page_actions::PageActionPriorityCategory::kStrategicPromotion,
         },
     },
     {
@@ -34,7 +37,7 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
             .type = PageActionIconType::kIndigo,
             .element_identifier = kIndigoPageActionIconElementId,
             .priority =
-                page_actions::PageActionPriorityCategory::kContextualCue,
+                page_actions::PageActionPriorityCategory::kProactiveSuggestion,
         },
     },
     {
@@ -44,7 +47,7 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
             .type = PageActionIconType::kMultistepFilter,
             .element_identifier = kMultistepFilterPageActionIconElementId,
             .priority =
-                page_actions::PageActionPriorityCategory::kContextualCue,
+                page_actions::PageActionPriorityCategory::kProactiveSuggestion,
         },
     },
 
@@ -54,7 +57,7 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
             .histogram_name = "LensOverlay",
             .type = PageActionIconType::kLensOverlay,
             .priority =
-                page_actions::PageActionPriorityCategory::kDiscoveryNudge,
+                page_actions::PageActionPriorityCategory::kStrategicPromotion,
         },
     },
     {
@@ -64,7 +67,7 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
             .type = PageActionIconType::kLensOverlayHomework,
             .element_identifier = kLensOverlayHomeworkPageActionIconElementId,
             .priority =
-                page_actions::PageActionPriorityCategory::kDiscoveryNudge,
+                page_actions::PageActionPriorityCategory::kStrategicPromotion,
         },
     },
     {
@@ -82,7 +85,7 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
             .type = PageActionIconType::kMemorySaver,
             .element_identifier = kMemorySaverChipElementId,
             .priority =
-                page_actions::PageActionPriorityCategory::kPrivacySecurity,
+                page_actions::PageActionPriorityCategory::kStrategicPromotion,
         },
     },
     {
@@ -107,8 +110,7 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
             .histogram_name = "IntentPicker",
             .type = PageActionIconType::kIntentPicker,
             .element_identifier = kIntentPickerPageActionElementId,
-            .priority =
-                page_actions::PageActionPriorityCategory::kCoreSiteUtility,
+            .priority = page_actions::PageActionPriorityCategory::kQuietUtility,
         },
     },
     {
@@ -125,8 +127,7 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
             .histogram_name = "ReadingMode",
             .type = PageActionIconType::kReadingMode,
             .element_identifier = kReadAnythingPageActionElementId,
-            .priority =
-                page_actions::PageActionPriorityCategory::kCoreSiteUtility,
+            .priority = page_actions::PageActionPriorityCategory::kQuietUtility,
         },
     },
     {
@@ -151,8 +152,7 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
             .histogram_name = "PwaInstall",
             .type = PageActionIconType::kPwaInstall,
             .element_identifier = kInstallPwaElementId,
-            .priority =
-                page_actions::PageActionPriorityCategory::kCoreSiteUtility,
+            .priority = page_actions::PageActionPriorityCategory::kQuietUtility,
         },
     },
     {
@@ -170,8 +170,7 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
             .histogram_name = "Discounts",
             .type = PageActionIconType::kDiscounts,
             .element_identifier = kDiscountsChipElementId,
-            .priority =
-                page_actions::PageActionPriorityCategory::kDiscoveryNudge,
+            .priority = page_actions::PageActionPriorityCategory::kQuietUtility,
         },
     },
     {
@@ -189,8 +188,7 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
             .type = PageActionIconType::kCollaborationMessaging,
             .element_identifier =
                 kCollaborationMessagingPageActionIconElementId,
-            .priority =
-                page_actions::PageActionPriorityCategory::kDiscoveryNudge,
+            .priority = page_actions::PageActionPriorityCategory::kQuietUtility,
         },
     },
     {
@@ -215,8 +213,8 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
             .histogram_name = "CookieControls",
             .type = PageActionIconType::kCookieControls,
             .element_identifier = kCookieControlsIconElementId,
-            .priority =
-                page_actions::PageActionPriorityCategory::kPrivacySecurity,
+            .priority = page_actions::PageActionPriorityCategory::
+                kSecurityTrustAndPermissions,
         },
     },
     {
@@ -286,8 +284,8 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
             .histogram_name = "Federation",
             .type = PageActionIconType::kFederation,
             .element_identifier = kFederationElementId,
-            .priority =
-                page_actions::PageActionPriorityCategory::kPrivacySecurity,
+            .priority = page_actions::PageActionPriorityCategory::
+                kSecurityTrustAndPermissions,
         },
     },
     {
@@ -305,21 +303,13 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
         },
     },
     {
-        kActionWebAuthnAmbientSignin,
-        {
-            .histogram_name = "WebAuthnAmbientSignin",
-            .type = PageActionIconType::kWebAuthnAmbientSignin,
-            .element_identifier = kWebAuthnAmbientSigninIconElementId,
-        },
-    },
-    {
         kActionAutofillPayment,
         {
             .histogram_name = "AutofillPayment",
             .type = PageActionIconType::kAutofillPayment,
             .element_identifier = kAutofillPaymentIconElementId,
-            .priority =
-                page_actions::PageActionPriorityCategory::kContextualCue,
+            .priority = page_actions::PageActionPriorityCategory::
+                kSecurityTrustAndPermissions,
         },
     },
     {
@@ -335,8 +325,8 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
         {
             .histogram_name = "FakePageActionForDebug",
             .type = PageActionIconType::kFakePageActionForDebug,
-            .priority =
-                page_actions::PageActionPriorityCategory::kUserInteraction,
+            .priority = page_actions::PageActionPriorityCategory::
+                kSecurityTrustAndPermissions,
         },
     },
     {
@@ -345,6 +335,14 @@ constexpr auto kPageActionProperties = base::MakeFixedFlatMap<
             .histogram_name = "WalletReminderNotice",
             .type = PageActionIconType::kWalletReminderNotice,
             .element_identifier = kPageActionWalletReminderNoticeElementId,
+        },
+    },
+    {
+        kActionGmailOtpOptIn,
+        {
+            .histogram_name = "GmailOtpOptIn",
+            .type = PageActionIconType::kGmailOtpOptIn,
+            .element_identifier = kPageActionGmailOtpOptInElementId,
         },
     },
 });
@@ -366,6 +364,20 @@ static_assert(
     CheckIgnoreFlagUsage(),
     "ignore_should_hide_page_actions should only be used by kActionAiMode");
 
+constexpr bool CheckNoUserInteractionDefaultPriority() {
+  for (const auto& [action_id, properties] : kPageActionProperties) {
+    if (properties.priority ==
+        page_actions::PageActionPriorityCategory::kUserInteraction) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static_assert(
+    CheckNoUserInteractionDefaultPriority(),
+    "kUserInteraction priority should not be the default for any page action");
+
 }  // namespace
 
 namespace page_actions {
@@ -378,15 +390,23 @@ bool PageActionPropertiesProvider::Contains(actions::ActionId action_id) const {
 }
 
 // static
-std::vector<ui::ElementIdentifier>
+base::span<const ui::ElementIdentifier>
 PageActionPropertiesProvider::GetAllElementIdentifiers() {
-  std::vector<ui::ElementIdentifier> result;
-  for (const auto& [action_id, properties] : kPageActionProperties) {
-    if (properties.element_identifier) {
-      result.push_back(properties.element_identifier);
+  static constexpr auto kElementIdentifiers = []() consteval {
+    constexpr size_t kCount =
+        std::ranges::count_if(kPageActionProperties, [](const auto& entry) {
+          return static_cast<bool>(entry.second.element_identifier);
+        });
+    std::array<ui::ElementIdentifier, kCount> result;
+    size_t index = 0;
+    for (const auto& [action_id, properties] : kPageActionProperties) {
+      if (properties.element_identifier) {
+        result[index++] = properties.element_identifier;
+      }
     }
-  }
-  return result;
+    return result;
+  }();
+  return kElementIdentifiers;
 }
 
 const PageActionProperties& PageActionPropertiesProvider::GetProperties(

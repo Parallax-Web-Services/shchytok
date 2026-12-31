@@ -15,6 +15,7 @@
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/dialogs/browser_dialogs.h"
 #include "chrome/browser/ui/exclusive_access/exclusive_access_manager.h"
+#include "chrome/browser/ui/exclusive_access/fullscreen_controller.h"
 #include "chrome/browser/ui/views/bubble_anchor_util_views.h"
 #include "chrome/browser/ui/views/chrome_widget_sublevel.h"
 #include "chrome/browser/ui/views/device_chooser_content_view.h"
@@ -33,6 +34,7 @@
 #include "ui/views/controls/table/table_view_observer.h"
 #include "ui/views/layout/fill_layout.h"
 #include "ui/views/widget/widget.h"
+#include "ui/views/window/dialog_delegate.h"
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 #include "chrome/browser/ui/views/extensions/chooser_dialog_view.h"
@@ -86,8 +88,12 @@ class ChooserBubbleUiViewDelegate : public LocationBarBubbleDelegateView,
   std::u16string GetWindowTitle() const override;
 
   // views::DialogDelegate:
-  bool IsDialogButtonEnabled(ui::mojom::DialogButton button) const override;
   views::View* GetInitiallyFocusedView() override;
+  bool ShouldAllowKeyEventsDuringInputProtection() const override;
+  bool IsDialogButtonEnabled(ui::mojom::DialogButton button) const override;
+
+  // LocationBarBubbleDelegateView:
+  void OnFullscreenStateChanged() override;
 
   // views::TableViewObserver:
   void OnSelectionChanged() override;
@@ -172,9 +178,36 @@ views::View* ChooserBubbleUiViewDelegate::GetInitiallyFocusedView() {
   return GetCancelButton();
 }
 
+bool ChooserBubbleUiViewDelegate::ShouldAllowKeyEventsDuringInputProtection()
+    const {
+  return false;
+}
+
 bool ChooserBubbleUiViewDelegate::IsDialogButtonEnabled(
     ui::mojom::DialogButton button) const {
   return device_chooser_content_view_->IsDialogButtonEnabled(button);
+}
+
+void ChooserBubbleUiViewDelegate::OnFullscreenStateChanged() {
+  // Showing this bubble exits tab fullscreen; keep the bubble open and update
+  // the anchor if that happens, instead of closing the bubble like the base
+  // class handler.
+  tabs::TabInterface* tab =
+      web_contents() ? tabs::TabInterface::MaybeGetFromContents(web_contents())
+                     : nullptr;
+  BrowserWindowInterface* browser =
+      tab ? tab->GetBrowserWindowInterface() : nullptr;
+  if (!browser) {
+    LocationBarBubbleDelegateView::OnFullscreenStateChanged();
+    return;
+  }
+  FullscreenController* fullscreen_controller =
+      ExclusiveAccessManager::From(browser)->fullscreen_controller();
+  if (fullscreen_controller->IsTabFullscreen()) {
+    LocationBarBubbleDelegateView::OnFullscreenStateChanged();
+    return;
+  }
+  UpdateAnchor(browser);
 }
 
 void ChooserBubbleUiViewDelegate::OnSelectionChanged() {
@@ -342,7 +375,7 @@ base::OnceClosure ShowDeviceChooserDialog(
         extensions::ExtensionRegistry::Get(browser_context)
             ->GetExtensionById(origin.host(),
                                extensions::ExtensionRegistry::EVERYTHING);
-    DCHECK(extension);
+    CHECK(extension, base::NotFatalUntil::M162);
     return ShowDeviceChooserDialogForExtension(owner, extension,
                                                std::move(controller));
   }
@@ -371,8 +404,7 @@ base::OnceClosure ShowDeviceChooserDialog(
   // then our widget is also always-on-top and needs to be tracked by the
   // PictureInPictureOcclusionTracker so it can handle our widget occluding
   // other widgets.
-  if (browser->GetType() ==
-      BrowserWindowInterface::Type::TYPE_PICTURE_IN_PICTURE) {
+  if (browser->GetType() == BrowserWindowInterface::Type::TYPE_FLOATING) {
     PictureInPictureOcclusionTracker* tracker =
         PictureInPictureWindowManager::GetInstance()->GetOcclusionTracker();
     if (tracker) {

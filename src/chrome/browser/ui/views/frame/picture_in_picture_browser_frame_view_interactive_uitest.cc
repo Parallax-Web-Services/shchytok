@@ -5,6 +5,8 @@
 #include "chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view.h"
 
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "base/i18n/rtl.h"
 #include "base/memory/raw_ptr.h"
@@ -25,12 +27,14 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/location_bar/location_bar.h"
-#include "chrome/browser/ui/omnibox/omnibox_next_features.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/views/location_bar/content_setting_image_view.h"
 #include "chrome/browser/ui/views/permissions/chip/permission_dashboard_controller.h"
 #include "chrome/browser/ui/views/permissions/chip/permission_dashboard_interface.h"
+#include "chrome/browser/ui/views/picture_in_picture/document_pip_frame_view.h"
 #include "chrome/browser/ui/views/picture_in_picture/document_pip_host.h"
+#include "chrome/browser/ui/views/picture_in_picture/pip_top_bar_animation_controller.h"
 #include "chrome/browser/ui/window_metadata/window_metadata_controller.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/test/base/chrome_test_path_utils.h"
@@ -52,9 +56,14 @@
 #include "ui/events/test/event_generator.h"
 #include "ui/gfx/animation/animation_test_api.h"
 #include "ui/views/animation/widget_fade_animator.h"
+#include "ui/views/controls/button/image_button.h"
 #include "ui/views/controls/label.h"
+#include "ui/views/view_utils.h"
+#include "ui/views/widget/widget_delegate.h"
 #include "ui/views/widget/widget_observer.h"
 #include "ui/views/widget/widget_utils.h"
+#include "ui/views/window/frame_view.h"
+#include "ui/views/window/non_client_view.h"
 
 #if BUILDFLAG(IS_LINUX)
 #include "chrome/browser/themes/theme_service.h"
@@ -72,8 +81,37 @@
 #include "chrome/browser/ui/exclusive_access/exclusive_access_manager.h"
 #endif  // BUILDFLAG(IS_MAC)
 
+class DocumentPipFrameViewTestApi {
+ public:
+  static bool HasAnyVisibleContentSettingViews(
+      DocumentPipFrameView* frame_view) {
+    for (ContentSettingImageView* view : frame_view->content_setting_views_) {
+      if (view->GetVisible()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool ShowPageInfo(DocumentPipFrameView* frame_view) {
+    return frame_view->ShowPageInfo();
+  }
+
+  static PipTopBarAnimationController* GetAnimationController(
+      DocumentPipFrameView* frame_view) {
+    return frame_view->animation_controller_.get();
+  }
+};
+
 class DocumentPipHostTestApi {
  public:
+#if !BUILDFLAG(IS_WIN)
+  static PictureInPictureWidgetFadeAnimator* GetFadeAnimator(
+      DocumentPipHost* host) {
+    return host->fade_animator_.get();
+  }
+#endif
+
   static void RunPendingChildResize(DocumentPipHost* host) {
     host->RunPendingChildResizeForTesting();
   }
@@ -113,7 +151,20 @@ struct AnimationTimingTestCase {
   std::vector<ExpectationsAtTimeDelta> hide_expectations;
 };
 
-using AnimationTimingTest = WithParamInterface<AnimationTimingTestCase>;
+struct AnimationTimingTestParam {
+  bool standalone;
+  AnimationTimingTestCase test_case;
+};
+
+std::vector<AnimationTimingTestParam> WithBothBackends(
+    const std::vector<AnimationTimingTestCase>& test_cases) {
+  std::vector<AnimationTimingTestParam> params;
+  for (const auto& test_case : test_cases) {
+    params.push_back({false, test_case});
+    params.push_back({true, test_case});
+  }
+  return params;
+}
 
 constexpr base::TimeDelta kFirstAnimationInterval = base::Milliseconds(25);
 constexpr base::TimeDelta kSecondAnimationInterval = base::Milliseconds(75);
@@ -308,14 +359,10 @@ class PictureInPictureBrowserFrameViewTestBase : public WebRtcTestBase {
   }
 
   void SetUp() override {
-    // TODO(crbug.com/452061489): Fix tests that fail when the WebUI Omnibox is
-    // enabled and then remove the two omnibox features.
     scoped_feature_list_.InitWithFeatureStates(
         {{blink::features::kDocumentPictureInPictureAPI, true},
          {media::kPictureInPictureOcclusionTracking, true},
-         {features::kDocumentPipStandaloneWindow, UseStandaloneDocumentPip()},
-         {omnibox::internal::kWebUIOmniboxPopup, false},
-         {omnibox::internal::kWebUIOmniboxAimPopup, false}});
+         {features::kDocumentPipStandaloneWindow, UseStandaloneDocumentPip()}});
     InProcessBrowserTest::SetUp();
   }
 
@@ -396,7 +443,7 @@ class PictureInPictureBrowserFrameViewTestBase : public WebRtcTestBase {
               child_web_contents));
       ASSERT_TRUE(browser_view);
       ASSERT_EQ(browser_view->browser()->GetType(),
-                BrowserWindowInterface::Type::TYPE_PICTURE_IN_PICTURE);
+                BrowserWindowInterface::Type::TYPE_FLOATING);
 
       pip_frame_view_ = static_cast<PictureInPictureBrowserFrameView*>(
           browser_view->browser_widget()->GetFrameView());
@@ -522,8 +569,7 @@ class PictureInPictureBrowserFrameViewTestBase : public WebRtcTestBase {
 };
 
 class PictureInPictureBrowserFrameViewTest
-    : public PictureInPictureBrowserFrameViewTestBase,
-      public AnimationTimingTest {};
+    : public PictureInPictureBrowserFrameViewTestBase {};
 
 class PictureInPictureChildDialogResizeTest
     : public PictureInPictureBrowserFrameViewTestBase,
@@ -539,6 +585,99 @@ INSTANTIATE_TEST_SUITE_P(All,
                            return info.param ? "Standalone" : "BrowserBacked";
                          });
 
+class PictureInPictureFrameControlsTestBase
+    : public PictureInPictureBrowserFrameViewTestBase {
+ protected:
+  views::View* GetPipFrameView() {
+    return GetPipWidget()->non_client_view()->frame_view();
+  }
+
+  bool IsPointInPIPFrameView(gfx::Point point_in_screen) {
+    views::View::ConvertPointFromScreen(GetPipFrameView(), &point_in_screen);
+    return GetPipFrameView()->GetLocalBounds().Contains(point_in_screen);
+  }
+
+  bool HasAnyVisibleContentSettingViews() {
+    return UseStandaloneDocumentPip()
+               ? DocumentPipFrameViewTestApi::HasAnyVisibleContentSettingViews(
+                     GetStandaloneFrameView())
+               : pip_frame_view()->HasAnyVisibleContentSettingViews();
+  }
+
+  views::View* GetBackToTabButton() {
+    return UseStandaloneDocumentPip()
+               ? GetStandaloneFrameView()->GetBackToTabButtonForTesting()
+               : pip_frame_view()->GetBackToTabButtonForTesting();
+  }
+
+  views::View* GetCloseButton() {
+    return UseStandaloneDocumentPip()
+               ? GetStandaloneFrameView()->GetCloseButtonForTesting()
+               : pip_frame_view()->GetCloseButtonForTesting();
+  }
+
+  views::Label* GetWindowTitle() {
+    return UseStandaloneDocumentPip()
+               ? GetStandaloneFrameView()->GetWindowTitleForTesting()
+               : pip_frame_view()->GetWindowTitleForTesting();
+  }
+
+  void UpdateTopBarView(bool active) {
+    if (UseStandaloneDocumentPip()) {
+      GetStandaloneAnimationController()->SetTopBarActiveStatus(active);
+    } else {
+      pip_frame_view()->UpdateTopBarView(active);
+    }
+  }
+
+  bool WaitForTopBarActiveStatus(bool active) {
+    return base::test::RunUntil([&] {
+      return (UseStandaloneDocumentPip()
+                  ? GetStandaloneAnimationController()->is_top_bar_active()
+                  : pip_frame_view()->IsTopBarActiveForTesting()) == active;
+    });
+  }
+
+  std::vector<raw_ptr<gfx::Animation>> GetTopBarAnimations(bool active) {
+    if (!UseStandaloneDocumentPip()) {
+      return active ? pip_frame_view()->GetRenderActiveAnimationsForTesting()
+                    : pip_frame_view()->GetRenderInactiveAnimationsForTesting();
+    }
+    auto* controller = GetStandaloneAnimationController();
+    const auto animations =
+        active ? controller->GetActiveTransitionAnimationsForTesting()
+               : controller->GetInactiveTransitionAnimationsForTesting();
+    return {animations.begin(), animations.end()};
+  }
+
+ private:
+  DocumentPipFrameView* GetStandaloneFrameView() {
+    auto* frame_view =
+        views::AsViewClass<DocumentPipFrameView>(GetPipFrameView());
+    CHECK(frame_view);
+    return frame_view;
+  }
+
+  PipTopBarAnimationController* GetStandaloneAnimationController() {
+    return DocumentPipFrameViewTestApi::GetAnimationController(
+        GetStandaloneFrameView());
+  }
+};
+
+class PictureInPictureTitleActivationTest
+    : public PictureInPictureFrameControlsTestBase,
+      public testing::WithParamInterface<bool> {
+ protected:
+  bool UseStandaloneDocumentPip() const override { return GetParam(); }
+};
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         PictureInPictureTitleActivationTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Standalone" : "BrowserBacked";
+                         });
+
 #if BUILDFLAG(IS_WIN) && defined(NDEBUG)
 // TODO(jazzhsu): Fix test on MAC and Wayland. Test currently not working on
 // those platforms because if we send mouse move event outside of the pip window
@@ -549,19 +688,18 @@ INSTANTIATE_TEST_SUITE_P(All,
 #else
 #define MAYBE_TitleActivation DISABLED_TitleActivation
 #endif
-IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
+IN_PROC_BROWSER_TEST_P(PictureInPictureTitleActivationTest,
                        MAYBE_TitleActivation) {
   ASSERT_NO_FATAL_FAILURE(SetUpDocumentPIP());
 
   // Move mouse to the center of the pip window should activate title.
-  gfx::Point center = pip_frame_view()->GetLocalBounds().CenterPoint();
-  views::View::ConvertPointToScreen(pip_frame_view(), &center);
+  gfx::Point center = GetPipFrameView()->GetLocalBounds().CenterPoint();
+  views::View::ConvertPointToScreen(GetPipFrameView(), &center);
   ASSERT_TRUE(ui_test_utils::SendMouseMoveSync(center));
-  WaitForTopBarAnimations(
-      pip_frame_view()->GetRenderActiveAnimationsForTesting());
-  ASSERT_TRUE(
-      IsButtonVisible(pip_frame_view()->GetBackToTabButtonForTesting()));
-  ASSERT_TRUE(IsButtonVisible(pip_frame_view()->GetCloseButtonForTesting()));
+  ASSERT_TRUE(WaitForTopBarActiveStatus(/*active=*/true));
+  WaitForTopBarAnimations(GetTopBarAnimations(/*active=*/true));
+  ASSERT_TRUE(IsButtonVisible(GetBackToTabButton()));
+  ASSERT_TRUE(IsButtonVisible(GetCloseButton()));
 
   // Move mouse to the top-left corner of the main browser window (out side of
   // the pip window) should deactivate the title.
@@ -570,48 +708,40 @@ IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
       BrowserView::GetBrowserViewForBrowser(browser()), &outside);
   ASSERT_FALSE(IsPointInPIPFrameView(outside));
   ASSERT_TRUE(ui_test_utils::SendMouseMoveSync(outside));
-  WaitForTopBarAnimations(
-      pip_frame_view()->GetRenderInactiveAnimationsForTesting());
-  ASSERT_FALSE(
-      IsButtonVisible(pip_frame_view()->GetBackToTabButtonForTesting()));
-  ASSERT_FALSE(IsButtonVisible(pip_frame_view()->GetCloseButtonForTesting()));
+  ASSERT_TRUE(WaitForTopBarActiveStatus(/*active=*/false));
+  WaitForTopBarAnimations(GetTopBarAnimations(/*active=*/false));
+  ASSERT_FALSE(IsButtonVisible(GetBackToTabButton()));
+  ASSERT_FALSE(IsButtonVisible(GetCloseButton()));
 
   // Move mouse back in pip window should activate title.
   ASSERT_TRUE(ui_test_utils::SendMouseMoveSync(center));
-  WaitForTopBarAnimations(
-      pip_frame_view()->GetRenderActiveAnimationsForTesting());
-  ASSERT_TRUE(
-      IsButtonVisible(pip_frame_view()->GetBackToTabButtonForTesting()));
-  ASSERT_TRUE(IsButtonVisible(pip_frame_view()->GetCloseButtonForTesting()));
+  ASSERT_TRUE(WaitForTopBarActiveStatus(/*active=*/true));
+  WaitForTopBarAnimations(GetTopBarAnimations(/*active=*/true));
+  ASSERT_TRUE(IsButtonVisible(GetBackToTabButton()));
+  ASSERT_TRUE(IsButtonVisible(GetCloseButton()));
 }
 
 // Verifies that PipTopBarAnimationController::Delegate is wired up correctly:
-// activating/deactivating the top bar via UpdateTopBarView() should drive
+// activating/deactivating the top bar should drive
 // ApplyTopBarForegroundColor() through to the window title, changing its
 // enabled color between the active and inactive steady states.
-IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
+IN_PROC_BROWSER_TEST_P(PictureInPictureTitleActivationTest,
                        TopBarForegroundColorChangesWithActivation) {
   ASSERT_NO_FATAL_FAILURE(SetUpDocumentPIP());
 
-  pip_frame_view()->UpdateTopBarView(/*render_active=*/false);
-  WaitForTopBarAnimations(
-      pip_frame_view()->GetRenderInactiveAnimationsForTesting());
-  const SkColor inactive_color =
-      pip_frame_view()->GetWindowTitleForTesting()->GetEnabledColor();
+  UpdateTopBarView(/*active=*/false);
+  WaitForTopBarAnimations(GetTopBarAnimations(/*active=*/false));
+  const SkColor inactive_color = GetWindowTitle()->GetEnabledColor();
 
-  pip_frame_view()->UpdateTopBarView(/*render_active=*/true);
-  WaitForTopBarAnimations(
-      pip_frame_view()->GetRenderActiveAnimationsForTesting());
-  const SkColor active_color =
-      pip_frame_view()->GetWindowTitleForTesting()->GetEnabledColor();
+  UpdateTopBarView(/*active=*/true);
+  WaitForTopBarAnimations(GetTopBarAnimations(/*active=*/true));
+  const SkColor active_color = GetWindowTitle()->GetEnabledColor();
 
   EXPECT_NE(inactive_color, active_color);
 
-  pip_frame_view()->UpdateTopBarView(/*render_active=*/false);
-  WaitForTopBarAnimations(
-      pip_frame_view()->GetRenderInactiveAnimationsForTesting());
-  EXPECT_EQ(inactive_color,
-            pip_frame_view()->GetWindowTitleForTesting()->GetEnabledColor());
+  UpdateTopBarView(/*active=*/false);
+  WaitForTopBarAnimations(GetTopBarAnimations(/*active=*/false));
+  EXPECT_EQ(inactive_color, GetWindowTitle()->GetEnabledColor());
 }
 
 IN_PROC_BROWSER_TEST_P(PictureInPictureChildDialogResizeTest,
@@ -1214,31 +1344,50 @@ IN_PROC_BROWSER_TEST_P(PictureInPictureChildDialogResizeTest,
       child_dialog->GetContentsView()->GetCanProcessEventsWithinSubtree());
 }
 
-IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
+IN_PROC_BROWSER_TEST_P(PictureInPictureTitleActivationTest,
                        TitleActivatesWithOverlayView) {
   // Verify that the title bar is on when the overlay view is shown.
 
   // Pretend that we're in auto-pip so that we get an overlay view.
   content::WebContents* web_contents =
       browser()->GetTabStripModel()->GetActiveWebContents();
-  // Ensure that there is a helper for `web_contents`.  This will no-op if
-  // something has already created it, but right now it's dependent on having
-  // the feature enabled.
-  AutoPictureInPictureTabHelper::CreateForWebContents(web_contents);
   auto* auto_pip_tab_helper =
       AutoPictureInPictureTabHelper::FromWebContents(web_contents);
+  ASSERT_TRUE(auto_pip_tab_helper);
   auto_pip_tab_helper->set_is_in_auto_picture_in_picture_for_testing(true);
   ASSERT_NO_FATAL_FAILURE(SetUpDocumentPIP());
 
   // The title buttons should be visible.
-  WaitForTopBarAnimations(
-      pip_frame_view()->GetRenderActiveAnimationsForTesting());
-  ASSERT_TRUE(
-      IsButtonVisible(pip_frame_view()->GetBackToTabButtonForTesting()));
-  ASSERT_TRUE(IsButtonVisible(pip_frame_view()->GetCloseButtonForTesting()));
+  WaitForTopBarAnimations(GetTopBarAnimations(/*active=*/true));
+  ASSERT_TRUE(IsButtonVisible(GetBackToTabButton()));
+  ASSERT_TRUE(IsButtonVisible(GetCloseButton()));
 }
 
-IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
+class PictureInPictureNativeWindowTest
+    : public PictureInPictureBrowserFrameViewTestBase,
+      public testing::WithParamInterface<bool> {
+ protected:
+  bool UseStandaloneDocumentPip() const override { return GetParam(); }
+
+  bool ShowPageInfoDialog() {
+    if (!UseStandaloneDocumentPip()) {
+      return pip_frame_view()->ShowPageInfoDialog();
+    }
+    auto* frame_view = views::AsViewClass<DocumentPipFrameView>(
+        GetPipWidget()->non_client_view()->frame_view());
+    CHECK(frame_view);
+    return DocumentPipFrameViewTestApi::ShowPageInfo(frame_view);
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         PictureInPictureNativeWindowTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Standalone" : "BrowserBacked";
+                         });
+
+IN_PROC_BROWSER_TEST_P(PictureInPictureNativeWindowTest,
                        IsTrackedByTheOcclusionObserver) {
   ASSERT_NO_FATAL_FAILURE(SetUpDocumentPIP());
 
@@ -1252,15 +1401,15 @@ IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
 
     // Check that the PictureInPictureOcclusionTracker is observing the
     // document picture-in-picture window.
-    EXPECT_EQ(1u, pip_widgets.size());
-    EXPECT_EQ(pip_frame_view()->GetWidget(), pip_widgets[0]);
+    ASSERT_EQ(1u, pip_widgets.size());
+    EXPECT_EQ(GetPipWidget(), pip_widgets[0]);
   }
 
   // Open the PageInfo dialog and ensure that it's being tracked as well. We
   // don't have a handle to the widget, but we can reasonably assume it's being
   // tracked if the number of tracked widgets is now 2.
   {
-    pip_frame_view()->ShowPageInfoDialog();
+    ASSERT_TRUE(ShowPageInfoDialog());
     std::vector<views::Widget*> pip_widgets =
         occlusion_tracker->GetPictureInPictureWidgetsForTesting();
     EXPECT_EQ(2u, pip_widgets.size());
@@ -1268,24 +1417,44 @@ IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
 
   // Close both widgets and ensure they're no longer being tracked.
   {
-    pip_frame_view()->GetWidget()->CloseNow();
+    GetPipWidget()->CloseNow();
     std::vector<views::Widget*> pip_widgets =
         occlusion_tracker->GetPictureInPictureWidgetsForTesting();
     EXPECT_EQ(0u, pip_widgets.size());
   }
 }
 
-IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
+class PictureInPictureWindowTitleTest
+    : public PictureInPictureBrowserFrameViewTestBase,
+      public testing::WithParamInterface<bool> {
+ protected:
+  bool UseStandaloneDocumentPip() const override { return GetParam(); }
+};
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         PictureInPictureWindowTitleTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Standalone" : "BrowserBacked";
+                         });
+
+IN_PROC_BROWSER_TEST_P(PictureInPictureWindowTitleTest,
                        WindowTitleUsesOpenersTitle) {
   ASSERT_NO_FATAL_FAILURE(SetUpDocumentPIP());
 
+  std::u16string window_title;
+  if (UseStandaloneDocumentPip()) {
+    window_title = GetPipWidget()->widget_delegate()->GetWindowTitle();
+  } else {
+    window_title =
+        WindowMetadataController::From(
+            pip_frame_view()->GetBrowserView()->browser())
+            ->GetWindowTitleForCurrentTab(/*include_app_name=*/false);
+  }
+
   // The window title for the document picture-in-picture window should use the
   // title from the opener page.
-  EXPECT_EQ(u"Document Picture-in-Picture",
-            WindowMetadataController::From(
-                pip_frame_view()->GetBrowserView()->browser())
-                ->GetWindowTitleForCurrentTab(
-                    /*include_app_name=*/false));
+  EXPECT_EQ(u"Document Picture-in-Picture", window_title);
 }
 
 IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
@@ -1312,7 +1481,7 @@ IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
 // When a Chrome window goes into fullscreen while a document picture-in-picture
 // window is open, the document picture-in-picture window should show up on top
 // of the fullscreen Chrome window.
-IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
+IN_PROC_BROWSER_TEST_P(PictureInPictureNativeWindowTest,
                        WindowDisplaysOnFullscreenSpaces) {
   ASSERT_NO_FATAL_FAILURE(SetUpDocumentPIP());
 
@@ -1320,7 +1489,7 @@ IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
       ->fullscreen_controller()
       ->ToggleBrowserFullscreenMode(/*user_initiated=*/true);
 
-  PictureInPictureWidgetVisibilityTracker(pip_frame_view()->GetWidget())
+  PictureInPictureWidgetVisibilityTracker(GetPipWidget())
       .WaitForVisibilityState(true);
 }
 #endif  // BUILDFLAG(IS_MAC)
@@ -1359,7 +1528,7 @@ class FakeLinuxUiGetter : public ui::LinuxUiGetter {
 };
 
 class PictureInPictureBrowserFrameViewLinuxNoClientNativeDecorationsTest
-    : public PictureInPictureBrowserFrameViewTest {
+    : public PictureInPictureNativeWindowTest {
  public:
   void SetUpOnMainThread() override {
     // Create a fake UI getter, which will automatically set itself as the
@@ -1368,17 +1537,25 @@ class PictureInPictureBrowserFrameViewLinuxNoClientNativeDecorationsTest
     linux_ui_getter_ = std::make_unique<FakeLinuxUiGetter>();
     ThemeServiceFactory::GetForProfile(browser()->GetProfile())
         ->UseSystemTheme();
-    PictureInPictureBrowserFrameViewTest::SetUpOnMainThread();
+    PictureInPictureNativeWindowTest::SetUpOnMainThread();
   }
 
  private:
   std::unique_ptr<ui::LinuxUiGetter> linux_ui_getter_;
 };
 
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    PictureInPictureBrowserFrameViewLinuxNoClientNativeDecorationsTest,
+    testing::Bool(),
+    [](const testing::TestParamInfo<bool>& info) {
+      return info.param ? "Standalone" : "BrowserBacked";
+    });
+
 // Regression test for https://crbug.com/325459394:
 // PiP should not crash if the Linux native theme does not draw client-side
 // frame decorations.
-IN_PROC_BROWSER_TEST_F(
+IN_PROC_BROWSER_TEST_P(
     PictureInPictureBrowserFrameViewLinuxNoClientNativeDecorationsTest,
     DoesNotCrash) {
   ASSERT_NO_FATAL_FAILURE(SetUpDocumentPIP());
@@ -1386,50 +1563,92 @@ IN_PROC_BROWSER_TEST_F(
 
 #endif
 
-IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
+class PictureInPictureReturnToOpenerTest
+    : public PictureInPictureTitleActivationTest {};
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         PictureInPictureReturnToOpenerTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Standalone" : "BrowserBacked";
+                         });
+
+IN_PROC_BROWSER_TEST_P(PictureInPictureReturnToOpenerTest,
                        RespectsDisallowReturnToOpenerWhenDefault) {
   ASSERT_NO_FATAL_FAILURE(SetUpDocumentPIP());
 
   // The back-to-tab button should exist when `disallowReturnToOpener` is not
   // specified.
-  EXPECT_NE(nullptr, pip_frame_view()->GetBackToTabButtonForTesting());
+  EXPECT_NE(nullptr, GetBackToTabButton());
 }
 
-IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
+IN_PROC_BROWSER_TEST_P(PictureInPictureReturnToOpenerTest,
                        RespectsDisallowReturnToOpenerWhenTrue) {
   ASSERT_NO_FATAL_FAILURE(SetUpDocumentPIP(/*disallow_return_to_opener=*/true));
 
   // The back-to-tab button should not exist when `disallowReturnToOpener` is
   // true.
-  EXPECT_EQ(nullptr, pip_frame_view()->GetBackToTabButtonForTesting());
+  EXPECT_EQ(nullptr, GetBackToTabButton());
 }
 
-IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
+IN_PROC_BROWSER_TEST_P(PictureInPictureReturnToOpenerTest,
                        RespectsDisallowReturnToOpenerWhenFalse) {
   ASSERT_NO_FATAL_FAILURE(
       SetUpDocumentPIP(/*disallow_return_to_opener=*/false));
 
   // The back-to-tab button should exist when `disallowReturnToOpener` is false.
-  EXPECT_NE(nullptr, pip_frame_view()->GetBackToTabButtonForTesting());
+  EXPECT_NE(nullptr, GetBackToTabButton());
 }
 
 #if !BUILDFLAG(IS_WIN)
-IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
+class PictureInPictureFadeAnimationTest
+    : public PictureInPictureBrowserFrameViewTestBase,
+      public testing::WithParamInterface<bool> {
+ protected:
+  bool UseStandaloneDocumentPip() const override { return GetParam(); }
+
+  PictureInPictureWidgetFadeAnimator* GetFadeAnimator() {
+    if (!UseStandaloneDocumentPip()) {
+      return pip_frame_view()->GetFadeAnimatorForTesting();
+    }
+    auto* host = DocumentPipHost::FromWebContents(
+        browser()->GetTabStripModel()->GetActiveWebContents());
+    CHECK(host);
+    return DocumentPipHostTestApi::GetFadeAnimator(host);
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         PictureInPictureFadeAnimationTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Standalone" : "BrowserBacked";
+                         });
+
+IN_PROC_BROWSER_TEST_P(PictureInPictureFadeAnimationTest,
                        FadeInAnimationIsUsedOnWindowShow) {
   // Set up document PiP.
   ASSERT_NO_FATAL_FAILURE(SetUpDocumentPIP());
 
   // Get the PiP fade animator and verify the expected fade in calls count.
-  PictureInPictureWidgetFadeAnimator* pip_fade_animator =
-      pip_frame_view()->GetFadeAnimatorForTesting();
-  EXPECT_NE(nullptr, pip_fade_animator);
+  PictureInPictureWidgetFadeAnimator* pip_fade_animator = GetFadeAnimator();
+  ASSERT_NE(nullptr, pip_fade_animator);
   EXPECT_EQ(1, pip_fade_animator->GetFadeInCallsCountForTesting());
 }
 #endif
 
-IN_PROC_BROWSER_TEST_P(PictureInPictureBrowserFrameViewTest,
+class PictureInPictureAnimationTimingTest
+    : public PictureInPictureFrameControlsTestBase,
+      public WithParamInterface<AnimationTimingTestParam> {
+ protected:
+  bool UseStandaloneDocumentPip() const override {
+    return GetParam().standalone;
+  }
+};
+
+IN_PROC_BROWSER_TEST_P(PictureInPictureAnimationTimingTest,
                        TestAnimationTiming) {
-  const AnimationTimingTestCase& test_case = GetParam();
+  const AnimationTimingTestCase& test_case = GetParam().test_case;
   test_case.has_content_settings_view
       ? SetUpDocumentPIP(
             /*disallow_return_to_opener=*/test_case.disallow_return_to_opener,
@@ -1437,14 +1656,11 @@ IN_PROC_BROWSER_TEST_P(PictureInPictureBrowserFrameViewTest,
       : SetUpDocumentPIP(
             /*disallow_return_to_opener=*/test_case.disallow_return_to_opener);
 
-  // Move mouse to the center of the pip window should activate title.
-  gfx::Point center = pip_frame_view()->GetLocalBounds().CenterPoint();
-  views::View::ConvertPointToScreen(pip_frame_view(), &center);
-  ASSERT_TRUE(IsPointInPIPFrameView(center));
-  UpdateTopBarView(center);
+  // Drive the transition directly: Wayland has no global screen coordinates
+  // for moving the pointer outside the window. TitleActivation covers input.
+  UpdateTopBarView(/*active=*/true);
 
-  AnimationWaiter show_animation_waiter(
-      pip_frame_view()->GetRenderActiveAnimationsForTesting());
+  AnimationWaiter show_animation_waiter(GetTopBarAnimations(/*active=*/true));
   for (size_t i = 0; i < test_case.show_expectations.size(); ++i) {
     const auto& show_expectations = test_case.show_expectations[i];
 
@@ -1455,33 +1671,22 @@ IN_PROC_BROWSER_TEST_P(PictureInPictureBrowserFrameViewTest,
     show_animation_waiter.WaitForAnimationInterval(
         show_expectations.time_delta);
     if (test_case.disallow_return_to_opener) {
-      DCHECK(!show_expectations.expected_back_to_tab_button_is_visible);
-      ASSERT_EQ(nullptr, pip_frame_view()->GetBackToTabButtonForTesting());
+      CHECK(!show_expectations.expected_back_to_tab_button_is_visible,
+            base::NotFatalUntil::M162);
+      ASSERT_EQ(nullptr, GetBackToTabButton());
     } else {
-      ASSERT_EQ(
-          show_expectations.expected_back_to_tab_button_is_visible,
-          IsButtonVisible(pip_frame_view()->GetBackToTabButtonForTesting()));
+      ASSERT_EQ(show_expectations.expected_back_to_tab_button_is_visible,
+                IsButtonVisible(GetBackToTabButton()));
     }
     ASSERT_EQ(show_expectations.expected_close_button_is_visible,
-              IsButtonVisible(pip_frame_view()->GetCloseButtonForTesting()));
+              IsButtonVisible(GetCloseButton()));
     ASSERT_EQ(show_expectations.expected_has_any_visible_content_setting_views,
-              pip_frame_view()->HasAnyVisibleContentSettingViews());
+              HasAnyVisibleContentSettingViews());
   }
 
-  // Move mouse to the top-left corner of the main browser window (out side of
-  // the pip window) should deactivate the title.
-  gfx::Point outside = gfx::Point();
-  if (PlatformSupportsScreenCoordinates()) {
-    views::View::ConvertPointToScreen(
-        BrowserView::GetBrowserViewForBrowser(browser()), &outside);
-    // This check only makes sense in platforms that support global screen
-    // coordinates.
-    ASSERT_FALSE(IsPointInPIPFrameView(outside));
-  }
-  UpdateTopBarView(outside);
+  UpdateTopBarView(/*active=*/false);
 
-  AnimationWaiter hide_animation_waiter(
-      pip_frame_view()->GetRenderInactiveAnimationsForTesting());
+  AnimationWaiter hide_animation_waiter(GetTopBarAnimations(/*active=*/false));
   for (size_t i = 0; i < test_case.hide_expectations.size(); ++i) {
     const auto& hide_expectations = test_case.hide_expectations[i];
 
@@ -1492,24 +1697,24 @@ IN_PROC_BROWSER_TEST_P(PictureInPictureBrowserFrameViewTest,
     hide_animation_waiter.WaitForAnimationInterval(
         hide_expectations.time_delta);
     if (test_case.disallow_return_to_opener) {
-      DCHECK(!hide_expectations.expected_back_to_tab_button_is_visible);
-      ASSERT_EQ(nullptr, pip_frame_view()->GetBackToTabButtonForTesting());
+      CHECK(!hide_expectations.expected_back_to_tab_button_is_visible,
+            base::NotFatalUntil::M162);
+      ASSERT_EQ(nullptr, GetBackToTabButton());
     } else {
-      ASSERT_EQ(
-          hide_expectations.expected_back_to_tab_button_is_visible,
-          IsButtonVisible(pip_frame_view()->GetBackToTabButtonForTesting()));
+      ASSERT_EQ(hide_expectations.expected_back_to_tab_button_is_visible,
+                IsButtonVisible(GetBackToTabButton()));
     }
     ASSERT_EQ(hide_expectations.expected_close_button_is_visible,
-              IsButtonVisible(pip_frame_view()->GetCloseButtonForTesting()));
+              IsButtonVisible(GetCloseButton()));
     ASSERT_EQ(hide_expectations.expected_has_any_visible_content_setting_views,
-              pip_frame_view()->HasAnyVisibleContentSettingViews());
+              HasAnyVisibleContentSettingViews());
   }
 }
 
 INSTANTIATE_TEST_SUITE_P(
     AnimationTimingTestSuiteInstantiation,
-    PictureInPictureBrowserFrameViewTest,
-    testing::ValuesIn<AnimationTimingTestCase>({
+    PictureInPictureAnimationTimingTest,
+    testing::ValuesIn(WithBothBackends({
         {.test_name = "WithoutContentSettingView_WithBackToTabButton",
          .has_content_settings_view = false,
          .disallow_return_to_opener = false,
@@ -1770,25 +1975,28 @@ INSTANTIATE_TEST_SUITE_P(
                   .expected_back_to_tab_button_is_visible = std::nullopt,
                   .expected_close_button_is_visible = false,
                   .expected_has_any_visible_content_setting_views = true}}},
-    }),
-    [](const testing::TestParamInfo<AnimationTimingTest::ParamType>& info) {
-      return info.param.test_name;
+    })),
+    [](const testing::TestParamInfo<AnimationTimingTestParam>& info) {
+      return info.param.test_case.test_name +
+             (info.param.standalone ? "_Standalone" : "_BrowserBacked");
     });
 
-IN_PROC_BROWSER_TEST_F(PictureInPictureBrowserFrameViewTest,
+IN_PROC_BROWSER_TEST_P(PictureInPictureNativeWindowTest,
                        GetNonDecoratedClientAreaBoundsInScreen) {
   ASSERT_NO_FATAL_FAILURE(SetUpDocumentPIP());
-  auto* pip_widget = pip_frame_view()->GetWidget();
+  auto* pip_widget = GetPipWidget();
 
-  gfx::Rect bounds =
-      pip_frame_view()->GetNonDecoratedClientAreaBoundsInScreen();
+  gfx::Rect bounds = pip_widget->non_client_view()
+                         ->frame_view()
+                         ->GetNonDecoratedClientAreaBoundsInScreen();
   EXPECT_FALSE(bounds.IsEmpty());
 
   // The bounds should be contained within the widget bounds in screen.
   EXPECT_TRUE(pip_widget->GetWindowBoundsInScreen().Contains(bounds));
 }
 
-class PiPIndicatorsBrowsertest : public PictureInPictureBrowserFrameViewTest {
+class PiPIndicatorsBrowsertest : public PictureInPictureFrameControlsTestBase,
+                                 public testing::WithParamInterface<bool> {
  public:
   PiPIndicatorsBrowsertest() = default;
 
@@ -1801,17 +2009,24 @@ class PiPIndicatorsBrowsertest : public PictureInPictureBrowserFrameViewTest {
   const gfx::AnimationTestApi::RenderModeResetter disable_rich_animations_ =
       gfx::AnimationTestApi::SetRichAnimationRenderMode(
           gfx::Animation::RichAnimationRenderMode::FORCE_DISABLED);
+
+ protected:
+  bool UseStandaloneDocumentPip() const override { return GetParam(); }
 };
 
-IN_PROC_BROWSER_TEST_F(PiPIndicatorsBrowsertest, TestMediaBlockedIndicators) {
+INSTANTIATE_TEST_SUITE_P(All,
+                         PiPIndicatorsBrowsertest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Standalone" : "BrowserBacked";
+                         });
+
+IN_PROC_BROWSER_TEST_P(PiPIndicatorsBrowsertest, TestMediaBlockedIndicators) {
   ASSERT_NO_FATAL_FAILURE(
       SetUpDocumentPIP({}, kPictureInPictureDocumentPipPage));
 
-  content::WebContents* pip_web_contents = pip_frame_view()
-                                               ->GetBrowserView()
-                                               ->browser()
-                                               ->GetTabStripModel()
-                                               ->GetActiveWebContents();
+  content::WebContents* pip_web_contents =
+      PictureInPictureWindowManager::GetInstance()->GetChildWebContents();
   ASSERT_TRUE(pip_web_contents);
 
   BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser());
@@ -1860,7 +2075,7 @@ resolve('denied')
   EXPECT_TRUE(permission_dashboard->GetVisible());
   // Blocked media indicator is not supported by PiP window, hence it should not
   // be shown.
-  EXPECT_FALSE(pip_frame_view()->HasAnyVisibleContentSettingViews());
+  EXPECT_FALSE(HasAnyVisibleContentSettingViews());
 
   // Wait for the LHS indicator to disappear.
   {
@@ -1877,7 +2092,7 @@ resolve('denied')
   EXPECT_FALSE(permission_dashboard->GetVisible());
   // The indicator should not be visible in PiP window because it is not
   // supported.
-  EXPECT_FALSE(pip_frame_view()->HasAnyVisibleContentSettingViews());
+  EXPECT_FALSE(HasAnyVisibleContentSettingViews());
 }
 
 }  // namespace

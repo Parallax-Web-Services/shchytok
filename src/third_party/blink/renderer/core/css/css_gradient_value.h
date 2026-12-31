@@ -212,7 +212,8 @@ class CSSLinearGradientValue final : public CSSGradientValue {
                                            CSSValuePhase value_phase) const;
 
   bool IsUsingCurrentColor() const;
-  bool IsUsingContainerRelativeUnits() const;
+  void AccumulateLengthUnitTypes(
+      CSSPrimitiveValue::LengthTypeFlags& types) const;
 
   bool HasRandomFunctions() const {
     return (first_x_ && first_x_->HasRandomFunctions()) ||
@@ -304,14 +305,6 @@ class CORE_EXPORT CSSRadialGradientValue final : public CSSGradientValue {
 
   String CustomCSSText() const;
 
-  void SetShape(CSSIdentifierValue* val) { shape_ = val; }
-  void SetSizingBehavior(CSSIdentifierValue* val) { sizing_behavior_ = val; }
-
-  void SetEndHorizontalSize(CSSPrimitiveValue* val) {
-    end_horizontal_size_ = val;
-  }
-  void SetEndVerticalSize(CSSPrimitiveValue* val) { end_vertical_size_ = val; }
-
   // Create the gradient for a given size.
   std::unique_ptr<Gradient> CreateGradient(const CSSToLengthConversionData&,
                                            const gfx::SizeF&,
@@ -328,7 +321,8 @@ class CORE_EXPORT CSSRadialGradientValue final : public CSSGradientValue {
                                            CSSValuePhase value_phase) const;
 
   bool IsUsingCurrentColor() const;
-  bool IsUsingContainerRelativeUnits() const;
+  void AccumulateLengthUnitTypes(
+      CSSPrimitiveValue::LengthTypeFlags& types) const;
 
   bool HasRandomFunctions() const {
     return (first_x_ && first_x_->HasRandomFunctions()) ||
@@ -398,7 +392,8 @@ class CSSConicGradientValue final : public CSSGradientValue {
                                           CSSValuePhase value_phase) const;
 
   bool IsUsingCurrentColor() const;
-  bool IsUsingContainerRelativeUnits() const;
+  void AccumulateLengthUnitTypes(
+      CSSPrimitiveValue::LengthTypeFlags& types) const;
 
   bool HasRandomFunctions() const {
     return (x_ && x_->HasRandomFunctions()) ||

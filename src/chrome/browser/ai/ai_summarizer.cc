@@ -138,20 +138,31 @@ AISummarizer::ToProtoOptions(
 }
 
 // static
+optimization_guide::MultimodalMessage AISummarizer::ToInitialRequest(
+    const blink::mojom::AISummarizerCreateOptionsPtr& options) {
+  optimization_guide::proto::SummarizeRequest request;
+  request.set_allocated_options(
+      AISummarizer::ToProtoOptions(options).release());
+  if (options->shared_context.has_value() &&
+      !options->shared_context.value().empty()) {
+    request.set_shared_context(options->shared_context.value());
+  }
+  auto initial_request = optimization_guide::MultimodalMessage(request);
+  // Mark dynamic execution fields as pending so the template stops before them
+  // during SetInput() and avoids pre-populating with empty execution strings.
+  initial_request.edit().MarkPending(
+      optimization_guide::proto::SummarizeRequest::kArticleFieldNumber);
+  initial_request.edit().MarkPending(
+      optimization_guide::proto::SummarizeRequest::kContextFieldNumber);
+  return initial_request;
+}
+
+// static
 uint32_t AISummarizer::GetInputContextLimit(
     const blink::mojom::AISummarizerCreateOptionsPtr& options) {
   return (options->preference == blink::mojom::PerformancePreference::kSpeed)
              ? blink::mojom::kTinyModelMaxInputTokenSize
              : blink::mojom::kWritingAssistanceMaxInputTokenSize;
-}
-
-// static
-std::string AISummarizer::CombineContexts(std::string_view shared,
-                                          std::string_view input) {
-  std::string result = (!shared.empty() && !input.empty())
-                           ? base::JoinString({shared, input}, " ")
-                           : std::string(shared.empty() ? input : shared);
-  return result.empty() ? result : base::StrCat({result, "\n"});
 }
 
 // static
@@ -197,8 +208,7 @@ void AISummarizer::Summarize(
     return;
   }
 
-  auto* session = session_wrapper_.session();
-  if (!session) {
+  if (!session_wrapper_.session()) {
     mojo::Remote<blink::mojom::ModelStreamingResponder> responder(
         std::move(pending_responder));
     on_device_ai::SendStreamingStatus(
@@ -210,13 +220,13 @@ void AISummarizer::Summarize(
   mojo::RemoteSetElementId responder_id =
       responder_set_.Add(std::move(pending_responder));
   auto request = BuildRequest(input, context);
-  session->GetExecutionInputSizeInTokens(
+  session_wrapper_.GetInputSizeInTokens(
       optimization_guide::MultimodalMessageReadView(request),
-      base::BindOnce(&AISummarizer::DidGetExecutionInputSizeForSummarize,
+      base::BindOnce(&AISummarizer::DidGetInputSizeForSummarize,
                      weak_ptr_factory_.GetWeakPtr(), responder_id, request));
 }
 
-void AISummarizer::DidGetExecutionInputSizeForSummarize(
+void AISummarizer::DidGetInputSizeForSummarize(
     mojo::RemoteSetElementId responder_id,
     const optimization_guide::proto::SummarizeRequest& request,
     std::optional<uint32_t> result) {
@@ -291,17 +301,11 @@ void AISummarizer::ModelExecutionCallback(
 void AISummarizer::MeasureUsage(const std::string& input,
                                 const std::string& context,
                                 MeasureUsageCallback callback) {
-  auto* session = session_wrapper_.session();
-  if (!session) {
-    std::move(callback).Run(std::nullopt);
-    return;
-  }
-
-  auto request = BuildRequest(input, context);
-  session->GetExecutionInputSizeInTokens(
+  // GetInputSizeInTokens() runs `callback` with nullopt if the session is gone.
+  const auto request = BuildRequest(input, context);
+  session_wrapper_.GetInputSizeInTokens(
       optimization_guide::MultimodalMessageReadView(request),
-      base::BindOnce(&AISummarizer::DidGetExecutionInputSizeInTokensForMeasure,
-                     weak_ptr_factory_.GetWeakPtr(), std::move(callback)));
+      std::move(callback));
 }
 
 void AISummarizer::SetPriority(on_device_model::mojom::Priority priority) {
@@ -311,16 +315,6 @@ void AISummarizer::SetPriority(on_device_model::mojom::Priority priority) {
   }
 }
 
-void AISummarizer::DidGetExecutionInputSizeInTokensForMeasure(
-    MeasureUsageCallback callback,
-    std::optional<uint32_t> result) {
-  if (!result.has_value()) {
-    std::move(callback).Run(std::nullopt);
-    return;
-  }
-  std::move(callback).Run(result.value());
-}
-
 optimization_guide::proto::SummarizeRequest AISummarizer::BuildRequest(
     const std::string& input,
     const std::string& context) {
@@ -328,7 +322,12 @@ optimization_guide::proto::SummarizeRequest AISummarizer::BuildRequest(
   request.set_article(input);
   request.set_allocated_options(
       AISummarizer::ToProtoOptions(options_).release());
-  request.set_context(AISummarizer::CombineContexts(
-      options_->shared_context.value_or(""), context));
+  if (options_->shared_context.has_value() &&
+      !options_->shared_context.value().empty()) {
+    request.set_shared_context(options_->shared_context.value());
+  }
+  if (!context.empty()) {
+    request.set_context(context);
+  }
   return request;
 }

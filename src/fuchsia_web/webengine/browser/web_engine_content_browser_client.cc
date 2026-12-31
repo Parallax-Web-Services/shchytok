@@ -10,6 +10,8 @@
 
 #include "base/command_line.h"
 #include "base/functional/callback.h"
+#include "base/i18n/icubridge/default_icu_locale.h"
+#include "base/i18n/language_tag.h"
 #include "base/i18n/rtl.h"
 #include "base/memory/raw_ptr.h"
 #include "base/strings/string_split.h"
@@ -166,6 +168,7 @@ static constexpr char const*
 static constexpr char const* kAllProcessSwitchesToCopy[] = {
     // This is used by every child process in WebEngineContentClient.
     switches::kEnableContentDirectories,
+    switches::kUseSchedulerRoles,
 };
 
 }  // namespace
@@ -193,7 +196,7 @@ WebEngineContentBrowserClient::CreateDevToolsManagerDelegate() {
 }
 
 std::string WebEngineContentBrowserClient::GetProduct() {
-  return std::string(version_info::GetProductNameAndVersionForUserAgent());
+  return version_info::GetProductNameAndVersionForUserAgent();
 }
 
 std::string WebEngineContentBrowserClient::GetUserAgent() {
@@ -245,11 +248,11 @@ mojo::PendingRemote<network::mojom::URLLoaderFactory>
 WebEngineContentBrowserClient::CreateNonNetworkNavigationURLLoaderFactory(
     const std::string& scheme,
     content::FrameTreeNodeId frame_tree_node_id) {
-  if (scheme == kFuchsiaDirScheme &&
-      base::CommandLine::ForCurrentProcess()->HasSwitch(
-          switches::kEnableContentDirectories)) {
-    return ContentDirectoryLoaderFactory::Create(
-        /*content_directory_name=*/std::nullopt);
+  if (scheme == kFuchsiaDirScheme) {
+    if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+            switches::kEnableContentDirectories)) {
+      return ContentDirectoryLoaderFactory::Create();
+    }
   }
   return {};
 }
@@ -260,15 +263,10 @@ void WebEngineContentBrowserClient::
         int render_frame_id,
         const std::optional<url::Origin>& request_initiator_origin,
         NonNetworkURLLoaderFactoryMap* factories) {
-  // Only documents served from a content directory may load content-directory
-  // subresources, and only from the directory that served the document.
-  if (request_initiator_origin &&
-      request_initiator_origin->scheme() == kFuchsiaDirScheme &&
-      base::CommandLine::ForCurrentProcess()->HasSwitch(
+  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
           switches::kEnableContentDirectories)) {
     factories->emplace(kFuchsiaDirScheme,
-                       ContentDirectoryLoaderFactory::Create(
-                           request_initiator_origin->host()));
+                       ContentDirectoryLoaderFactory::Create());
   }
 }
 
@@ -306,9 +304,9 @@ void WebEngineContentBrowserClient::AppendExtraCommandLineSwitches(
   }
 }
 
-std::string WebEngineContentBrowserClient::GetApplicationLocale() {
+base::i18n::LanguageTag WebEngineContentBrowserClient::GetApplicationLocale() {
   // ICU is configured with the system locale by WebEngineBrowserMainParts.
-  return base::i18n::GetConfiguredLocale();
+  return base::i18n::GetDefaultIcuLocale();
 }
 
 std::string WebEngineContentBrowserClient::GetAcceptLangs(
@@ -331,7 +329,7 @@ bool WebEngineContentBrowserClient::MayDeleteServiceWorkerRegistration(
 
 base::OnceClosure WebEngineContentBrowserClient::SelectClientCertificate(
     content::BrowserContext* browser_context,
-    int process_id,
+    content::ChildProcessId process_id,
     content::WebContents* web_contents,
     net::SSLCertRequestInfo* cert_request_info,
     net::ClientCertIdentityList client_certs,

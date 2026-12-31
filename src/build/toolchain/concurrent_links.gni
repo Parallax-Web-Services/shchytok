@@ -7,7 +7,6 @@
 # in the context of the default_toolchain, so we can at least check for that.
 assert(current_toolchain == default_toolchain)
 
-import("//build/config/android/config.gni")
 import("//build/config/apple/symbols.gni")
 import("//build/config/compiler/compiler.gni")
 import("//build/config/coverage/coverage.gni")
@@ -34,6 +33,9 @@ if (concurrent_links == -1) {
       _args += [ "--mem_per_link_gb=45" ]
     } else if (is_android && symbol_level == 2) {
       # Large solink of Android official builds take 30-60GB.
+      _args += [ "--mem_per_link_gb=50" ]
+    } else if (is_linux && symbol_level == 2) {
+      # Large links of Linux official builds take 40-70GB.
       _args += [ "--mem_per_link_gb=50" ]
     } else if (is_linux) {
       # OOM quite frequently for linux.

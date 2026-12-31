@@ -21,6 +21,7 @@ import android.view.View;
 import androidx.annotation.VisibleForTesting;
 import androidx.fragment.app.FragmentActivity;
 
+import org.chromium.base.ResettersForTesting;
 import org.chromium.base.lifetime.Destroyable;
 import org.chromium.base.metrics.RecordUserAction;
 import org.chromium.base.supplier.MonotonicObservableSupplier;
@@ -30,7 +31,6 @@ import org.chromium.base.supplier.SettableMonotonicObservableSupplier;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.R;
-import org.chromium.chrome.browser.RecentlyClosedEntriesManager;
 import org.chromium.chrome.browser.app.download.home.DownloadPage;
 import org.chromium.chrome.browser.back_press.BackPressManager;
 import org.chromium.chrome.browser.bookmarks.BookmarkManagerOpenerImpl;
@@ -52,22 +52,24 @@ import org.chromium.chrome.browser.metrics.StartupMetricsTracker;
 import org.chromium.chrome.browser.ntp.IncognitoNewTabPage;
 import org.chromium.chrome.browser.ntp.NewTabPage;
 import org.chromium.chrome.browser.ntp.NewTabPageCreationTracker;
-import org.chromium.chrome.browser.ntp.RecentTabsManager;
-import org.chromium.chrome.browser.ntp.RecentTabsPage;
 import org.chromium.chrome.browser.pdf.PdfFragmentViewTrackerImpl;
 import org.chromium.chrome.browser.pdf.PdfInfo;
 import org.chromium.chrome.browser.pdf.PdfPage;
 import org.chromium.chrome.browser.price_tracking.PriceDropNotificationManagerFactory;
-import org.chromium.chrome.browser.printing.PrintHelper;
+import org.chromium.chrome.browser.printing.PrintingDelegate;
 import org.chromium.chrome.browser.profiles.Profile;
-import org.chromium.chrome.browser.settings.SettingsInTab;
+import org.chromium.chrome.browser.recent_tabs.RecentTabsManager;
+import org.chromium.chrome.browser.recent_tabs.RecentTabsPage;
+import org.chromium.chrome.browser.recent_tabs.RecentlyClosedEntriesManager;
 import org.chromium.chrome.browser.settings.SettingsPage;
 import org.chromium.chrome.browser.settings.SettingsPageFragmentDelegateImpl;
 import org.chromium.chrome.browser.share.ShareDelegate;
 import org.chromium.chrome.browser.signin.SigninAndHistorySyncActivityLauncherImpl;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabLaunchType;
+import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
+import org.chromium.chrome.browser.tabmodel.TabModelUtils;
 import org.chromium.chrome.browser.tasks.HomeSurfaceTracker;
 import org.chromium.chrome.browser.toolbar.top.Toolbar;
 import org.chromium.chrome.browser.ui.edge_to_edge.EdgeToEdgeController;
@@ -288,7 +290,12 @@ public class NativePageFactory {
                             mEdgeToEdgeControllerSupplier);
             if (tab.isIncognito()) {
                 return new IncognitoNewTabPage(
-                        mActivity, nativePageHost, tab.getProfile(), mEdgeToEdgeControllerSupplier);
+                        mActivity,
+                        nativePageHost,
+                        tab.getProfile(),
+                        mTabModelSelector,
+                        tab,
+                        mEdgeToEdgeControllerSupplier);
             }
 
             return new NewTabPage(
@@ -338,7 +345,8 @@ public class NativePageFactory {
                             () -> BookmarkModel.getForProfile(profile),
                             mActivity,
                             mActivity.getComponentName(),
-                            /* multiInstanceManager= */ null),
+                            /* multiInstanceManager= */ null,
+                            /* currentTabSupplier= */ null),
                     new BookmarkManagerOpenerImpl(),
                     PriceDropNotificationManagerFactory.create(profile),
                     SigninAndHistorySyncActivityLauncherImpl.get(),
@@ -452,7 +460,6 @@ public class NativePageFactory {
         }
 
         protected NativePage buildSettingsPage(Tab tab, String url) {
-            assert SettingsInTab.isEnabled();
             // The fragment delegate acts both as a delegate and as a back press handler.
             var fragmentDelegate =
                     new SettingsPageFragmentDelegateImpl(
@@ -518,6 +525,9 @@ public class NativePageFactory {
                 return null;
             case NativePageType.CANDIDATE:
                 page = candidatePage;
+                if (isPdf && page != null) {
+                    page.setInitiatorOrigin(assumeNonNull(pdfInfo).initiatorOrigin);
+                }
                 break;
             case NativePageType.NTP:
                 page = getBuilder().buildNewTabPage(tab, url);
@@ -612,16 +622,21 @@ public class NativePageFactory {
             Tab tab,
             @Nullable PdfInfo pdfInfo,
             BrowserControlsManager browserControlsManager,
-            TabModelSelector tabModelSelector,
+            @Nullable TabModelSelector tabModelSelector,
             Activity activity) {
         // Only pdf native page is supported on custom tab.
         if (url == null || pdfInfo == null) {
             return null;
         }
         NativePage page;
-        if (candidatePage != null && url.equals(candidatePage.getUrl())) {
+        // A frozen page has no view, so it must never be reused. See crbug.com/568278676.
+        if (candidatePage != null
+                && !candidatePage.isFrozen()
+                && url.equals(candidatePage.getUrl())) {
             page = candidatePage;
+            page.setInitiatorOrigin(pdfInfo.initiatorOrigin);
         } else {
+            assert tabModelSelector != null;
             page =
                     buildPdfPage(
                             url,
@@ -658,7 +673,8 @@ public class NativePageFactory {
     }
 
     /** Simple implementation of NativePageHost backed by a {@link Tab} */
-    private static class TabShim implements NativePageHost {
+    @VisibleForTesting
+    static class TabShim implements NativePageHost {
         private final Tab mTab;
         private final BrowserControlsStateProvider mBrowserControlsStateProvider;
         private final TabModelSelector mTabModelSelector;
@@ -726,7 +742,10 @@ public class NativePageFactory {
 
         @Override
         public void print() {
-            PrintHelper.printTab(mTab);
+            PrintingDelegate printingDelegate = PrintingDelegate.getInstance();
+            if (printingDelegate != null) {
+                printingDelegate.print(mTab);
+            }
         }
 
         @Override
@@ -735,6 +754,27 @@ public class NativePageFactory {
                 return;
             }
             DownloadController.downloadUrl(url, mTab);
+        }
+
+        @Override
+        public void downloadLocalFile(String uri, @Nullable String suggestedFileName) {
+            if (mTab.isDestroyed() || mTab.getWebContents() == null || TextUtils.isEmpty(uri)) {
+                return;
+            }
+            DownloadController.downloadLocalFile(uri, suggestedFileName, mTab);
+        }
+
+        @Override
+        public void selectTab() {
+            if (mTab.isDestroyed() || mTab.isClosing() || isVisible()) return;
+            TabModel model = mTabModelSelector.getModelForTabId(mTab.getId());
+            if (model != null) {
+                int index = TabModelUtils.getTabIndexById(model, mTab.getId());
+                if (index != TabModel.INVALID_TAB_INDEX) {
+                    mTabModelSelector.selectModel(model.isIncognito());
+                    TabModelUtils.setIndex(model, index);
+                }
+            }
         }
     }
 
@@ -746,7 +786,8 @@ public class NativePageFactory {
         }
     }
 
-    public static void setPdfPageForTesting(NativePage pdfPage) {
+    public static void setPdfPageForTesting(@Nullable NativePage pdfPage) {
         sTestPage = pdfPage;
+        ResettersForTesting.register(() -> sTestPage = null);
     }
 }

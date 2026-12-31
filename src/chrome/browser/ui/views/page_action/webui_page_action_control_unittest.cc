@@ -32,7 +32,9 @@
 #include "components/browser_apis/ui_controllers/toolbar/toolbar_ui_api_data_model.mojom.h"
 #include "components/tabs/public/mock_tab_interface.h"
 #include "components/tabs/public/tab_interface.h"
+#include "components/vector_icons/vector_icons.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/test/navigation_simulator.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/actions/actions.h"
@@ -123,11 +125,15 @@ class WebUIPageActionControlTest : public ChromeRenderViewHostTestHarness {
     // Create dummy ActionItem tree.
     root_action_item_ =
         actions::ActionItem::Builder()
-            .AddChild(actions::ActionItem::Builder().SetActionId(kActionAiMode))
-            .AddChild(actions::ActionItem::Builder().SetActionId(
-                kActionShowTranslate))
-            .AddChild(actions::ActionItem::Builder().SetActionId(
-                kActionSidePanelShowLensOverlayResults))
+            .AddChild(actions::ActionItem::Builder()
+                          .SetActionId(kActionAiMode)
+                          .SetText(u"AI Mode"))
+            .AddChild(actions::ActionItem::Builder()
+                          .SetActionId(kActionShowTranslate)
+                          .SetText(u"Translate"))
+            .AddChild(actions::ActionItem::Builder()
+                          .SetActionId(kActionSidePanelShowLensOverlayResults)
+                          .SetText(u"Lens"))
             .Build();
 
     control_ =
@@ -346,6 +352,11 @@ TEST_F(WebUIPageActionControlTest, ChipShowingChangedForwarding) {
       observation(&observer);
   controller->AddObserver(target_action_id, observation);
 
+  // Before WebUI notifies chip showing changed, IsChipShowing is false.
+  const auto* model = control_->GetObservedModel(target_action_id);
+  ASSERT_TRUE(model);
+  EXPECT_FALSE(model->IsChipShowing());
+
   EXPECT_CALL(observer, OnPageActionModelChanged(_))
       .WillOnce([](const page_actions::PageActionModelInterface& model) {
         EXPECT_TRUE(model.IsChipShowing());
@@ -353,7 +364,7 @@ TEST_F(WebUIPageActionControlTest, ChipShowingChangedForwarding) {
 
   base::RunLoop run_loop;
   control_->OnPageActionChipShowingChanged(
-      target_mojom_id,
+      target_mojom_id, /*is_showing=*/true,
       base::BindOnce(
           [](base::RunLoop* run_loop,
              base::expected<std::monostate, mojo_base::mojom::ErrorPtr>
@@ -363,6 +374,120 @@ TEST_F(WebUIPageActionControlTest, ChipShowingChangedForwarding) {
           },
           &run_loop));
   run_loop.Run();
+
+  EXPECT_TRUE(model->IsChipShowing());
+
+  // Verify the expectation for showing was satisfied and clear before
+  // testing hide.
+  testing::Mock::VerifyAndClearExpectations(&observer);
+
+  // Hiding the chip updates ShouldShowSuggestionChip(), but IsChipShowing()
+  // remains true until WebUI completes the transition and reports
+  // OnPageActionChipShowingChanged().
+  controller->HideSuggestionChip(target_action_id);
+  EXPECT_TRUE(model->IsChipShowing());
+
+  EXPECT_CALL(observer, OnPageActionModelChanged(_))
+      .WillOnce([](const page_actions::PageActionModelInterface& model) {
+        EXPECT_FALSE(model.IsChipShowing());
+      });
+
+  base::RunLoop hide_run_loop;
+  control_->OnPageActionChipShowingChanged(
+      target_mojom_id, /*is_showing=*/false,
+      base::BindOnce(
+          [](base::RunLoop* run_loop,
+             base::expected<std::monostate, mojo_base::mojom::ErrorPtr>
+                 result) {
+            EXPECT_OK(result);
+            run_loop->Quit();
+          },
+          &hide_run_loop));
+  hide_run_loop.Run();
+
+  EXPECT_FALSE(model->IsChipShowing());
+}
+
+TEST_F(WebUIPageActionControlTest,
+       SwitchingControllerDoesNotForceChipShowingStatus) {
+  control_->UpdateController(web_contents());
+
+  tabs::TabInterface* tab1 =
+      tabs::TabInterface::MaybeGetFromContents(web_contents());
+  ASSERT_TRUE(tab1);
+  page_actions::PageActionController* controller1 =
+      page_actions::PageActionController::From(tab1);
+  ASSERT_TRUE(controller1);
+
+  actions::ActionId target_action_id = kActionAiMode;
+  toolbar_ui_api::mojom::PageActionId target_mojom_id =
+      toolbar_ui_api::mojom::PageActionId::kActionAiMode;
+
+  controller1->Show(target_action_id);
+  controller1->ShowSuggestionChip(target_action_id);
+
+  // Simulate WebUI notifying chip showing for tab 1.
+  {
+    base::test::TestFuture<
+        base::expected<std::monostate, mojo_base::mojom::ErrorPtr>>
+        future;
+    control_->OnPageActionChipShowingChanged(target_mojom_id,
+                                             /*is_showing=*/true,
+                                             future.GetCallback());
+    EXPECT_OK(future.Get());
+  }
+  EXPECT_TRUE(control_->GetObservedModel(target_action_id)->IsChipShowing());
+
+  // Create a second tab context where the action chip should also be shown,
+  // but has not yet received confirmation from WebUI.
+  auto tab2 = CreateTestTabContext();
+  tab2->controller->Show(target_action_id);
+  tab2->controller->ShowSuggestionChip(target_action_id);
+
+  // Switch to tab 2. Switching controller should NOT force IsChipShowing on
+  // the new controller's model.
+  control_->UpdateController(tab2->web_contents.get());
+  EXPECT_FALSE(control_->GetObservedModel(target_action_id)->IsChipShowing());
+
+  // Once WebUI signals OnPageActionChipShowingChanged, the new controller's
+  // model is updated.
+  {
+    base::test::TestFuture<
+        base::expected<std::monostate, mojo_base::mojom::ErrorPtr>>
+        future;
+    control_->OnPageActionChipShowingChanged(target_mojom_id,
+                                             /*is_showing=*/true,
+                                             future.GetCallback());
+    EXPECT_OK(future.Get());
+  }
+  EXPECT_TRUE(control_->GetObservedModel(target_action_id)->IsChipShowing());
+}
+
+TEST_F(WebUIPageActionControlTest, SlideAndCrossfadeState) {
+  control_->UpdateController(web_contents());
+
+  tabs::TabInterface* tab =
+      tabs::TabInterface::MaybeGetFromContents(web_contents());
+  page_actions::PageActionController* controller =
+      page_actions::PageActionController::From(tab);
+
+  actions::ActionId target_action_id = kActionAiMode;
+  controller->Show(target_action_id);
+  controller->SetAnimationStyle(
+      target_action_id,
+      page_actions::PageActionAnimationStyle::kSlideAndCrossfade);
+  controller->SetTrailingImage(
+      target_action_id,
+      ui::ImageModel::FromVectorIcon(vector_icons::kArrowForwardIcon));
+  controller->SetShowTrailingIcon(target_action_id, true);
+
+  auto states = control_->GetPageActionStates();
+  ASSERT_EQ(states.size(), 1u);
+  EXPECT_EQ(
+      states[0]->animation_style,
+      toolbar_ui_api::mojom::PageActionAnimationStyle::kSlideAndCrossfade);
+  EXPECT_TRUE(states[0]->show_trailing_icon);
+  EXPECT_TRUE(states[0]->trailing_icon.has_value());
 }
 
 TEST_F(WebUIPageActionControlTest, AccessibilityAnnouncement) {
@@ -428,6 +553,29 @@ TEST_F(WebUIPageActionControlTest, UpdateControllerToNullResetsState) {
   EXPECT_FALSE(control_->IsAnchoredMessageShowing(target_action_id));
 }
 
+// Only exercises the "state unchanged -> no notify" path: this harness has no
+// ColorProvider (the mock delegate's GetView() returns null), so GetState()
+// resolves no colors. Verifying that colors actually re-resolve on theme change
+// would require a real Widget.
+TEST_F(WebUIPageActionControlTest, OnThemeChangedOnlyNotifiesWhenStateChanges) {
+  control_->UpdateController(web_contents());
+
+  tabs::TabInterface* tab =
+      tabs::TabInterface::MaybeGetFromContents(web_contents());
+  page_actions::PageActionController* controller =
+      page_actions::PageActionController::From(tab);
+
+  controller->Show(kActionAiMode);
+  ASSERT_EQ(1u, control_->GetPageActionStates().size());
+  testing::Mock::VerifyAndClearExpectations(&webui_delegate_);
+
+  // Without a ColorProvider in this harness, re-resolving yields an identical
+  // state, so the WebUI must not be notified.
+  EXPECT_CALL(webui_delegate_, OnPageActionChanged(_)).Times(0);
+  control_->OnThemeChanged();
+  ASSERT_EQ(1u, control_->GetPageActionStates().size());
+}
+
 TEST_F(WebUIPageActionControlTest, GetPageActionViewInterfaceAndMethods) {
   control_->UpdateController(web_contents());
 
@@ -443,8 +591,6 @@ TEST_F(WebUIPageActionControlTest, GetPageActionViewInterfaceAndMethods) {
   page_actions::PageActionViewInterface* view_interface =
       control_->GetPageActionViewInterface(target_action_id);
   ASSERT_TRUE(view_interface);
-
-  EXPECT_DEATH(view_interface->GetIconLabelBubbleViewNotMigrated(), "");
 
   controller->OverrideTooltip(target_action_id, u"Test Tooltip");
   controller->OverrideAccessibleName(target_action_id, u"Test Accessible Name");
@@ -522,147 +668,6 @@ TEST_F(WebUIPageActionControlTest, GetBubbleAnchor) {
   location_bar_element.Hide();
 }
 
-TEST_F(WebUIPageActionControlTest, MouseClickSuppression) {
-  control_->UpdateController(web_contents());
-
-  tabs::TabInterface* tab =
-      tabs::TabInterface::MaybeGetFromContents(web_contents());
-  ASSERT_TRUE(tab);
-  page_actions::PageActionController* controller =
-      page_actions::PageActionController::From(tab);
-  ASSERT_TRUE(controller);
-
-  actions::ActionItem* ai_mode_action_item =
-      actions::ActionManager::Get().FindAction(kActionAiMode,
-                                               root_action_item_.get());
-  ASSERT_TRUE(ai_mode_action_item);
-  actions::ActionItem* translate_action_item =
-      actions::ActionManager::Get().FindAction(kActionShowTranslate,
-                                               root_action_item_.get());
-  ASSERT_TRUE(translate_action_item);
-
-  int ai_mode_invoked_count = 0;
-  ai_mode_action_item->SetInvokeActionCallback(
-      base::BindRepeating([](int* count, actions::ActionItem*,
-                             actions::ActionInvocationContext) { ++(*count); },
-                          &ai_mode_invoked_count));
-
-  int translate_invoked_count = 0;
-  translate_action_item->SetInvokeActionCallback(
-      base::BindRepeating([](int* count, actions::ActionItem*,
-                             actions::ActionInvocationContext) { ++(*count); },
-                          &translate_invoked_count));
-
-  controller->Show(kActionAiMode);
-  controller->Show(kActionShowTranslate);
-
-  control_->SetSuppressionThresholdForTesting(base::Seconds(1));
-
-  // 1. Initial click without bubble being shown is NOT suppressed.
-  control_->OnPageActionPointerDown(
-      toolbar_ui_api::mojom::PageActionId::kActionAiMode);
-  {
-    base::test::TestFuture<
-        base::expected<std::monostate, mojo_base::mojom::ErrorPtr>>
-        future;
-    control_->OnPageActionClick(
-        toolbar_ui_api::mojom::PageActionId::kActionAiMode,
-        PageActionTrigger::kMouse, future.GetCallback());
-    EXPECT_OK(future.Get());
-    EXPECT_EQ(1, ai_mode_invoked_count);
-  }
-
-  // 2. Simulate bubble showing and then closing.
-  ai_mode_action_item->SetIsShowingBubble(true);
-  ai_mode_action_item->SetIsShowingBubble(false);
-
-  // Pointer down occurs immediately within the suppression threshold.
-  control_->OnPageActionPointerDown(
-      toolbar_ui_api::mojom::PageActionId::kActionAiMode);
-
-  // 3. A non-pointer click (e.g. keyboard) should NOT be suppressed.
-  {
-    base::test::TestFuture<
-        base::expected<std::monostate, mojo_base::mojom::ErrorPtr>>
-        future;
-    control_->OnPageActionClick(
-        toolbar_ui_api::mojom::PageActionId::kActionAiMode,
-        PageActionTrigger::kKeyboard, future.GetCallback());
-    EXPECT_OK(future.Get());
-    EXPECT_EQ(2, ai_mode_invoked_count);
-  }
-
-  // 4. A mouse click immediately after bubble close + pointerdown IS
-  // suppressed.
-  ai_mode_action_item->SetIsShowingBubble(true);
-  ai_mode_action_item->SetIsShowingBubble(false);
-  control_->OnPageActionPointerDown(
-      toolbar_ui_api::mojom::PageActionId::kActionAiMode);
-  {
-    base::test::TestFuture<
-        base::expected<std::monostate, mojo_base::mojom::ErrorPtr>>
-        future;
-    control_->OnPageActionClick(
-        toolbar_ui_api::mojom::PageActionId::kActionAiMode,
-        PageActionTrigger::kMouse, future.GetCallback());
-    EXPECT_OK(future.Get());
-    // Action should NOT have been invoked.
-    EXPECT_EQ(2, ai_mode_invoked_count);
-  }
-
-  // 5. A gesture/touch click immediately after bubble close + pointerdown IS
-  // suppressed.
-  ai_mode_action_item->SetIsShowingBubble(true);
-  ai_mode_action_item->SetIsShowingBubble(false);
-  control_->OnPageActionPointerDown(
-      toolbar_ui_api::mojom::PageActionId::kActionAiMode);
-  {
-    base::test::TestFuture<
-        base::expected<std::monostate, mojo_base::mojom::ErrorPtr>>
-        future;
-    control_->OnPageActionClick(
-        toolbar_ui_api::mojom::PageActionId::kActionAiMode,
-        PageActionTrigger::kGesture, future.GetCallback());
-    EXPECT_OK(future.Get());
-    // Action should NOT have been invoked.
-    EXPECT_EQ(2, ai_mode_invoked_count);
-  }
-
-  // 6. Clicking a different page action chip is NOT suppressed.
-  ai_mode_action_item->SetIsShowingBubble(true);
-  ai_mode_action_item->SetIsShowingBubble(false);
-  control_->OnPageActionPointerDown(
-      toolbar_ui_api::mojom::PageActionId::kActionShowTranslate);
-  {
-    base::test::TestFuture<
-        base::expected<std::monostate, mojo_base::mojom::ErrorPtr>>
-        future;
-    control_->OnPageActionClick(
-        toolbar_ui_api::mojom::PageActionId::kActionShowTranslate,
-        PageActionTrigger::kMouse, future.GetCallback());
-    EXPECT_OK(future.Get());
-    EXPECT_EQ(1, translate_invoked_count);
-  }
-
-  // 7. Pointer down while bubble is still open suppresses the subsequent
-  // mouse click.
-  ai_mode_action_item->SetIsShowingBubble(true);
-  control_->OnPageActionPointerDown(
-      toolbar_ui_api::mojom::PageActionId::kActionAiMode);
-  ai_mode_action_item->SetIsShowingBubble(false);
-  {
-    base::test::TestFuture<
-        base::expected<std::monostate, mojo_base::mojom::ErrorPtr>>
-        future;
-    control_->OnPageActionClick(
-        toolbar_ui_api::mojom::PageActionId::kActionAiMode,
-        PageActionTrigger::kMouse, future.GetCallback());
-    EXPECT_OK(future.Get());
-    // Action should NOT have been invoked.
-    EXPECT_EQ(2, ai_mode_invoked_count);
-  }
-}
-
 TEST_F(WebUIPageActionControlTest, AnchoredMessageState) {
   control_->UpdateController(web_contents());
 
@@ -713,8 +718,59 @@ TEST_F(WebUIPageActionControlTest, AnchoredMessageState) {
   EXPECT_FALSE(control_->IsAnchoredMessageShowing(target_action_id));
 }
 
-TEST_F(WebUIPageActionControlTest, IconAnimationTokenUpdatesOnTabSwitch) {
-  scoped_feature_list_.InitAndEnableFeature(features::kToolbarGlowUp);
+TEST_F(WebUIPageActionControlTest,
+       ClickWhileAnchoredMessageActiveDowngradesToChipWithoutInvokingAction) {
+  control_->UpdateController(web_contents());
+
+  tabs::TabInterface* tab =
+      tabs::TabInterface::MaybeGetFromContents(web_contents());
+  ASSERT_TRUE(tab);
+  page_actions::PageActionController* controller =
+      page_actions::PageActionController::From(tab);
+  ASSERT_TRUE(controller);
+
+  actions::ActionItem* translate_action_item =
+      actions::ActionManager::Get().FindAction(kActionShowTranslate,
+                                               root_action_item_.get());
+  ASSERT_TRUE(translate_action_item);
+
+  int translate_invoked_count = 0;
+  translate_action_item->SetInvokeActionCallback(
+      base::BindRepeating([](int* count, actions::ActionItem*,
+                             actions::ActionInvocationContext) { ++(*count); },
+                          &translate_invoked_count));
+
+  controller->Show(kActionShowTranslate);
+  controller->ShowAnchoredMessage(kActionShowTranslate,
+                                  page_actions::AnchoredMessageConfig{});
+  EXPECT_EQ(controller->GetActiveAnchoredMessage(), kActionShowTranslate);
+
+  auto states = control_->GetPageActionStates();
+  ASSERT_EQ(1u, states.size());
+  EXPECT_FALSE(states[0]->should_show_chip);
+
+  // Clicking the page action while the anchored message is active should
+  // downgrade it to a suggestion chip without invoking the underlying action.
+  {
+    base::test::TestFuture<
+        base::expected<std::monostate, mojo_base::mojom::ErrorPtr>>
+        future;
+    control_->OnPageActionClick(
+        toolbar_ui_api::mojom::PageActionId::kActionShowTranslate,
+        PageActionTrigger::kMouse, future.GetCallback());
+    EXPECT_OK(future.Get());
+  }
+
+  EXPECT_EQ(controller->GetActiveAnchoredMessage(), std::nullopt);
+  EXPECT_FALSE(control_->IsAnchoredMessageShowing(kActionShowTranslate));
+  EXPECT_EQ(0, translate_invoked_count);
+
+  states = control_->GetPageActionStates();
+  ASSERT_EQ(1u, states.size());
+  EXPECT_TRUE(states[0]->should_show_chip);
+}
+
+TEST_F(WebUIPageActionControlTest, TabSwitchTokenUpdatesOnTabSwitch) {
   control_->UpdateController(web_contents());
 
   // Show an action so we can get states.
@@ -726,13 +782,13 @@ TEST_F(WebUIPageActionControlTest, IconAnimationTokenUpdatesOnTabSwitch) {
 
   auto states = control_->GetPageActionStates();
   ASSERT_EQ(1u, states.size());
-  const uint32_t initial_token = states[0]->icon_animation_token;
+  const uint32_t initial_token = states[0]->tab_switch_token;
 
   // Update controller with the same web contents. Token should not change.
   control_->UpdateController(web_contents());
   states = control_->GetPageActionStates();
   ASSERT_EQ(1u, states.size());
-  EXPECT_EQ(initial_token, states[0]->icon_animation_token);
+  EXPECT_EQ(initial_token, states[0]->tab_switch_token);
 
   // Set up a second tab.
   std::unique_ptr<content::WebContents> web_contents2 = CreateTestWebContents();
@@ -779,14 +835,14 @@ TEST_F(WebUIPageActionControlTest, IconAnimationTokenUpdatesOnTabSwitch) {
                     std::vector<toolbar_ui_api::mojom::PageActionStatePtr>
                         action_states) {
         ASSERT_FALSE(action_states.empty());
-        notified_token = action_states[0]->icon_animation_token;
+        notified_token = action_states[0]->tab_switch_token;
       });
   control_->UpdateController(web_contents2.get());
   EXPECT_NE(initial_token, notified_token);
   states = control_->GetPageActionStates();
   ASSERT_EQ(1u, states.size());
-  EXPECT_EQ(notified_token, states[0]->icon_animation_token);
-  const uint32_t second_token = states[0]->icon_animation_token;
+  EXPECT_EQ(notified_token, states[0]->tab_switch_token);
+  const uint32_t second_token = states[0]->tab_switch_token;
 
   // Switch back to first tab. Token should increment again and delegates should
   // be notified with the new token.
@@ -796,18 +852,17 @@ TEST_F(WebUIPageActionControlTest, IconAnimationTokenUpdatesOnTabSwitch) {
           [&third_token](std::vector<toolbar_ui_api::mojom::PageActionStatePtr>
                              action_states) {
             ASSERT_FALSE(action_states.empty());
-            third_token = action_states[0]->icon_animation_token;
+            third_token = action_states[0]->tab_switch_token;
           });
   control_->UpdateController(web_contents());
   EXPECT_NE(second_token, third_token);
   EXPECT_NE(initial_token, third_token);
   states = control_->GetPageActionStates();
   ASSERT_EQ(1u, states.size());
-  EXPECT_EQ(third_token, states[0]->icon_animation_token);
+  EXPECT_EQ(third_token, states[0]->tab_switch_token);
 }
 
-TEST_F(WebUIPageActionControlTest, IconAnimationTokenUpdatesOnNavigation) {
-  scoped_feature_list_.InitAndEnableFeature(features::kToolbarGlowUp);
+TEST_F(WebUIPageActionControlTest, TabSwitchTokenUpdatesOnNavigation) {
   control_->UpdateController(web_contents());
 
   // Show an action so we can get states.
@@ -819,7 +874,7 @@ TEST_F(WebUIPageActionControlTest, IconAnimationTokenUpdatesOnNavigation) {
 
   auto states = control_->GetPageActionStates();
   ASSERT_EQ(1u, states.size());
-  const uint32_t initial_token = states[0]->icon_animation_token;
+  const uint32_t initial_token = states[0]->tab_switch_token;
 
   // Navigate to a new page in the same tab.
   NavigateAndCommit(GURL("https://example.com/new_page"));
@@ -829,7 +884,7 @@ TEST_F(WebUIPageActionControlTest, IconAnimationTokenUpdatesOnNavigation) {
                     std::vector<toolbar_ui_api::mojom::PageActionStatePtr>
                         action_states) {
         ASSERT_FALSE(action_states.empty());
-        notified_token = action_states[0]->icon_animation_token;
+        notified_token = action_states[0]->tab_switch_token;
       });
   control_->UpdateController(web_contents());
   EXPECT_NE(initial_token, notified_token);
@@ -837,24 +892,55 @@ TEST_F(WebUIPageActionControlTest, IconAnimationTokenUpdatesOnNavigation) {
   states = control_->GetPageActionStates();
   ASSERT_EQ(1u, states.size());
   // Token should have incremented.
-  EXPECT_EQ(notified_token, states[0]->icon_animation_token);
-  EXPECT_NE(initial_token, states[0]->icon_animation_token);
+  EXPECT_EQ(notified_token, states[0]->tab_switch_token);
+  EXPECT_NE(initial_token, states[0]->tab_switch_token);
 }
 
-class WebUIPageActionControlDisabledGlowUpTest
-    : public WebUIPageActionControlTest {
- public:
-  WebUIPageActionControlDisabledGlowUpTest() {
-    scoped_feature_list_.InitWithFeatures(
-        {}, {features::kToolbarGlowUp, features::kDesktopGlowUp});
-  }
-};
-
-TEST_F(WebUIPageActionControlDisabledGlowUpTest,
-       NoNavigationUpdateWhenGlowUpDisabled) {
+TEST_F(WebUIPageActionControlTest,
+       TabSwitchTokenUpdatesWhenModelChangesBeforeUpdateController) {
+  NavigateAndCommit(GURL("https://example.test/initial"));
   control_->UpdateController(web_contents());
 
-  // Show an action so we can get states.
+  tabs::TabInterface* tab =
+      tabs::TabInterface::MaybeGetFromContents(web_contents());
+  page_actions::PageActionController* controller =
+      page_actions::PageActionController::From(tab);
+  controller->Show(kActionAiMode);
+  controller->Show(kActionShowTranslate);
+
+  auto states = control_->GetPageActionStates();
+  ASSERT_EQ(2u, states.size());
+  const uint32_t initial_token = states[0]->tab_switch_token;
+
+  // Commit a same-tab navigation, then mutate a page action model *before*
+  // UpdateController() is called (matching WebContentsObserver ordering).
+  NavigateAndCommit(GURL("https://example.test/new_page"));
+
+  uint32_t notified_token = 0;
+  EXPECT_CALL(webui_delegate_, OnPageActionChanged(_))
+      .WillOnce([&notified_token](
+                    std::vector<toolbar_ui_api::mojom::PageActionStatePtr>
+                        action_states) {
+        ASSERT_EQ(2u, action_states.size());
+        notified_token = action_states[0]->tab_switch_token;
+        EXPECT_EQ(notified_token, action_states[1]->tab_switch_token);
+      });
+  controller->OverrideImage(kActionAiMode,
+                            ui::ImageModel::FromVectorIcon(kZoomInIcon));
+  EXPECT_NE(initial_token, notified_token);
+
+  // Subsequent UpdateController() for the same committed URL should not emit a
+  // redundant notification because all visible delegates already pushed the
+  // updated token.
+  EXPECT_CALL(webui_delegate_, OnPageActionChanged(_)).Times(0);
+  control_->UpdateController(web_contents());
+}
+
+TEST_F(WebUIPageActionControlTest,
+       TabSwitchTokenUpdatesOnPendingNavigationVisibleUrlChange) {
+  NavigateAndCommit(GURL("https://example.test/initial"));
+  control_->UpdateController(web_contents());
+
   tabs::TabInterface* tab =
       tabs::TabInterface::MaybeGetFromContents(web_contents());
   page_actions::PageActionController* controller =
@@ -863,18 +949,57 @@ TEST_F(WebUIPageActionControlDisabledGlowUpTest,
 
   auto states = control_->GetPageActionStates();
   ASSERT_EQ(1u, states.size());
-  EXPECT_EQ(0u, states[0]->icon_animation_token);
+  const uint32_t initial_token = states[0]->tab_switch_token;
 
-  // When glow up is disabled, navigating in the same tab should NOT notify
-  // delegates or update the token.
-  EXPECT_CALL(webui_delegate_, OnPageActionChanged(_)).Times(0);
+  // Start a browser-initiated navigation without committing yet. GetVisibleURL
+  // updates immediately (which BookmarkTabHelper::DidStartNavigation reads),
+  // while GetLastCommittedURL remains at the initial URL.
+  auto navigation = content::NavigationSimulator::CreateBrowserInitiated(
+      GURL("https://example.test/pending"), web_contents());
+  navigation->Start();
+  ASSERT_EQ(GURL("https://example.test/pending"),
+            web_contents()->GetVisibleURL());
+  ASSERT_EQ(GURL("https://example.test/initial"),
+            web_contents()->GetLastCommittedURL());
 
-  NavigateAndCommit(GURL("https://example.com/new_page"));
+  uint32_t pending_token = 0;
+  EXPECT_CALL(webui_delegate_, OnPageActionChanged(_))
+      .WillOnce([&pending_token](
+                    std::vector<toolbar_ui_api::mojom::PageActionStatePtr>
+                        action_states) {
+        ASSERT_EQ(1u, action_states.size());
+        pending_token = action_states[0]->tab_switch_token;
+      });
+  controller->OverrideImage(kActionAiMode,
+                            ui::ImageModel::FromVectorIcon(kZoomInIcon));
+  EXPECT_NE(initial_token, pending_token);
+
+  // Committing the pending navigation updates GetLastCommittedURL() and must
+  // advance the token once more.
+  navigation->Commit();
+  uint32_t committed_token = 0;
+  EXPECT_CALL(webui_delegate_, OnPageActionChanged(_))
+      .WillOnce([&committed_token](
+                    std::vector<toolbar_ui_api::mojom::PageActionStatePtr>
+                        action_states) {
+        ASSERT_EQ(1u, action_states.size());
+        committed_token = action_states[0]->tab_switch_token;
+      });
   control_->UpdateController(web_contents());
+  EXPECT_NE(pending_token, committed_token);
 
-  states = control_->GetPageActionStates();
-  ASSERT_EQ(1u, states.size());
-  EXPECT_EQ(0u, states[0]->icon_animation_token);
+  // A subsequent in-page icon change (neither visible nor committed URL
+  // changed) must preserve the token so user interactions still animate.
+  uint32_t in_page_token = 0;
+  EXPECT_CALL(webui_delegate_, OnPageActionChanged(_))
+      .WillOnce([&in_page_token](
+                    std::vector<toolbar_ui_api::mojom::PageActionStatePtr>
+                        action_states) {
+        ASSERT_EQ(1u, action_states.size());
+        in_page_token = action_states[0]->tab_switch_token;
+      });
+  controller->ClearOverrideImage(kActionAiMode);
+  EXPECT_EQ(committed_token, in_page_token);
 }
 
 TEST_F(WebUIPageActionControlTest,
@@ -991,9 +1116,18 @@ TEST_F(WebUIPageActionControlTest,
   EXPECT_EQ(toolbar_ui_api::mojom::PageActionId::kActionShowTranslate,
             states[2]->page_action_id);
 
+  const page_actions::SuggestionChipConfig chip_config{
+      .priority = page_actions::PageActionPriorityCategory::
+          kSecurityTrustAndPermissions,
+  };
+  const page_actions::AnchoredMessageConfig anchored_message_config{
+      .priority = page_actions::PageActionPriorityCategory::
+          kSecurityTrustAndPermissions,
+  };
+
   // Promote kActionShowTranslate to a suggestion chip. Chips precede regular
   // icons.
-  controller->ShowSuggestionChip(kActionShowTranslate);
+  controller->ShowSuggestionChip(kActionShowTranslate, chip_config);
   states = control_->GetPageActionStates();
   ASSERT_EQ(3u, states.size());
   EXPECT_EQ(toolbar_ui_api::mojom::PageActionId::kActionShowTranslate,
@@ -1009,9 +1143,8 @@ TEST_F(WebUIPageActionControlTest,
 
   // Show an anchored message on kActionSidePanelShowLensOverlayResults.
   // Page actions with anchored messages are placed before chips and icons.
-  page_actions::AnchoredMessageConfig config{};
   controller->ShowAnchoredMessage(kActionSidePanelShowLensOverlayResults,
-                                  config);
+                                  anchored_message_config);
   states = control_->GetPageActionStates();
   ASSERT_EQ(3u, states.size());
   EXPECT_EQ(toolbar_ui_api::mojom::PageActionId::
@@ -1027,7 +1160,7 @@ TEST_F(WebUIPageActionControlTest,
   // Promote kActionAiMode to a chip as well. The anchored message remains
   // first, followed by chips in their initial order (AiMode before
   // ShowTranslate).
-  controller->ShowSuggestionChip(kActionAiMode);
+  controller->ShowSuggestionChip(kActionAiMode, chip_config);
   states = control_->GetPageActionStates();
   ASSERT_EQ(3u, states.size());
   EXPECT_EQ(toolbar_ui_api::mojom::PageActionId::
@@ -1058,7 +1191,8 @@ TEST_F(WebUIPageActionControlTest,
 
   // Show an anchored message on a chip action (kActionShowTranslate). It should
   // now be placed first, ahead of the other chip (kActionAiMode).
-  controller->ShowAnchoredMessage(kActionShowTranslate, config);
+  controller->ShowAnchoredMessage(kActionShowTranslate,
+                                  anchored_message_config);
   states = control_->GetPageActionStates();
   ASSERT_EQ(3u, states.size());
   EXPECT_EQ(toolbar_ui_api::mojom::PageActionId::kActionShowTranslate,
@@ -1090,7 +1224,7 @@ TEST_F(WebUIPageActionControlTest,
   EXPECT_FALSE(states[2]->should_show_chip);
 
   // Re-promoting kActionShowTranslate to a chip brings both chips to the front.
-  controller->ShowSuggestionChip(kActionShowTranslate);
+  controller->ShowSuggestionChip(kActionShowTranslate, chip_config);
   states = control_->GetPageActionStates();
   ASSERT_EQ(3u, states.size());
   EXPECT_EQ(toolbar_ui_api::mojom::PageActionId::kActionAiMode,

@@ -1,7 +1,7 @@
 """Offline behavior tests for the pinned Chromium branding operation.
 
 The C++ and BRANDING fixture contexts below are excerpts from the official
-155.0.8059.84 tag. The small GRD exercises real upstream patterns together with
+159.0.8154.113 tag. The small GRD exercises real upstream patterns together with
 adversarial examples that must remain untouched. Tests use independent expected
 outputs; the production manifest still requires the complete upstream files.
 """
@@ -113,12 +113,12 @@ BRANDED_PROFILE = """#if BUILDFLAG(GOOGLE_CHROME_FOR_TESTING_BRANDING)
 #endif
 """
 
-DESKTOP = """std::string GetDesktopName(base::Environment* env) {
+DESKTOP = """std::string GetDesktopName(base::Environment& env) {
   return "chromium-browser.desktop";
 #endif
 }
 """
-BRANDED_DESKTOP = """std::string GetDesktopName(base::Environment* env) {
+BRANDED_DESKTOP = """std::string GetDesktopName(base::Environment& env) {
   return "parallax.desktop";
 #endif
 }
@@ -184,7 +184,7 @@ FIXTURES = (
     ("chrome/app/theme/chromium/BRANDING", IDENTITY, BRANDED_IDENTITY, branding.brand_identity),
     ("chrome/app/chromium_strings.grd", MESSAGES, BRANDED_MESSAGES, branding.brand_messages),
     ("chrome/common/chrome_paths_linux.cc", PROFILE, BRANDED_PROFILE, branding.brand_linux_profile),
-    ("chrome/common/channel_info_posix.cc", DESKTOP, BRANDED_DESKTOP, branding.brand_linux_desktop),
+    ("base/version_info/nix/version_extra_utils.cc", DESKTOP, BRANDED_DESKTOP, branding.brand_linux_desktop),
     ("chrome/browser/shell_integration_linux.cc", ICON, BRANDED_ICON, branding.brand_linux_icon),
     ("ash/ash_strings.grd", ASH_SYSTEM_NAME, BRANDED_ASH_SYSTEM_NAME, branding.brand_ash_system_name),
 )
@@ -226,7 +226,7 @@ class BrandingTransformsTest(unittest.TestCase):
             branding.brand_messages('<grit><message name="IDS_PRODUCT_NAME">Chromium')
 
     def test_production_manifest_is_immutable_and_complete(self):
-        self.assertEqual(branding.UPSTREAM_VERSION, "155.0.8059.84")
+        self.assertEqual(branding.UPSTREAM_VERSION, "159.0.8154.113")
         self.assertEqual(len(branding.INPUTS), 7)
         self.assertIn("chrome/app/settings_chromium_strings.grdp",
                       {entry.path for entry in branding.INPUTS})
@@ -237,11 +237,8 @@ class BrandingTransformsTest(unittest.TestCase):
             for previous in entry.previous_sha256:
                 self.assertRegex(previous, r"^[0-9a-f]{64}$")
                 self.assertNotEqual(previous, entry.branded_sha256)
-        self.assertEqual(
-            {entry.path for entry in branding.INPUTS if entry.previous_sha256},
-            {"chrome/app/chromium_strings.grd", "chrome/app/settings_chromium_strings.grdp",
-             "ash/ash_strings.grd"},
-        )
+        # Earlier milestones have different upstream strings and must not be accepted.
+        self.assertFalse(any(entry.previous_sha256 for entry in branding.INPUTS))
 
 
 class BrandingOperationTest(unittest.TestCase):

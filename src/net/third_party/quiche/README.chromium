@@ -1,6 +1,6 @@
 Name: QUICHE
 URL: https://quiche.googlesource.com/quiche
-Revision: 0b2bc13f4fdad122a0ffc163b182a9b0f9cfdfbd
+Revision: ac027f3065b8dcdf268386040785a5dc759f79a9
 Version: git
 Update Mechanism: Manual
 License: BSD-3-Clause

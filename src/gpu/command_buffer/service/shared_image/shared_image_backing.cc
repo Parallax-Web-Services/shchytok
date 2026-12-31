@@ -49,8 +49,6 @@ const char* BackingTypeToString(SharedImageBackingType type) {
       return "GLTextureImageBacking";
     case SharedImageBackingType::kOzone:
       return "OzoneImageBacking";
-    case SharedImageBackingType::kRawDraw:
-      return "RawDrawImageBacking";
     case SharedImageBackingType::kSharedMemory:
       return "SharedMemoryImageBacking";
     case SharedImageBackingType::kVideo:
@@ -90,6 +88,7 @@ SharedImageBacking::SharedImageBacking(
       surface_origin_(si_info.surface_origin),
       alpha_type_(si_info.alpha_type),
       usage_(si_info.usage),
+      array_layers_(si_info.array_layers),
       debug_label_(si_info.debug_label),
       estimated_size_(estimated_size),
       buffer_usage_(std::move(buffer_usage)) {
@@ -265,12 +264,6 @@ std::unique_ptr<OverlayImageRepresentation> SharedImageBacking::ProduceOverlay(
 }
 
 std::unique_ptr<MemoryImageRepresentation> SharedImageBacking::ProduceMemory(
-    SharedImageManager* manager,
-    MemoryTypeTracker* tracker) {
-  return nullptr;
-}
-
-std::unique_ptr<RasterImageRepresentation> SharedImageBacking::ProduceRaster(
     SharedImageManager* manager,
     MemoryTypeTracker* tracker) {
   return nullptr;

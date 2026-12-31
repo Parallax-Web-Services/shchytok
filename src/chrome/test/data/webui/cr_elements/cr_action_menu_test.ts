@@ -197,6 +197,19 @@ suite('CrActionMenu', function() {
     return;
   });
 
+  test('pressing control+enter when no focus', function() {
+    menu.showAt(dots);
+    assertEquals(menu, document.activeElement);
+    const keydown = new KeyboardEvent(
+        'keydown', {key: 'Enter', ctrlKey: true, cancelable: true});
+    menu.dispatchEvent(keydown);
+    assertEquals(!isMac, keydown.defaultPrevented);
+    assertEquals(!isWindows, dialog.open);
+    if (!isWindows && !isMac) {
+      assertEquals(items[0], getDeepActiveElement());
+    }
+  });
+
   test('pressing enter when when item has focus', function() {
     menu.showAt(dots);
     down();
@@ -228,9 +241,22 @@ suite('CrActionMenu', function() {
   test('close on click away', function() {
     menu.showAt(dots);
     assertTrue(dialog.open);
-    menu.click();
+    dialog.click();
     assertFalse(dialog.open);
   });
+
+  test(
+      'does not close when click targets host from drag across items',
+      function() {
+        menu.showAt(dots);
+        assertTrue(dialog.open);
+
+        // When dragging across slotted items or selecting text, the browser
+        // fires the 'click' event on the common ancestor (<cr-action-menu>).
+        // This should not dismiss the menu.
+        menu.click();
+        assertTrue(dialog.open);
+      });
 
   test('close on resize', function() {
     menu.showAt(dots);
@@ -433,8 +459,8 @@ suite('CrActionMenu', function() {
       left: 0,
       top: 0,
     }));
-    assertEquals(`0px`, dialog.style.left);
-    assertEquals(`0px`, dialog.style.top);
+    assertEquals('0px', dialog.style.left);
+    assertEquals('0px', dialog.style.top);
     menu.close();
 
     // Being aligned to a point in the bottom right should anchor to the top
@@ -458,7 +484,7 @@ suite('CrActionMenu', function() {
       maxX: menuWidth * 2 - 10,
     });
     assertEquals(`${menuWidth - 10}px`, dialog.style.left);
-    assertEquals(`0px`, dialog.style.top);
+    assertEquals('0px', dialog.style.top);
     menu.close();
 
     // Alignment is reversed in RTL.
@@ -768,16 +794,17 @@ suite('CrActionMenu', function() {
     let menu: CrActionMenuElement;
     let dots: HTMLElement;
 
-    setup(function() {
+    setup(async function() {
       document.body.innerHTML = getTrustedStaticHtml`
         <button id="dots">...</button>
-        <cr-action-menu use-unbounded>
+        <cr-action-menu>
           <button class="dropdown-item">Item 1</button>
           <button class="dropdown-item">Item 2</button>
         </cr-action-menu>
       `;
       menu = document.querySelector('cr-action-menu')!;
       dots = document.querySelector('#dots')!;
+      await menu.setUnbounded();
     });
 
     test(
@@ -796,20 +823,77 @@ suite('CrActionMenu', function() {
           assertEquals('-30px', menu.getDialog().style.left);
         });
 
-    test('opens without throwing when useUnbounded is true', function() {
+    test('opens without throwing in unbounded mode', function() {
       menu.showAt(dots, {
         anchorAlignmentX: AnchorAlignment.AFTER_START,
         anchorAlignmentY: AnchorAlignment.AFTER_END,
       });
 
       assertTrue(menu.getDialog().open);
-      assertTrue(menu.useUnbounded);
+      assertTrue(menu.getDialog().hasAttribute('unbounded'));
       menu.close();
     });
 
     test(
-        'activates and deactivates unbounded dialog when useUnbounded is true',
-        () => {
+        'fires unbounded-shown event on successful unbounded presentation',
+        async () => {
+          const shownPromise = eventToPromise('unbounded-shown', menu);
+          menu.showAt(dots);
+          await shownPromise;
+          assertTrue(menu.open);
+          assertTrue(menu.getDialog().matches(':unbounded'));
+          menu.close();
+        });
+
+    test(
+        'fires unbounded-show-error when showUnboundedElement rejects with non-AbortError',
+        async () => {
+          const dialog = menu.getDialog() as UnboundedDialogElement;
+          const originalShow = dialog.showUnboundedElement;
+          dialog.showUnboundedElement = () =>
+              Promise.reject(new Error('Presentation failed'));
+
+          const errorPromise = eventToPromise('unbounded-show-error', menu);
+          const originalConsoleError = console.error;
+          console.error = () => {};
+          try {
+            menu.showAt(dots);
+            await errorPromise;
+          } finally {
+            console.error = originalConsoleError;
+          }
+
+          dialog.showUnboundedElement = originalShow;
+          menu.close();
+        });
+
+    test(
+        'does not fire unbounded-shown or unbounded-show-error on AbortError',
+        async () => {
+          const dialog = menu.getDialog() as UnboundedDialogElement;
+          const originalShow = dialog.showUnboundedElement;
+          dialog.showUnboundedElement = () =>
+              Promise.reject(new DOMException('Dismissed', 'AbortError'));
+
+          let eventFired = false;
+          const onEvent = () => {
+            eventFired = true;
+          };
+          menu.addEventListener('unbounded-shown', onEvent);
+          menu.addEventListener('unbounded-show-error', onEvent);
+
+          menu.showAt(dots);
+          await microtasksFinished();
+          assertFalse(eventFired);
+
+          menu.removeEventListener('unbounded-shown', onEvent);
+          menu.removeEventListener('unbounded-show-error', onEvent);
+          dialog.showUnboundedElement = originalShow;
+          menu.close();
+        });
+
+    test(
+        'activates and deactivates unbounded dialog in unbounded mode', () => {
           let showEventFired = false;
           let hideEventFired = false;
           const dialog = menu.getDialog();
@@ -825,16 +909,29 @@ suite('CrActionMenu', function() {
           menu.showAt(dots);
           assertTrue(menu.open);
           assertTrue(dialog.matches(':unbounded'));
+          assertTrue(dialog.hasAttribute('unbounded'));
           assertTrue(showEventFired);
 
           menu.close();
           assertFalse(menu.open);
           assertFalse(dialog.matches(':unbounded'));
+          assertTrue(dialog.hasAttribute('unbounded'));
           assertTrue(hideEventFired);
         });
 
     test(
-        'logs warning and resets useUnbounded to false if API is unsupported',
+        'setUnbounded returns true and enables unbounded mode when supported',
+        async () => {
+          const newMenu = document.createElement('cr-action-menu');
+          document.body.appendChild(newMenu);
+          const success = await newMenu.setUnbounded();
+          assertTrue(success);
+          assertTrue(newMenu.getDialog().hasAttribute('unbounded'));
+          newMenu.remove();
+        });
+
+    test(
+        'setUnbounded returns false and logs warning if API is unsupported',
         async () => {
           const original =
               (HTMLElement.prototype as unknown as
@@ -852,10 +949,10 @@ suite('CrActionMenu', function() {
           try {
             const newMenu = document.createElement('cr-action-menu');
             document.body.appendChild(newMenu);
-            newMenu.useUnbounded = true;
-            await microtasksFinished();
+            const success = await newMenu.setUnbounded();
 
-            assertFalse(newMenu.useUnbounded);
+            assertFalse(success);
+            assertFalse(newMenu.getDialog().hasAttribute('unbounded'));
             assertEquals(1, warnCalls.length);
             assertTrue(warnCalls[0]!.includes('not supported'));
             newMenu.remove();
@@ -940,8 +1037,8 @@ suite('CrActionMenu', function() {
     });
 
     test(
-        'preserves requested anchor alignment without clamping when ' +
-            'useUnbounded is true',
+        'preserves requested anchor alignment without clamping in ' +
+            'unbounded mode',
         () => {
           menu.showAtPosition({
             top: 200,
@@ -1019,8 +1116,7 @@ suite('CrActionMenu', function() {
         });
 
     test(
-        'focuses items on mouseover with preventScroll when ' +
-            'useUnbounded is true',
+        'focuses items on mouseover with preventScroll in unbounded mode',
         () => {
           menu.showAt(dots);
           const firstItem = menu.querySelector<HTMLElement>('.dropdown-item')!;
@@ -1038,8 +1134,8 @@ suite('CrActionMenu', function() {
         });
 
     test(
-        'focuses items on arrow key navigation with preventScroll when ' +
-            'useUnbounded is true',
+        'focuses items on arrow key navigation with preventScroll in ' +
+            'unbounded mode',
         () => {
           menu.showAt(dots);
           const firstItem = menu.querySelector<HTMLElement>('.dropdown-item')!;
@@ -1055,7 +1151,7 @@ suite('CrActionMenu', function() {
           menu.close();
         });
 
-    test('focuses wrapper with preventScroll when useUnbounded is true', () => {
+    test('focuses wrapper with preventScroll in unbounded mode', () => {
       let preventScrollValue: boolean|undefined;
       const originalFocus = menu.$.wrapper.focus.bind(menu.$.wrapper);
       menu.$.wrapper.focus = (options?: FocusOptions) => {
@@ -1068,23 +1164,28 @@ suite('CrActionMenu', function() {
       menu.close();
     });
 
-    test(
-        'does not set preventScroll on focus when useUnbounded is false',
-        () => {
-          menu.useUnbounded = false;
-          menu.showAt(dots);
-          const firstItem = menu.querySelector<HTMLElement>('.dropdown-item')!;
-          let preventScrollValue: boolean|undefined;
-          const originalFocus = firstItem.focus.bind(firstItem);
-          firstItem.focus = (options?: FocusOptions) => {
-            preventScrollValue = options?.preventScroll;
-            originalFocus(options);
-          };
+    test('does not set preventScroll on focus in bounded mode', () => {
+      // A menu that never had setUnbounded() called on it stays bounded.
+      const boundedMenu = document.createElement('cr-action-menu');
+      const item = document.createElement('button');
+      item.classList.add('dropdown-item');
+      boundedMenu.appendChild(item);
+      document.body.appendChild(boundedMenu);
+      assertFalse(boundedMenu.getDialog().hasAttribute('unbounded'));
 
-          firstItem.dispatchEvent(
-              new MouseEvent('mouseover', {bubbles: true, composed: true}));
-          assertEquals(false, preventScrollValue);
-          menu.close();
-        });
+      boundedMenu.showAt(dots);
+      let preventScrollValue: boolean|undefined;
+      const originalFocus = item.focus.bind(item);
+      item.focus = (options?: FocusOptions) => {
+        preventScrollValue = options?.preventScroll;
+        originalFocus(options);
+      };
+
+      item.dispatchEvent(
+          new MouseEvent('mouseover', {bubbles: true, composed: true}));
+      assertEquals(false, preventScrollValue);
+      boundedMenu.close();
+      boundedMenu.remove();
+    });
   });
 });

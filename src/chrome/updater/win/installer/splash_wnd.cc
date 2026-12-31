@@ -50,7 +50,7 @@ LRESULT SplashWnd::OnCreate(UINT, WPARAM, LPARAM) {
   }
 
   // Center window based on the DPI.
-  const UINT dpi = ::GetDpiForWindow(hwnd());
+  const UINT dpi = GetWindowDpi(hwnd());
   const int width = GetScaledValue(logo_size_.cx, dpi);
   const int height = GetScaledValue(logo_size_.cy, dpi);
   ::SetWindowPos(hwnd(), HWND_TOPMOST,
@@ -101,12 +101,7 @@ LRESULT SplashWnd::OnPaint(UINT, WPARAM, LPARAM) {
 }
 
 LRESULT SplashWnd::OnDpiChanged(UINT, WPARAM wparam, LPARAM lparam) {
-  // Resize the window.
-  const RECT* new_window_rect = reinterpret_cast<RECT*>(lparam);
-  ::SetWindowPos(hwnd(), nullptr, new_window_rect->left, new_window_rect->top,
-                 new_window_rect->right - new_window_rect->left,
-                 new_window_rect->bottom - new_window_rect->top,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
+  ApplySuggestedWindowRect(hwnd(), lparam);
 
   UpdateIcons(LOWORD(wparam));
 

@@ -38,6 +38,7 @@
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/system/data_pipe.h"
 #include "net/base/url_util.h"
+#include "net/http/http_request_headers.h"
 #include "net/http/http_status_code.h"
 #include "net/http/http_util.h"
 #include "net/url_request/redirect_info.h"
@@ -75,7 +76,7 @@ int g_http_port_for_testing = 0;
 // port changed. For tests, the HTTPS port used can be overridden with
 // HttpsUpgradesInterceptor::SetHttpsPortForTesting().
 GURL UpgradeUrlToHttps(const GURL& url) {
-  DCHECK(!url.SchemeIsCryptographic());
+  CHECK(!url.SchemeIsCryptographic(), base::NotFatalUntil::M163);
 
   // Replace scheme with HTTPS.
   GURL::Replacements upgrade_url;
@@ -90,7 +91,7 @@ GURL UpgradeUrlToHttps(const GURL& url) {
   if (https_port_for_testing) {
     // Only reached in testing, where the original URL will always have a
     // non-default port.
-    DCHECK(!url.GetPort().empty());
+    CHECK(!url.GetPort().empty(), base::NotFatalUntil::M163);
     upgrade_url.SetPortStr(port_str);
   }
 
@@ -176,6 +177,15 @@ bool IsHttpsFirstModeExemptedError(int error) {
          error == net::ERR_ADDRESS_UNREACHABLE;
 }
 
+// HttpsOnlyModeTabHelper tracks a single navigation per tab and
+// HttpsUpgradesNavigationThrottle only runs for primary main frame navigations;
+// only those may read or write the tab helper's state.
+bool IsPrimaryMainFrameNavigation(content::WebContents* web_contents,
+                                  content::FrameTreeNodeId frame_tree_node_id) {
+  return web_contents->GetPrimaryMainFrame()->GetFrameTreeNodeId() ==
+         frame_tree_node_id;
+}
+
 }  // namespace
 
 using RequestHandler = HttpsUpgradesInterceptor::RequestHandler;
@@ -213,33 +223,79 @@ HttpsUpgradesInterceptor::HttpsUpgradesInterceptor(
 
 HttpsUpgradesInterceptor::~HttpsUpgradesInterceptor() = default;
 
-bool ShouldExcludeNavigationFromUpgrades(
+namespace {
+
+// Whether a navigation is excluded from HTTPS upgrades, and if so whether its
+// host should also be added to the persistent HTTP allowlist.
+enum class UpgradeExclusion {
+  // Not excluded; the navigation may be upgraded.
+  kNone,
+  // Exempt, and allowlist the host in the HTTP allowlist: the exclusion
+  // follows from a user action naming this host. Also covers the first
+  // main-frame load of a captive portal popup opened through Navigate(),
+  // because LoadURLParamsFromNavigateParams() sets force_no_https_upgrade
+  // whenever captive_portal_window_type is not kNone.
+  kExemptAndAllowlist,
+  // Exempt with no persistent state, for hosts chosen by the portal rather
+  // than named by the user: the renderer-initiated hops, redirects and
+  // subframe loads inside a sign-in window. Such a window is not always on a
+  // throwaway profile --
+  // ChromeSecurityBlockingPageFactory opens one on the user's regular profile
+  // when secure DNS is on -- so an entry written here could outlive the
+  // sign-in flow.
+  kExemptWithoutAllowlist,
+};
+
+UpgradeExclusion GetNavigationUpgradeExclusion(
     content::NavigationUIData* navigation_ui_data,
     content::WebContents* contents) {
-  // If the URL was typed with an explicit http:// URL or is captive portal
-  // login URL, it is opted-out from upgrades.
-  ChromeNavigationUIData* chrome_navigation_ui_data =
-      static_cast<ChromeNavigationUIData*>(navigation_ui_data);
-  if (!chrome_navigation_ui_data) {
-    return false;
-  }
-  if (!chrome_navigation_ui_data->force_no_https_upgrade()) {
-    return false;
-  }
-  NavigationRequestSecurityLevel level =
-      NavigationRequestSecurityLevel::kExplicitHttpScheme;
 #if BUILDFLAG(ENABLE_CAPTIVE_PORTAL_DETECTION)
+  // Null unless something attached one: TabHelpers::AttachTabHelpers() covers
+  // every tab, but a WebContents not hosted in a tab (a WebDialog) does not.
   captive_portal::CaptivePortalTabHelper* captive_portal_tab_helper =
       captive_portal::CaptivePortalTabHelper::FromWebContents(contents);
-  if (captive_portal_tab_helper->is_captive_portal_tab() ||
-      captive_portal_tab_helper->is_captive_portal_window()) {
-    level = NavigationRequestSecurityLevel::kCaptivePortalLogin;
-  }
 #endif
 
-  RecordNavigationRequestSecurityLevel(level);
-  return true;
+  // Marked as not-to-be-upgraded when the navigation started: the user typed
+  // an explicit http:// URL, or the surface opted its initial load out.
+  ChromeNavigationUIData* chrome_navigation_ui_data =
+      static_cast<ChromeNavigationUIData*>(navigation_ui_data);
+  if (chrome_navigation_ui_data &&
+      chrome_navigation_ui_data->force_no_https_upgrade()) {
+    NavigationRequestSecurityLevel level =
+        NavigationRequestSecurityLevel::kExplicitHttpScheme;
+#if BUILDFLAG(ENABLE_CAPTIVE_PORTAL_DETECTION)
+    if (captive_portal_tab_helper &&
+        (captive_portal_tab_helper->is_captive_portal_tab() ||
+         captive_portal_tab_helper->is_captive_portal_window())) {
+      level = NavigationRequestSecurityLevel::kCaptivePortalLogin;
+    }
+#endif
+    RecordNavigationRequestSecurityLevel(level);
+    return UpgradeExclusion::kExemptAndAllowlist;
+  }
+
+#if BUILDFLAG(ENABLE_CAPTIVE_PORTAL_DETECTION)
+  // A sign-in window is exempt however the navigation was started. Portals
+  // routinely serve a page that immediately redirects onward, and those
+  // renderer-initiated navigations carry no ChromeNavigationUIData, so keying
+  // off the navigation alone would only cover the first hop.
+  //
+  // Deliberately not is_captive_portal_tab(): a login *tab* has an omnibox and
+  // can show the usual HTTPS-First Mode UI. Gating on the window type also
+  // matches the existing captive portal secure DNS suppression.
+  if (captive_portal_tab_helper &&
+      captive_portal_tab_helper->is_captive_portal_window()) {
+    RecordNavigationRequestSecurityLevel(
+        NavigationRequestSecurityLevel::kCaptivePortalLogin);
+    return UpgradeExclusion::kExemptWithoutAllowlist;
+  }
+#endif  // BUILDFLAG(ENABLE_CAPTIVE_PORTAL_DETECTION)
+
+  return UpgradeExclusion::kNone;
 }
+
+}  // namespace
 
 void HttpsUpgradesInterceptor::MaybeCreateLoader(
     const network::ResourceRequest& tentative_resource_request,
@@ -362,18 +418,21 @@ void HttpsUpgradesInterceptor::MaybeCreateLoader(
   // allowlist those http:// connections instead.
   // TODO(crbug.com/363205521): Consider whether we want to allowlist captive
   // portal hostnames.
-  if (!IsStrictInterstitialEnabled(*interstitial_state_) &&
-      ShouldExcludeNavigationFromUpgrades(navigation_ui_data_, web_contents)) {
-    // Only allowlist the initial host of the navigation. Server-side redirect
-    // targets are not chosen by the user and shouldn't be persistently
-    // allowlisted.
-    if (state &&
-        tentative_resource_request.navigation_redirect_chain.size() <= 1) {
-      state->AllowHttpForHost(tentative_resource_request.url.GetHost(),
-                              storage_partition);
+  if (!IsStrictInterstitialEnabled(*interstitial_state_)) {
+    const UpgradeExclusion exclusion =
+        GetNavigationUpgradeExclusion(navigation_ui_data_, web_contents);
+    if (exclusion != UpgradeExclusion::kNone) {
+      // Only allowlist the initial host of the navigation. Server-side
+      // redirect targets are not chosen by the user and shouldn't be
+      // persistently allowlisted.
+      if (exclusion == UpgradeExclusion::kExemptAndAllowlist && state &&
+          tentative_resource_request.navigation_redirect_chain.size() <= 1) {
+        state->AllowHttpForHost(tentative_resource_request.url.GetHost(),
+                                storage_partition);
+      }
+      std::move(callback).Run({});
+      return;
     }
-    std::move(callback).Run({});
-    return;
   }
 
   // Check whether this host would be upgraded to HTTPS by HSTS. This requires a
@@ -425,6 +484,8 @@ void HttpsUpgradesInterceptor::MaybeCreateLoaderOnHstsQueryCompleted(
     std::move(callback).Run({});
     return;
   }
+  const bool is_primary_main_frame =
+      IsPrimaryMainFrameNavigation(web_contents, frame_tree_node_id_);
   Profile* profile =
       Profile::FromBrowserContext(web_contents->GetBrowserContext());
   HttpsOnlyModeTabHelper* tab_helper =
@@ -441,7 +502,8 @@ void HttpsUpgradesInterceptor::MaybeCreateLoaderOnHstsQueryCompleted(
   }
 
   // Only serve upgrade redirects for main frame, GET requests.
-  if (!is_outermost_main_frame || method != "GET") {
+  if (!is_outermost_main_frame ||
+      method != net::HttpRequestHeaders::kGetMethod) {
     RecordNavigationRequestSecurityLevel(
         NavigationRequestSecurityLevel::kInsecure);
     std::move(callback).Run({});
@@ -563,7 +625,8 @@ void HttpsUpgradesInterceptor::MaybeCreateLoaderOnHstsQueryCompleted(
   // "extra" interstitial entry to be added to the history list and lose other
   // entries.
   auto* entry = web_contents->GetController().GetPendingEntry();
-  if (entry && entry->GetTransitionType() & ui::PAGE_TRANSITION_FORWARD_BACK &&
+  if (is_primary_main_frame && entry &&
+      entry->GetTransitionType() & ui::PAGE_TRANSITION_FORWARD_BACK &&
       tab_helper->has_failed_upgrade(url)) {
     RecordNavigationRequestSecurityLevel(
         NavigationRequestSecurityLevel::kInsecure);
@@ -603,6 +666,15 @@ void HttpsUpgradesInterceptor::MaybeCreateLoaderOnHstsQueryCompleted(
       !MustDisableSiteEngagementHeuristic(profile)) {
     RecordNavigationRequestSecurityLevel(
         NavigationRequestSecurityLevel::kHttpsEnforcedOnHostname);
+  }
+
+  if (!is_primary_main_frame) {
+    // Still upgrade non-primary outermost main frames (e.g. prerenders) so
+    // they can't bypass upgrades, but don't touch tab-wide upgrade state.
+    RecordNavigationRequestSecurityLevel(
+        NavigationRequestSecurityLevel::kUpgraded);
+    std::move(callback).Run(CreateRedirectHandler(UpgradeUrlToHttps(url)));
+    return;
   }
 
   // If the request URL is in the set of URLs that HttpsUpgradesInterceptor has
@@ -718,6 +790,13 @@ bool HttpsUpgradesInterceptor::MaybeCreateLoaderForResponse(
     return false;
   }
 
+  // Only GET navigations are upgraded and redirects never turn a GET into
+  // another method, so a non-GET request cannot be a failed upgrade. Never
+  // replay a request body to the fallback URL.
+  if (request.method != net::HttpRequestHeaders::kGetMethod) {
+    return false;
+  }
+
   auto* web_contents =
       content::WebContents::FromFrameTreeNodeId(frame_tree_node_id_);
   if (!web_contents) {
@@ -727,7 +806,8 @@ bool HttpsUpgradesInterceptor::MaybeCreateLoaderForResponse(
   }
 
   auto* tab_helper = HttpsOnlyModeTabHelper::FromWebContents(web_contents);
-  if (!tab_helper || !tab_helper->is_navigation_upgraded()) {
+  if (!IsPrimaryMainFrameNavigation(web_contents, frame_tree_node_id_) ||
+      !tab_helper || !tab_helper->is_navigation_upgraded()) {
     return false;
   }
 

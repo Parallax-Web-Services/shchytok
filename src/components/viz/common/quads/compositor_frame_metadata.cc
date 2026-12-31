@@ -31,12 +31,12 @@ void CompositorFrameMetadata::AsValueInto(
   cc::MathUtil::AddToTracedValue("root_scroll_offset", root_scroll_offset,
                                  value);
   value->SetDouble("page_scale_factor", page_scale_factor);
+  value->SetDouble("surface_backing_size_scale_factor",
+                   surface_backing_size_scale_factor);
   cc::MathUtil::AddToTracedValue("scrollable_viewport_size",
                                  scrollable_viewport_size, value);
   cc::MathUtil::AddToTracedValue("visible_viewport_size", visible_viewport_size,
                                  value);
-  value->SetInteger("content_color_usage",
-                    static_cast<int>(content_color_usage));
   value->SetBoolean("may_contain_video", may_contain_video);
   value->SetBoolean("may_throttle_if_undrawn_frames",
                     may_throttle_if_undrawn_frames);
@@ -140,9 +140,10 @@ CompositorFrameMetadata::CompositorFrameMetadata(
     : device_scale_factor(other.device_scale_factor),
       root_scroll_offset(other.root_scroll_offset),
       page_scale_factor(other.page_scale_factor),
+      surface_backing_size_scale_factor(
+          other.surface_backing_size_scale_factor),
       scrollable_viewport_size(other.scrollable_viewport_size),
       visible_viewport_size(other.visible_viewport_size),
-      content_color_usage(other.content_color_usage),
       may_contain_video(other.may_contain_video),
       is_handling_interaction(other.is_handling_interaction),
       is_handling_animation(other.is_handling_animation),
@@ -161,6 +162,7 @@ CompositorFrameMetadata::CompositorFrameMetadata(
       display_transform_hint(other.display_transform_hint),
       is_mobile_optimized(other.is_mobile_optimized),
       transition_directives(other.transition_directives),
+      capture_bounds(other.capture_bounds),
       has_shared_element_resources(other.has_shared_element_resources),
       screenshot_destination(other.screenshot_destination),
       is_software(other.is_software),

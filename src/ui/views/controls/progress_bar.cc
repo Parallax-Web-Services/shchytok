@@ -43,18 +43,7 @@ void AddPossiblyRoundRectToPath(
     path->addRect(gfx::RectToSkRect(rectangle));
     return;
   }
-  SkVector radii[4] = {{preferred_corner_radii.upper_left(),
-                        preferred_corner_radii.upper_left()},
-                       {preferred_corner_radii.upper_right(),
-                        preferred_corner_radii.upper_right()},
-                       {preferred_corner_radii.lower_right(),
-                        preferred_corner_radii.lower_right()},
-                       {preferred_corner_radii.lower_left(),
-                        preferred_corner_radii.lower_left()}};
-
-  SkRRect rr;
-  rr.setRectRadii(gfx::RectToSkRect(rectangle), radii);
-  path->addRRect(rr);
+  path->addRRect(gfx::RoundedRectToSkRRect(rectangle, preferred_corner_radii));
 }
 
 int RoundToPercent(double fractional_value) {
@@ -227,13 +216,15 @@ void ProgressBar::SetPreferredCornerRadii(
 }
 
 void ProgressBar::AnimationProgressed(const gfx::Animation* animation) {
-  DCHECK_EQ(animation, indeterminate_bar_animation_.get());
-  DCHECK(IsIndeterminate());
+  CHECK_EQ(animation, indeterminate_bar_animation_.get(),
+           base::NotFatalUntil::M163);
+  CHECK(IsIndeterminate(), base::NotFatalUntil::M163);
   SchedulePaint();
 }
 
 void ProgressBar::AnimationEnded(const gfx::Animation* animation) {
-  DCHECK_EQ(animation, indeterminate_bar_animation_.get());
+  CHECK_EQ(animation, indeterminate_bar_animation_.get(),
+           base::NotFatalUntil::M163);
   // Restarts animation.
   if (IsIndeterminate()) {
     indeterminate_bar_animation_->Start();

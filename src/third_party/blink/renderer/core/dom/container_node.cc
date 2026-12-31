@@ -23,6 +23,9 @@
 
 #include "third_party/blink/renderer/core/dom/container_node.h"
 
+#include <algorithm>
+
+#include "base/compiler_specific.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_get_html_options.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_union_sethtmlunsafeoptions_trustedhtmlparseroptions.h"
 #include "third_party/blink/renderer/core/accessibility/ax_object_cache.h"
@@ -66,6 +69,7 @@
 #include "third_party/blink/renderer/core/html/html_dialog_element.h"
 #include "third_party/blink/renderer/core/html/html_document.h"
 #include "third_party/blink/renderer/core/html/html_frame_owner_element.h"
+#include "third_party/blink/renderer/core/html/html_html_element.h"
 #include "third_party/blink/renderer/core/html/html_stream.h"
 #include "third_party/blink/renderer/core/html/html_tag_collection.h"
 #include "third_party/blink/renderer/core/html/html_template_element.h"
@@ -141,22 +145,53 @@ class DOMTreeMutationDetector {
   const uint64_t original_parent_document_version_;
 };
 
+// Out-of-line so the virtual call does not bloat or increase register pressure
+// in hot callers like EnsurePreInsertionValidity().
+NOINLINE void CheckNotPseudoElementSlow(const Node& node) {
+  CHECK(!node.IsPseudoElement());
+}
+
+ALWAYS_INLINE void CheckNotPseudoElement(const Node& node) {
+  // PseudoElement inherits directly from Element without setting HTML, SVG,
+  // or MathML namespace flags, so non-elements and styled elements cannot be
+  // pseudo-elements.
+  if (node.IsElementNode() && !node.IsStyledElement()) [[unlikely]] {
+    CheckNotPseudoElementSlow(node);
+  }
+}
+
+// Returns true if `child` (whose parentNode() is already known to be non-null)
+// is actually linked in its parent's child list. Every node in a
+// ContainerNode's child list has a non-null PreviousSiblingCircular()
+// (firstChild()->previous_ points to lastChild()), whereas PseudoElements set
+// parentNode() to their originating element without being in the child list.
+ALWAYS_INLINE bool IsInParentChildList(const Node& child) {
+  DCHECK(child.parentNode());
+  return child.PreviousSiblingCircular() != nullptr;
+}
+
 inline bool CheckReferenceChildParent(const Node& parent,
                                       const Node* next,
                                       const Node* old_child,
                                       ExceptionState& exception_state) {
-  if (next && next->parentNode() != &parent) {
-    exception_state.ThrowDOMException(DOMExceptionCode::kNotFoundError,
-                                      "The node before which the new node is "
-                                      "to be inserted is not a child of this "
-                                      "node.");
-    return false;
+  if (next) {
+    if (next->parentNode() != &parent) {
+      exception_state.ThrowDOMException(DOMExceptionCode::kNotFoundError,
+                                        "The node before which the new node is "
+                                        "to be inserted is not a child of this "
+                                        "node.");
+      return false;
+    }
+    CHECK(IsInParentChildList(*next));
   }
-  if (old_child && old_child->parentNode() != &parent) {
-    exception_state.ThrowDOMException(
-        DOMExceptionCode::kNotFoundError,
-        "The node to be replaced is not a child of this node.");
-    return false;
+  if (old_child) {
+    if (old_child->parentNode() != &parent) {
+      exception_state.ThrowDOMException(
+          DOMExceptionCode::kNotFoundError,
+          "The node to be replaced is not a child of this node.");
+      return false;
+    }
+    CHECK(IsInParentChildList(*old_child));
   }
   return true;
 }
@@ -184,7 +219,7 @@ static inline bool CollectChildrenAndRemoveFromOldParent(
 }
 
 void ContainerNode::ParserTakeAllChildrenFrom(ContainerNode& old_parent) {
-  HeapVector<Member<Node>> children;
+  NodeVector children;
   for (Node* child = old_parent.firstChild(); child;
        child = child->nextSibling()) {
     children.push_back(child);
@@ -258,8 +293,10 @@ bool ContainerNode::EnsurePreInsertionValidity(
   CHECK_NE(!new_child, !new_children);
 
   // Use common case fast path if possible.
-  if (new_child && (new_child->IsElementNode() || new_child->IsTextNode()) &&
-      IsElementNode()) {
+  // IsStyledElement() also excludes PseudoElements, which fall through to the
+  // CHECKs below.
+  if (new_child && (new_child->IsStyledElement() || new_child->IsTextNode()) &&
+      IsStyledElement()) {
     DCHECK(ChildTypeAllowed(new_child->getNodeType()));
     // 2. If node is a host-including inclusive ancestor of parent, throw a
     // HierarchyRequestError.
@@ -273,11 +310,12 @@ bool ContainerNode::EnsurePreInsertionValidity(
 
   // This should never happen, but also protect release builds from tree
   // corruption.
+  CheckNotPseudoElement(*this);
   if (new_child) {
-    CHECK(!new_child->IsPseudoElement());
+    CheckNotPseudoElement(*new_child);
   } else {
     for (const Node* child : *new_children) {
-      CHECK(!child->IsPseudoElement());
+      CheckNotPseudoElement(*child);
     }
   }
 
@@ -432,6 +470,13 @@ void ContainerNode::DidInsertNodeVector(
   Node* unchanged_previous =
       targets.size() > 0 ? targets[0]->previousSibling() : nullptr;
   for (const auto& target_node : targets) {
+    // ChildrenChanged() for an earlier target can run script (e.g. when `this`
+    // is a <script> element) that moves a later target elsewhere. Notifying
+    // `this` about a node that is no longer its child would clobber state that
+    // the node's new parent has set up.
+    if (target_node->parentNode() != this) {
+      continue;
+    }
     ChildrenChanged(ChildrenChange::ForInsertion(
         *target_node, unchanged_previous, next, ChildrenChangeSource::kAPI));
     SoftNavigationHeuristics::InsertedNode(target_node,
@@ -636,9 +681,6 @@ bool ContainerNode::CheckParserAcceptChild(const Node& new_child) const {
 
 void ContainerNode::ParserInsertBefore(Node* new_child, Node& next_child) {
   DCHECK(new_child);
-  DCHECK(next_child.parentNode() == this ||
-         (IsA<DocumentFragment>(*this) &&
-          To<DocumentFragment>(*this).IsTemplateContent()));
   DCHECK(!new_child->IsDocumentFragment());
   DCHECK(!IsA<HTMLTemplateElement>(this));
 
@@ -745,6 +787,16 @@ void ContainerNode::ReplaceChild(const VectorOf<Node>& new_children,
         return;
       }
       if (!detector.NeedsRecheck()) {
+        needs_recheck = true;
+      }
+      // The detector above only watches this node's document. Synchronous
+      // event handlers run during the removal (e.g. `blur`) could have
+      // inserted one of `new_children` into a different document, so a
+      // recheck is needed if any of them is not in this document.
+      if (!needs_recheck &&
+          std::ranges::any_of(new_children, [this](const Node* child) {
+            return child->GetDocument() != GetDocument();
+          })) {
         needs_recheck = true;
       }
     }
@@ -977,36 +1029,29 @@ static bool ShouldMergeCombinedTextAfterRemoval(const Node& old_child) {
   return false;
 }
 
-Node* ContainerNode::RemoveChild(Node* old_child,
-                                 ExceptionState& exception_state) {
-  // NotFoundError: Raised if oldChild is not a child of this node.
-  // FIXME: We should never really get PseudoElements in here, but editing will
-  // sometimes attempt to remove them still. We should fix that and enable this
-  // DCHECK.  DCHECK(!oldChild->isPseudoElement())
-  if (!old_child || old_child->parentNode() != this ||
-      old_child->IsPseudoElement()) {
-    exception_state.ThrowDOMException(
-        DOMExceptionCode::kNotFoundError,
-        "The node to be removed is not a child of this node.");
-    return nullptr;
-  }
+bool ContainerNode::RemoveChildInternal(Node& old_child,
+                                        ChildrenChangeSource change_source,
+                                        ExceptionState* exception_state) {
+  // Reject generated PseudoElements (which set parentNode() to their
+  // originating element without being linked in its child list).
+  CHECK(IsInParentChildList(old_child));
 
-  Node* child = old_child;
-
-  GetDocument().RemoveFocusedElementOfSubtree(*child);
+  GetDocument().RemoveFocusedElementOfSubtree(old_child);
 
   // Events fired when blurring currently focused node might have moved this
   // child into a different parent.
-  if (child->parentNode() != this) {
-    exception_state.ThrowDOMException(
-        DOMExceptionCode::kNotFoundError,
-        "The node to be removed is no longer a "
-        "child of this node. Perhaps it was moved "
-        "in a 'blur' event handler?");
-    return nullptr;
+  if (old_child.parentNode() != this) {
+    if (exception_state) {
+      exception_state->ThrowDOMException(
+          DOMExceptionCode::kNotFoundError,
+          "The node to be removed is no longer a "
+          "child of this node. Perhaps it was moved "
+          "in a 'blur' event handler?");
+    }
+    return false;
   }
 
-  WillRemoveChild(*child);
+  WillRemoveChild(old_child);
 
   // TODO(crbug.com/927646): |WillRemoveChild()| may dispatch events that set
   // focus to a node that will be detached, leaving behind a detached focused
@@ -1014,36 +1059,50 @@ Node* ContainerNode::RemoveChild(Node* old_child,
 
   // Synchronous events like `blur` might have moved this child into a
   // different parent.
-  if (child->parentNode() != this) {
-    exception_state.ThrowDOMException(
-        DOMExceptionCode::kNotFoundError,
-        "The node to be removed is no longer a child of this node. Perhaps it "
-        "was moved in response to a mutation?");
-    return nullptr;
+  if (old_child.parentNode() != this) {
+    if (exception_state) {
+      exception_state->ThrowDOMException(
+          DOMExceptionCode::kNotFoundError,
+          "The node to be removed is no longer a child of this node. Perhaps "
+          "it was moved in response to a mutation?");
+    }
+    return false;
   }
 
   if (!GetForceReattachLayoutTree() &&
-      ShouldMergeCombinedTextAfterRemoval(*child)) [[unlikely]] {
+      ShouldMergeCombinedTextAfterRemoval(old_child)) [[unlikely]] {
     SetForceReattachLayoutTree();
   }
 
+  TreeOrderedMap::RemoveScope tree_remove_scope;
+  StyleEngine& engine = GetDocument().GetStyleEngine();
+  StyleEngine::DetachLayoutTreeScope detach_scope(engine);
+  Node* prev = old_child.previousSibling();
+  Node* next = old_child.nextSibling();
   {
-    HTMLFrameOwnerElement::PluginDisposeSuspendScope suspend_plugin_dispose;
-    TreeOrderedMap::RemoveScope tree_remove_scope;
-    StyleEngine& engine = GetDocument().GetStyleEngine();
-    StyleEngine::DetachLayoutTreeScope detach_scope(engine);
-    Node* prev = child->previousSibling();
-    Node* next = child->nextSibling();
-    {
-      SlotAssignmentRecalcForbiddenScope forbid_slot_recalc(GetDocument());
-      StyleEngine::DOMRemovalScope style_scope(engine);
-      RemoveBetween(prev, next, *child);
-      NotifyNodeRemoved(*child);
-    }
-    ChildrenChanged(ChildrenChange::ForRemoval(*child, prev, next,
-                                               ChildrenChangeSource::kAPI));
+    StyleEngine::DOMRemovalScope style_scope(engine);
+    RemoveBetween(prev, next, old_child);
+    NotifyNodeRemoved(old_child);
   }
-  return child;
+  ChildrenChanged(
+      ChildrenChange::ForRemoval(old_child, prev, next, change_source));
+  return true;
+}
+
+Node* ContainerNode::RemoveChild(Node* old_child,
+                                 ExceptionState& exception_state) {
+  // NotFoundError: Raised if oldChild is not a child of this node.
+  if (!old_child || old_child->parentNode() != this) {
+    exception_state.ThrowDOMException(
+        DOMExceptionCode::kNotFoundError,
+        "The node to be removed is not a child of this node.");
+    return nullptr;
+  }
+  if (!RemoveChildInternal(*old_child, ChildrenChangeSource::kAPI,
+                           &exception_state)) {
+    return nullptr;
+  }
+  return old_child;
 }
 
 Node* ContainerNode::RemoveChild(Node* old_child) {
@@ -1082,36 +1141,9 @@ void ContainerNode::RemoveBetween(Node* previous_child,
 void ContainerNode::ParserRemoveChild(Node& old_child) {
   DCHECK_EQ(old_child.parentNode(), this);
   DCHECK(!old_child.IsDocumentFragment());
-
-  // This may cause arbitrary Javascript execution via onunload handlers.
   CHECK(!GetDocument().StatePreservingAtomicMoveInProgress());
-  if (old_child.ConnectedSubframeCount()) {
-    ChildFrameDisconnector(
-        old_child, ChildFrameDisconnector::DisconnectReason::kDisconnectSelf)
-        .Disconnect();
-  }
-  if (old_child.parentNode() != this)
-    return;
-
-  ChildListMutationScope(*this).WillRemoveChild(old_child);
-  old_child.NotifyMutationObserversNodeWillDetach();
-
-  probe::WillRemoveDOMNode(&old_child);
-
-  HTMLFrameOwnerElement::PluginDisposeSuspendScope suspend_plugin_dispose;
-  TreeOrderedMap::RemoveScope tree_remove_scope;
-  StyleEngine& engine = GetDocument().GetStyleEngine();
-  StyleEngine::DetachLayoutTreeScope detach_scope(engine);
-
-  Node* prev = old_child.previousSibling();
-  Node* next = old_child.nextSibling();
-  {
-    StyleEngine::DOMRemovalScope style_scope(engine);
-    RemoveBetween(prev, next, old_child);
-    NotifyNodeRemoved(old_child);
-  }
-  ChildrenChanged(ChildrenChange::ForRemoval(old_child, prev, next,
-                                             ChildrenChangeSource::kParser));
+  RemoveChildInternal(old_child, ChildrenChangeSource::kParser,
+                      /*exception_state=*/nullptr);
 }
 
 // This differs from other remove functions because it forcibly removes all the
@@ -1142,13 +1174,11 @@ void ContainerNode::RemoveChildren() {
   HeapVector<Member<Node>> removed_nodes;
   const bool children_changed = ChildrenChangedAllChildrenRemovedNeedsList();
   {
-    HTMLFrameOwnerElement::PluginDisposeSuspendScope suspend_plugin_dispose;
     TreeOrderedMap::RemoveScope tree_remove_scope;
     StyleEngine& engine = GetDocument().GetStyleEngine();
     StyleEngine::DetachLayoutTreeScope detach_scope(engine);
     bool has_element_child = false;
     {
-      SlotAssignmentRecalcForbiddenScope forbid_slot_recalc(GetDocument());
       StyleEngine::DOMRemovalScope style_scope(engine);
       EventDispatchForbiddenScope assert_no_event_dispatch;
       ScriptForbiddenScope forbid_script;
@@ -1335,8 +1365,7 @@ void ContainerNode::NotifyNodeAtEndOfBuildingFragmentTree(
   }
 
   // As an optimization we don't notify leaf nodes when when inserting
-  // into detached subtrees that are not in a shadow tree, unless the
-  // node has DOM Parts attached.
+  // into detached subtrees that are not in a shadow tree.
   if (!node.IsContainerNode() && !IsInShadowTree()) {
     return;
   }
@@ -1432,9 +1461,8 @@ void ContainerNode::NotifyNodeRemoved(Node& root) {
 
   for (Node& node : NodeTraversal::InclusiveDescendantsOf(root)) {
     // As an optimization we skip notifying Text nodes and other leaf nodes
-    // of removal when they're not in the Document tree, not in a shadow root,
-    // and don't have DOM Parts, since the virtual call to removedFrom is not
-    // needed.
+    // of removal when they're not in the Document tree or a shadow root, since
+    // the virtual call to removedFrom is not needed.
     if (!node.IsContainerNode() && !node.IsInTreeScope()) {
       continue;
     }
@@ -1497,7 +1525,7 @@ void ContainerNode::ChildrenChanged(const ChildrenChange& change) {
   }
   if (!InActiveDocument())
     return;
-  if (Element* element = DynamicTo<Element>(this)) {
+  if (Element* element = inserted_node->ParentOrShadowHostElement()) {
     if (GetDocument().StatePreservingAtomicMoveInProgress()) {
       // This is always safe, since `inserted_node` is either an element or text
       // node, whose style can be dirtied.
@@ -1535,7 +1563,10 @@ PhysicalRect ContainerNode::BoundingBox() const {
 }
 
 HTMLCollection* ContainerNode::children() {
-  return EnsureCachedCollection<HTMLCollection>(kNodeChildren);
+  if (NodeListsNodeData* node_lists = NodeLists()) {
+    return node_lists->EnsureChildren(*this);
+  }
+  return EnsureNodeLists().EnsureChildren(*this);
 }
 
 Element* ContainerNode::firstElementChild() {
@@ -1988,6 +2019,9 @@ WritableStream* ContainerNode::streamAppendHTMLUnsafe(
   }
 
   ContainerNode* target = TargetForHTMLInsertion();
+  if (!target->CheckValidParentForPartialInsertion(exception_state)) {
+    return nullptr;
+  }
   return HTMLStream::Create(script_state, target, nullptr,
                             Sanitizer::Mode::kUnsafe, *resolved_options,
 
@@ -1999,7 +2033,9 @@ WritableStream* ContainerNode::streamAppendHTML(
     SetHTMLOptions* options,
     ExceptionState& exception_state) {
   ContainerNode* target = TargetForHTMLInsertion();
-  ;
+  if (!target->CheckValidParentForPartialInsertion(exception_state)) {
+    return nullptr;
+  }
   return HTMLStream::Create(script_state, target, nullptr,
                             Sanitizer::Mode::kSafe,
                             FragmentParserOptions(options), exception_state);
@@ -2019,6 +2055,9 @@ WritableStream* ContainerNode::streamPrependHTMLUnsafe(
   }
 
   ContainerNode* target = TargetForHTMLInsertion();
+  if (!target->CheckValidParentForPartialInsertion(exception_state)) {
+    return nullptr;
+  }
   return HTMLStream::Create(script_state, target, target->firstChild(),
                             Sanitizer::Mode::kUnsafe, *resolved_options,
                             exception_state);
@@ -2029,6 +2068,9 @@ WritableStream* ContainerNode::streamPrependHTML(
     SetHTMLOptions* options,
     ExceptionState& exception_state) {
   ContainerNode* target = TargetForHTMLInsertion();
+  if (!target->CheckValidParentForPartialInsertion(exception_state)) {
+    return nullptr;
+  }
   return HTMLStream::Create(script_state, target, target->firstChild(),
                             Sanitizer::Mode::kSafe,
                             FragmentParserOptions(options), exception_state);
@@ -2069,13 +2111,10 @@ void ContainerNode::appendHTML(const String& html,
                                SetHTMLOptions* options,
                                ExceptionState& exception_state) {
   CHECK(IsElementNode() || IsShadowRoot());
-  InsertHTMLBefore(nullptr, html,
-                   FragmentParserConfig::ForContainer(
-                       this, Sanitizer::Mode::kSafe,
-                       IsElementNode() ? trusted_types_names::kElement
-                                       : trusted_types_names::kShadowRoot,
-                       trusted_types_names::kAppendHTML),
-                   FragmentParserOptions(options), exception_state);
+  InsertHTMLBefore(
+      nullptr, html,
+      FragmentParserConfig::ForContainer(this, Sanitizer::Mode::kSafe),
+      FragmentParserOptions(options), exception_state);
 }
 
 void ContainerNode::appendHTMLUnsafe(
@@ -2095,9 +2134,8 @@ void ContainerNode::appendHTMLUnsafe(
 
   CHECK(IsElementNode() || IsShadowRoot());
 
-  const FragmentParserConfig config = FragmentParserConfig::ForContainer(
-      this, Sanitizer::Mode::kUnsafe, interface_name,
-      trusted_types_names::kAppendHTMLUnsafe);
+  const FragmentParserConfig config =
+      FragmentParserConfig::ForContainer(this, Sanitizer::Mode::kUnsafe);
   InsertHTMLBefore(nullptr, compliant_string, config, resolved_options,
                    exception_state);
 }
@@ -2106,16 +2144,12 @@ void ContainerNode::prependHTML(const String& html,
                                 SetHTMLOptions* options,
                                 ExceptionState& exception_state) {
   CHECK(IsElementNode() || IsShadowRoot());
-  InsertHTMLBefore(IsA<HTMLTemplateElement>(this)
-                       ? To<HTMLTemplateElement>(this)->content()->firstChild()
-                       : firstChild(),
-                   html,
-                   FragmentParserConfig::ForContainer(
-                       this, Sanitizer::Mode::kSafe,
-                       IsElementNode() ? trusted_types_names::kElement
-                                       : trusted_types_names::kShadowRoot,
-                       trusted_types_names::kPrependHTML),
-                   FragmentParserOptions(options), exception_state);
+  InsertHTMLBefore(
+      IsA<HTMLTemplateElement>(this)
+          ? To<HTMLTemplateElement>(this)->content()->firstChild()
+          : firstChild(),
+      html, FragmentParserConfig::ForContainer(this, Sanitizer::Mode::kSafe),
+      FragmentParserOptions(options), exception_state);
 }
 
 void ContainerNode::prependHTMLUnsafe(
@@ -2135,9 +2169,8 @@ void ContainerNode::prependHTMLUnsafe(
 
   CHECK(IsElementNode() || IsShadowRoot());
 
-  const FragmentParserConfig config = FragmentParserConfig::ForContainer(
-      this, Sanitizer::Mode::kUnsafe, interface_name,
-      trusted_types_names::kPrependHTMLUnsafe);
+  const FragmentParserConfig config =
+      FragmentParserConfig::ForContainer(this, Sanitizer::Mode::kUnsafe);
   InsertHTMLBefore(IsA<HTMLTemplateElement>(this)
                        ? To<HTMLTemplateElement>(this)->content()->firstChild()
                        : firstChild(),
@@ -2150,6 +2183,9 @@ void ContainerNode::InsertHTMLBefore(Node* ref_child,
                                      const FragmentParserOptions& options,
                                      ExceptionState& exception_state) {
   if (exception_state.HadException()) {
+    return;
+  }
+  if (!CheckValidParentForPartialInsertion(exception_state)) {
     return;
   }
   if (DocumentFragment* fragment =
@@ -2166,11 +2202,34 @@ void ContainerNode::ReplaceChildWithHTML(Node* ref_child,
   if (exception_state.HadException()) {
     return;
   }
+  if (!CheckValidParentForPartialInsertion(exception_state)) {
+    return;
+  }
   if (DocumentFragment* fragment =
           ParseHTMLFragment(html, config, options, exception_state)) {
     TargetForHTMLInsertion()->ReplaceChild(fragment, ref_child,
                                            exception_state);
   }
+}
+
+bool ContainerNode::CheckValidParentForPartialInsertion(
+    ExceptionState& exception_state) {
+  // https://html.spec.whatwg.org/C/#filter-and-pre-insert-html
+  // https://html.spec.whatwg.org/C/#filter-and-replace-with-html
+  // https://html.spec.whatwg.org/C/#get-the-parent-for-html-streaming
+  // "If parent is an html element, then throw a HierarchyRequestError
+  // DOMException." Parsing a fragment with an html context element always
+  // produces head and body elements, which is only suitable when replacing all
+  // children, i.e. for setHTML{Unsafe}() and streamHTML{Unsafe}(). This
+  // precedes parsing, and thus sanitizer config validation.
+  if (IsA<HTMLHtmlElement>(this)) {
+    exception_state.ThrowDOMException(
+        DOMExceptionCode::kHierarchyRequestError,
+        "Cannot insert HTML into or around a child of an html element. Use "
+        "setHTML() or setHTMLUnsafe() to replace its children.");
+    return false;
+  }
+  return true;
 }
 
 ContainerNode* ContainerNode::TargetForHTMLInsertion() {

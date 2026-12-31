@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Apply the reviewed Parallax branding delta to Chromium 155.0.8059.84.
+"""Apply the reviewed Parallax branding delta to Chromium 159.0.8154.113.
 
-Only exact upstream inputs, reviewed prior branding, or final outputs are accepted.
+Only exact upstream inputs or final outputs are accepted.
 This deliberately fails on source drift instead of guessing at a new Chromium
 revision. Run after source extraction, before local edits to the covered files.
 All inputs are validated before staging any output; replacements are atomic per
@@ -28,7 +28,7 @@ from typing import Callable
 import xml.etree.ElementTree as ET
 
 
-UPSTREAM_VERSION = "155.0.8059.84"
+UPSTREAM_VERSION = "159.0.8154.113"
 PRODUCT = "Parallax"
 OS_PRODUCT = "Parallax Station"
 COMPANY = "Parallax Web Services"
@@ -160,8 +160,8 @@ class Input:
     previous_sha256: tuple[str, ...] = ()
 
 
-# Hashes of bytes from the official immutable 155.0.8059.84 source tag, obtained
-# via https://chromium.googlesource.com/chromium/src/+/refs/tags/155.0.8059.84/ .
+# Hashes of bytes from the official immutable 159.0.8154.113 source tag, obtained
+# via https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.113/ .
 # Updating Chromium requires reviewing transformations and every accepted hash.
 # Prior browser and OS branding is accepted only where an explicit migration hash
 # is listed; arbitrary local modifications remain an error.
@@ -170,28 +170,23 @@ INPUTS = (
           "15ac20cb8744ebac0815961059231baefa71fd4ed3023cb2094aaf8a34ae423b",
           "d3cbfc28494d83d9ce667e9859ca28c95aa80f35161f8c83f9bcf24f46740446", brand_identity),
     Input("chrome/app/chromium_strings.grd",
-          "848216b77ae1c57f8bce5f2fdede59ead363cdabb618c0998ae841c5a2574c8a",
-          "75c5baadc57904342d4f4077f6267e82bf4a0a6c01903c128149a5ec77983b79", brand_messages,
-          ("36ec04daa9d035a639d1574a03f9d89f775c054ef8062d98a00b7cde87e826c3",
-           "49be52a3bd63e32d686731f596bda46d8c681287117d3e14eed2c1a1552e5a3e")),
+          "c270ada903ecc0029a2a87522a24dc663c09f7954252b10f60de1781dffd7ae5",
+          "f2ece5443e36b8d3a2459e3d7b8693de7949b069b7bdff200f69ce411f8e6734", brand_messages),
     Input("chrome/app/settings_chromium_strings.grdp",
-          "9fb3a5d1020f25121dbc59df33031554bd9f8498c74aa5c220a26364ee0d2b57",
-          "8ef0aed05595447f020cdcaa4a0513fc546f390c17c1c6326ce397071232faff", brand_messages,
-          ("eba3841353ca89da8e27949c6a72940e27ff09fad95e0e1a8c9165b86ea65c05",
-           "83b2e5a0e9299e36f27958fbd5937cd8f1d8759d0fbd06eb18aaee10605bd771")),
+          "da3329f0dad427af21760dfad0aa3ba47b421061e554e114ce073b9c6c7e006d",
+          "20acca87f5c8b35821254467c7443a23346e73a0c945d7a45ee8ddf7a65416c6", brand_messages),
     Input("chrome/common/chrome_paths_linux.cc",
-          "e4d5a3c62d12f018b5e37dc86a474570ae278b36f772863802f1663e923d33cc",
-          "b0e48d0e74cd10b90348be45464bb11f85f49fc91f99eceb59683c1732af6b69", brand_linux_profile),
-    Input("chrome/common/channel_info_posix.cc",
-          "916bbcb36b9d6d07631cac1b69e0ac1aa3009793ae0932417f6c17cd85e85a97",
-          "452199ce879c701299d1788d646b4c06486dc2a8655700980a9d2197eee210fe", brand_linux_desktop),
+          "a3adc0c07581812d76331e100ff02ff8cd58140c87fe8c475cf0d3e9f728403b",
+          "9586d2cf8cee45be5353eb623951852ac864c6998b7d8aeb380d6146d4307627", brand_linux_profile),
+    Input("base/version_info/nix/version_extra_utils.cc",
+          "35db3036c44a6a2bd57effaa25c5407b5806bd2e2dc06163deb55abd61111872",
+          "4d3a252ad7e76c49f7661b7149c09f777d7ea16ee5179cbaa975b403d76a34c5", brand_linux_desktop),
     Input("chrome/browser/shell_integration_linux.cc",
-          "b4509b121e301eff8889a038ae6c917fa228877099b248273d7220043c318779",
-          "67eac12997e3539128f4069a6b1dd2dadd64721e69771140f29e493a471fea37", brand_linux_icon),
+          "be42ef38d366633d3337961d33307fa24275d66dc00e2c5717567dd0891d5b5f",
+          "14fa7493af6a86767287b2b1489d97ab1feb528193265ee56806e08787580806", brand_linux_icon),
     Input("ash/ash_strings.grd",
-          "d63cf330d7c47dc6aff81a7c763df4d2c7a9127b48bcd2121df88efddf2928dc",
-          "7cac85a79ac096b84e83ad5d3a80935b040a0857385fde248616ec67aa0e6248", brand_ash_system_name,
-          ("d978c2c6d1e1334cdbd4fd59c8a87edac34acb5b546f9d283d643c9723a05e17",)),
+          "b844745d467b0d483edbb3f97eb0df4ef272e72270ec43683823a63199ee4f2d",
+          "3990c3f46864e41f0b0f533a9623fa6dd30612a19ee76198d0ac559b0fdd8c79", brand_ash_system_name),
 )
 
 

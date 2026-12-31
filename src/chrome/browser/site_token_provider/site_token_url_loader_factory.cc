@@ -16,9 +16,7 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/site_token_provider/site_token_provider_service_factory.h"
 #include "chrome/common/url_constants.h"
-#include "components/site_token_provider/features.h"
 #include "components/site_token_provider/site_token_constants.h"
-#include "components/site_token_provider/site_token_provider.h"
 #include "components/site_token_provider/site_token_provider_service.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browser_thread.h"
@@ -55,9 +53,6 @@ network::mojom::URLResponseHeadPtr BuildResponseHead(
           .AddHeader(net::HttpRequestHeaders::kContentType, kMimeTypePlainText)
           .AddHeader(network::cors::header_names::kAccessControlAllowOrigin,
                      initiator.Serialize())
-          .AddHeader(
-              network::cors::header_names::kAccessControlAllowCredentials,
-              "true")
           .Build();
   return head;
 }
@@ -144,14 +139,6 @@ base::expected<std::string, net::Error> GetToken(int render_process_id,
   SiteTokenProviderService* service =
       SiteTokenProviderServiceFactory::GetForProfile(profile);
 
-  bool is_allowed =
-      service ? service->IsDomainAllowlisted(host)
-              : IsDomainInAllowlist(host, features::kSiteTokenAllowlist.Get());
-
-  if (!is_allowed) {
-    return base::unexpected(net::ERR_ACCESS_DENIED);
-  }
-
   // If the service is not created (e.g. Incognito / Off-The-Record profile),
   // return an empty token to avoid exposing Incognito state to web content.
   if (!service) {
@@ -185,7 +172,7 @@ void SiteTokenURLLoaderFactory::CreateLoaderAndStart(
     const network::ResourceRequest& request,
     mojo::PendingRemote<network::mojom::URLLoaderClient> client_remote,
     const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
   mojo::Remote<network::mojom::URLLoaderClient> client(
       std::move(client_remote));
 

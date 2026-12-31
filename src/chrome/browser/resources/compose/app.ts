@@ -11,10 +11,8 @@ import '//resources/cr_elements/cr_chip/cr_chip.js';
 import '//resources/cr_elements/cr_feedback_buttons/cr_feedback_buttons.js';
 import '//resources/cr_elements/cr_icon_button/cr_icon_button.js';
 import '//resources/cr_elements/cr_loading_gradient/cr_loading_gradient.js';
-import '//resources/cr_elements/cr_scrollable.css.js';
 import '//resources/cr_elements/cr_shared_vars.css.js';
 import '//resources/cr_elements/icons.html.js';
-import '//resources/cr_elements/md_select.css.js';
 import '//resources/cr_elements/cr_icon/cr_icon.js';
 
 import {ColorChangeUpdater} from '//resources/cr_components/color_change_listener/colors_css_updater.js';
@@ -178,7 +176,6 @@ export class ComposeAppElement extends ComposeAppElementBase {
       showMSBBDialog_: {type: Boolean},
       outputComplete_: {type: Boolean},
       hasOutput_: {type: Boolean},
-      displayedText_: {type: String},
       modifierOptions_: {type: Array},
       webuiRoundedIconsEnabled_: {type: Boolean},
     };
@@ -204,13 +201,13 @@ export class ComposeAppElement extends ComposeAppElementBase {
   protected accessor isSubmitEnabled_: boolean = true;
   protected accessor loading_: boolean = false;
   protected accessor loadingIndicatorShown_: boolean = false;
-  protected accessor response_: ComposeResponse|null = null;
-  protected accessor partialResponse_: PartialComposeResponse|undefined =
+  private accessor response_: ComposeResponse|null = null;
+  private accessor partialResponse_: PartialComposeResponse|undefined =
       undefined;
   protected accessor showInputModes_: boolean = false;
-  protected accessor selectedInputMode_: InputMode = InputMode.kUnset;
+  private accessor selectedInputMode_: InputMode = InputMode.kUnset;
   protected accessor selectedModifier_: string = '';
-  protected accessor textSelected_: boolean = false;
+  private accessor textSelected_: boolean = false;
   protected accessor enterprise_: boolean =
       loadTimeData.getBoolean('useEnterpriseWithoutLoggingPolicy');
   protected accessor showMainAppDialog_: boolean = false;
@@ -222,7 +219,6 @@ export class ComposeAppElement extends ComposeAppElementBase {
   protected accessor showMSBBDialog_: boolean = false;
   protected accessor outputComplete_: boolean = true;
   protected accessor hasOutput_: boolean = false;
-  protected accessor displayedText_: string = '';
   protected accessor modifierOptions_: ModifierOption[] = [
     {
       value: StyleModifier.kUnset,

@@ -29,6 +29,7 @@
 #include "third_party/blink/renderer/core/view_transition/view_transition.h"
 #include "third_party/blink/renderer/core/view_transition/view_transition_utils.h"
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+#include "third_party/blink/renderer/platform/bindings/script_forbidden_scope.h"
 #include "third_party/blink/renderer/platform/graphics/compositing/paint_artifact_compositor.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 
@@ -107,26 +108,41 @@ DOMViewTransition* ViewTransitionSupplement::StartTransition(
     V8ViewTransitionCallback* callback,
     const std::optional<Vector<String>>& types,
     ExceptionState& exception_state) {
-  bool for_document = element.IsDocumentElement();
-  Document& document = element.GetDocument();
+  ViewTransition* active_transition = nullptr;
+  while (true) {
+    // Disallow script initiated transitions during a navigation initiated
+    // transition.
+    if (document_transition_ &&
+        !document_transition_->IsCreatedViaScriptAPI()) {
+      return ViewTransition::CreateSkipped(
+                 &element, callback,
+                 ViewTransition::PromiseResponse::kRejectAbort,
+                 ViewTransitionSkipReason::kNavigationTransitionActive, types)
+          ->GetScriptDelegate();
+    }
 
-  // Disallow script initiated transitions during a navigation initiated
-  // transition.
-  if (document_transition_ && !document_transition_->IsCreatedViaScriptAPI()) {
-    return ViewTransition::CreateSkipped(
-               &element, callback,
-               ViewTransition::PromiseResponse::kRejectAbort,
-               ViewTransitionSkipReason::kNavigationTransitionActive, types)
-        ->GetScriptDelegate();
-  }
+    active_transition = GetTransition(element);
+    if (active_transition) {
+      // Starting a view-transition skips the currently active view-transition.
+      active_transition->SkipTransition(
+          ViewTransition::PromiseResponse::kRejectAbort,
+          ViewTransitionSkipReason::kNewTransitionStarted);
+      if (&element.GetDocument() != document_) {
+        // If `element` moved to a different Document during SkipTransition(),
+        // skip the new transition rather than mutating this supplement or
+        // starting a transition on the new Document.
+        return ViewTransition::CreateSkipped(
+                   &element, callback,
+                   ViewTransition::PromiseResponse::kRejectInvalidState,
+                   ViewTransitionSkipReason::kUnsupportedCapture, types)
+            ->GetScriptDelegate();
+      }
+      // SkipTransition() can synchronously advance captured transitions and run
+      // their DOM callbacks, which may start another transition on `element`.
+      // Loop to re-check navigation and active transitions.
+      continue;
+    }
 
-  ViewTransition* active_transition = GetTransition(element);
-  if (active_transition) {
-    // Starting a view-transition skips the currently active view-transition.
-    active_transition->SkipTransition(
-        ViewTransition::PromiseResponse::kRejectAbort,
-        ViewTransitionSkipReason::kNewTransitionStarted);
-  } else {
     auto it = skipped_with_pending_dom_callback_.find(&element);
     if (it != skipped_with_pending_dom_callback_.end()) {
       // A recently skipped view transition might not have triggered its DOM
@@ -134,10 +150,15 @@ DOMViewTransition* ViewTransitionSupplement::StartTransition(
       // the new view-transition.
       active_transition = it->value;
     }
+    break;
   }
 
+  DCHECK_EQ(&element.GetDocument(), document_);
   DCHECK(!GetTransition(element))
       << "SkipTransition() should finish previously active view transition";
+
+  bool for_document = element.IsDocumentElement();
+  Document& document = element.GetDocument();
 
   // We need to be connected to a view to have a transition.
   if (!element.isConnected() || !document.View()) {
@@ -348,9 +369,11 @@ void ViewTransitionSupplement::OnTransitionFinished(
     element_transitions_.erase(scope);
   }
 
-  if (!captured_transitions_.empty() && !HasActiveCaptures()) {
-    AdvanceCapturedTransitions();
-  }
+  // Note that this can be called during the rendering lifecycle (e.g. if the
+  // transition is skipped during view transition steps), in which case
+  // advancing the captured transitions is deferred to a task, since it runs
+  // the DOM callbacks.
+  MaybeAdvanceCapturedTransitions();
 
   // Notify the animator if the set of active view transitions is empty.
   if (!document_transition_ && element_transitions_.empty()) {
@@ -396,13 +419,7 @@ bool ViewTransitionSupplement::HasNonScriptTransitions() const {
 }
 
 bool ViewTransitionSupplement::IsEarlyCallbackEnabled() const {
-  if (!RuntimeEnabledFeatures::ViewTransitionDOMCallbackAfterCommitEnabled()) {
-    return false;
-  }
-  if (HasNonScriptTransitions()) {
-    return false;
-  }
-  return true;
+  return !HasNonScriptTransitions();
 }
 
 bool ViewTransitionSupplement::HasActiveCaptures() const {
@@ -418,6 +435,39 @@ bool ViewTransitionSupplement::HasActiveCaptures() const {
     }
   }
   return false;
+}
+
+void ViewTransitionSupplement::MaybeAdvanceCapturedTransitions() {
+  if (captured_transitions_.empty() || HasActiveCaptures()) {
+    return;
+  }
+
+  // Advancing captured transitions runs the DOM callbacks, which must not run
+  // while script is forbidden, e.g. in the middle of the rendering lifecycle:
+  // script could dirty style, layout or the DOM after the lifecycle has
+  // already processed them.
+  if (!ScriptForbiddenScope::WillBeScriptForbidden() &&
+      !ScriptForbiddenScope::IsScriptForbidden()) {
+    AdvanceCapturedTransitions();
+    return;
+  }
+
+  if (advance_captured_transitions_scheduled_) {
+    return;
+  }
+  advance_captured_transitions_scheduled_ = true;
+  document_->GetTaskRunner(TaskType::kDOMManipulation)
+      ->PostTask(FROM_HERE,
+                 BindOnce(
+                     [](ViewTransitionSupplement* supplement) {
+                       if (!supplement) {
+                         return;
+                       }
+                       supplement->advance_captured_transitions_scheduled_ =
+                           false;
+                       supplement->MaybeAdvanceCapturedTransitions();
+                     },
+                     WrapWeakPersistent(this)));
 }
 
 void ViewTransitionSupplement::AdvanceCapturedTransitions() {
@@ -441,9 +491,7 @@ void ViewTransitionSupplement::OnDOMCallbackReadyToRun(
     return;
   }
   captured_transitions_.push_back(transition);
-  if (!HasActiveCaptures()) {
-    AdvanceCapturedTransitions();
-  }
+  MaybeAdvanceCapturedTransitions();
 }
 
 void ViewTransitionSupplement::OnTransitionCaptured(
@@ -543,6 +591,7 @@ void ViewTransitionSupplement::Trace(Visitor* visitor) const {
   visitor->Trace(element_transitions_);
   visitor->Trace(skipped_with_pending_dom_callback_);
   visitor->Trace(captured_transitions_);
+  ViewTransition::Delegate::Trace(visitor);
 }
 
 void ViewTransitionSupplement::AddPendingRequest(

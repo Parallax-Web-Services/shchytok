@@ -75,7 +75,8 @@ class PLATFORM_EXPORT BufferingBytesConsumer final
   Result EndRead(size_t read_size) override;
   scoped_refptr<BlobDataHandle> DrainAsBlobDataHandle(BlobSizePolicy) override;
   scoped_refptr<EncodedFormData> DrainAsFormData() override;
-  mojo::ScopedDataPipeConsumerHandle DrainAsDataPipe() override;
+  mojo::ScopedDataPipeConsumerHandle DrainAsDataPipe(
+      DrainedDataPipeClient** client) override;
   void SetClient(BytesConsumer::Client*) override;
   void ClearClient() override;
   void Cancel() override;
@@ -107,6 +108,14 @@ class PLATFORM_EXPORT BufferingBytesConsumer final
   };
   BufferingState buffering_state_ = BufferingState::kDelayed;
 
+  enum class ReadState {
+    kNone,
+    kReadingFromBuffer,
+    kReadingFromUnderlying,
+  };
+  ReadState read_state_ = ReadState::kNone;
+
+  bool has_pending_state_change_ = false;
   bool has_seen_end_of_data_ = false;
   bool has_seen_error_ = false;
   bool is_limiting_total_buffer_size_;

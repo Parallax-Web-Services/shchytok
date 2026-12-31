@@ -45,7 +45,6 @@
 #include "net/cookies/site_for_cookies.h"
 #include "net/device_bound_sessions/refresh_result.h"
 #include "net/device_bound_sessions/session_key.h"
-#include "net/device_bound_sessions/session_service.h"
 #include "net/device_bound_sessions/session_usage.h"
 #include "net/dns/public/secure_dns_policy.h"
 #include "net/filter/source_stream_type.h"
@@ -1090,7 +1089,6 @@ class NET_EXPORT URLRequest : public base::SupportsUserData {
   // been called.
   bool CanSetCookie(const net::CanonicalCookie& cookie,
                     CookieOptions* options,
-                    const net::FirstPartySetMetadata& first_party_set_metadata,
                     CookieInclusionStatus* inclusion_status) const;
 
   // Called just before calling a delegate that may block a request. |type|
@@ -1133,8 +1131,8 @@ class NET_EXPORT URLRequest : public base::SupportsUserData {
   // The cookie partition key for the request. Partitioned cookies should be set
   // using this key and only partitioned cookies with this partition key should
   // be sent. The cookie partition key is nullopt if cookie partitioning is not
-  // enabled, if the NIK has no top-frame site, or the NIK has a non-general
-  // NetworkIsolationPartition.
+  // enabled, if the NIK has no top-frame site, or if the NIK has a
+  // NetworkIsolationPartition that disallows cookies.
   //
   // Unpartitioned cookies are unaffected by this field.
   std::optional<CookiePartitionKey> cookie_partition_key_ = std::nullopt;

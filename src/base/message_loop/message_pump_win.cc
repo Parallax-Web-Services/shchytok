@@ -297,6 +297,19 @@ void MessagePumpForUI::DoRunLoop() {
 
     WaitForWork(next_work_info);
   }
+
+  // The `should_quit` breaks above can skip the KillNativeTimer() call in the
+  // loop body. This happens when the work that quits this RunLoop is also the
+  // work that entered a nested native loop (e.g. a task that ran
+  // ::DoDragDrop() and then called RunLoop::Quit()). Without this, the
+  // WM_TIMER leaks past this RunLoop. It then fires in the next RunLoop, which
+  // runs DoWork() from HandleTimerMessage() and calls ScheduleNativeTimer()
+  // outside a nested native loop, failing its
+  // `in_nested_native_loop_with_application_tasks_` DCHECK. Tests that drag
+  // with ui_controls and then quit hit this.
+  if (installed_native_timer_) {
+    KillNativeTimer();
+  }
 }
 
 void MessagePumpForUI::WaitForWork(Delegate::NextWorkInfo next_work_info) {
@@ -919,7 +932,7 @@ bool MessagePumpForIO::WaitForIOCompletion(DWORD timeout) {
       });
 
   item.handler.ExtractAsDangling()->OnIOCompleted(
-      item.context.ExtractAsDangling(), item.bytes_transfered, item.error);
+      item.context, item.bytes_transfered, item.error);
 
   return true;
 }
@@ -958,8 +971,7 @@ bool MessagePumpForIO::GetIOItem(DWORD timeout, IOItem* item) {
 bool MessagePumpForIO::ProcessInternalIOItem(const IOItem& item) {
   DCHECK_CALLED_ON_VALID_THREAD(bound_thread_);
 
-  if (reinterpret_cast<void*>(this) ==
-          reinterpret_cast<void*>(item.context.get()) &&
+  if (reinterpret_cast<void*>(this) == reinterpret_cast<void*>(item.context) &&
       reinterpret_cast<void*>(this) ==
           reinterpret_cast<void*>(item.handler.get())) {
     // This is our internal completion.

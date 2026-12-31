@@ -3,9 +3,12 @@
 // found in the LICENSE file.
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
+#include <string_view>
 #include <vector>
 
+#include "base/containers/span.h"
 #include "base/memory/raw_ptr.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
@@ -13,6 +16,7 @@
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/simple_test_clock.h"
+#include "build/branding_buildflags.h"
 #include "build/build_config.h"
 #include "chrome/browser/captive_portal/captive_portal_service_factory.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
@@ -20,14 +24,14 @@
 #include "chrome/browser/interstitials/security_interstitial_page_test_utils.h"
 #include "chrome/browser/preloading/scoped_prewarm_feature_list.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/safe_browsing/advanced_protection_status_manager.h"
-#include "chrome/browser/safe_browsing/advanced_protection_status_manager_factory.h"
-#include "chrome/browser/safe_browsing/test_safe_browsing_service.h"
+#include "chrome/browser/safe_browsing/advanced_protection/advanced_protection_status_manager.h"
+#include "chrome/browser/safe_browsing/advanced_protection/advanced_protection_status_manager_factory.h"
 #include "chrome/browser/ssl/ask_before_http_dialog_controller.h"
 #include "chrome/browser/ssl/chrome_security_blocking_page_factory.h"
 #include "chrome/browser/ssl/chrome_security_state_util.h"
 #include "chrome/browser/ssl/generated_https_first_mode_pref.h"
 #include "chrome/browser/ssl/https_first_mode_settings_tracker.h"
+#include "chrome/browser/ssl/https_only_mode_tab_helper.h"
 #include "chrome/browser/ssl/https_upgrades_interceptor.h"
 #include "chrome/browser/ssl/https_upgrades_navigation_throttle.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
@@ -44,10 +48,10 @@
 #include "components/captive_portal/content/captive_portal_service.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "components/embedder_support/pref_names.h"
+#include "components/enterprise/isolated_mode/isolated_mode_features.h"
 #include "components/omnibox/browser/omnibox_client.h"
 #include "components/prefs/pref_service.h"
-#include "components/safe_browsing/core/browser/db/fake_database_manager.h"
-#include "components/safe_browsing/core/common/threat_enums.h"
+#include "components/safe_browsing/buildflags.h"
 #include "components/security_interstitials/content/stateful_ssl_host_state_delegate.h"
 #include "components/security_interstitials/core/features.h"
 #include "components/security_interstitials/core/https_only_mode_metrics.h"
@@ -59,11 +63,14 @@
 #include "components/variations/active_field_trials.h"
 #include "components/variations/hashing.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_entry.h"
 #include "content/public/browser/storage_partition.h"
+#include "content/public/common/page_type.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/content_browser_test_utils.h"
 #include "content/public/test/content_mock_cert_verifier.h"
+#include "content/public/test/prerender_test_util.h"
 #include "content/public/test/test_navigation_observer.h"
 #include "content/public/test/url_loader_interceptor.h"
 #include "net/dns/mock_host_resolver.h"
@@ -77,14 +84,25 @@
 #include "services/metrics/public/cpp/ukm_source.h"
 #include "services/network/public/cpp/ip_address_space_overrides_test_utils.h"
 #include "services/network/public/cpp/network_switches.h"
+#include "services/network/public/cpp/resource_request_body.h"
 #include "services/network/public/cpp/url_loader_completion_status.h"
 #include "services/network/public/mojom/ip_address_space.mojom.h"
 #include "services/network/public/mojom/network_context.mojom.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "ui/base/l10n/l10n_util.h"
+#include "ui/base/mojom/window_open_disposition.mojom.h"
 #include "ui/base/page_transition_types.h"
-#include "ui/base/window_open_disposition.h"
 #include "url/url_constants.h"
+
+#if BUILDFLAG(GOOGLE_CHROME_BRANDING) && !BUILDFLAG(IS_CHROMEOS)
+#include "chrome/test/base/scoped_channel_override.h"
+#endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING) && !BUILDFLAG(IS_CHROMEOS)
+
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+#include "chrome/browser/safe_browsing/test_safe_browsing_service.h"
+#include "components/safe_browsing/core/browser/db/fake_database_manager.h"
+#include "components/safe_browsing/core/common/threat_enums.h"
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 namespace {
 
@@ -196,6 +214,11 @@ enum class HttpsUpgradesTestType {
   // Enables HFM in Incognito mode. Runs testcases inside an Incognito
   // window.
   kHttpsFirstModeIncognito,
+
+  // Enables HFM in Enterprise Isolated Mode, which replaces Incognito. Runs
+  // testcases inside an Isolated Mode window. Behaves identically to
+  // kHttpsFirstModeIncognito apart from the warning strings.
+  kHttpsFirstModeIsolatedMode,
 
   // Enables HFM in balanced mode.
   kHttpsFirstBalancedMode,
@@ -320,6 +343,7 @@ class HttpsUpgradesBrowserTest
         break;
 
       case HttpsUpgradesTestType::kHttpsFirstModeIncognito:
+      case HttpsUpgradesTestType::kHttpsFirstModeIsolatedMode:
         feature_list_.InitWithFeatures(
             /*enabled_features=*/{features::kHttpsFirstModeIncognito,
                                   security_interstitials::features::
@@ -434,11 +458,10 @@ class HttpsUpgradesBrowserTest
     HttpsUpgradesInterceptor::SetHttpsPortForTesting(https_server()->port());
     HttpsUpgradesInterceptor::SetHttpPortForTesting(http_server()->port());
 
-    // Incognito tests swap out the default Browser instance for an Incognito
-    // window, and then should behave like kHttpsFirstMode type tests but
-    // without enabling the full HFM pref.
-    if (https_upgrades_test_type() ==
-        HttpsUpgradesTestType::kHttpsFirstModeIncognito) {
+    // Incognito and Isolated Mode tests swap out the default Browser instance
+    // for an off-the-record window, and then should behave like
+    // kHttpsFirstMode type tests but without enabling the full HFM pref.
+    if (IsIncognitoMode() || IsIsolatedMode()) {
       UseIncognitoBrowser();
       SetPref(false);
     }
@@ -483,6 +506,12 @@ class HttpsUpgradesBrowserTest
 
   void SetUpCommandLine(base::CommandLine* command_line) override {
     mock_cert_verifier_.SetUpCommandLine(command_line);
+
+    if (IsIsolatedMode()) {
+      command_line->AppendSwitch(
+          enterprise_isolated_mode::switches::
+              kForceEnterpriseIsolatedModeReplacesIncognito);
+    }
   }
 
   void SetUpInProcessBrowserTestFixture() override {
@@ -503,8 +532,24 @@ class HttpsUpgradesBrowserTest
   void UseIncognitoBrowser() {
     ASSERT_EQ(nullptr, incognito_browser_.get());
     incognito_browser_ = CreateIncognitoBrowser();
+    ASSERT_EQ(
+        IsIsolatedMode(),
+        incognito_browser_->GetProfile()->IsEnterpriseIsolatedModeProfile());
   }
-  bool IsIncognito() const { return incognito_browser_ != nullptr; }
+  // Returns true if the test is running in the off-the-record browser window,
+  // which is used by both the Incognito and the Isolated Mode test types.
+  bool IsIncognitoOrIsolatedBrowser() const {
+    return incognito_browser_ != nullptr;
+  }
+  bool IsIncognitoMode() const {
+    return https_upgrades_test_type() ==
+           HttpsUpgradesTestType::kHttpsFirstModeIncognito;
+  }
+  bool IsIsolatedMode() const {
+    return https_upgrades_test_type() ==
+           HttpsUpgradesTestType::kHttpsFirstModeIsolatedMode;
+  }
+
   bool OnlyInBalancedMode() const {
     return https_upgrades_test_type() ==
                HttpsUpgradesTestType::kHttpsFirstBalancedMode ||
@@ -567,7 +612,8 @@ class HttpsUpgradesBrowserTest
   // that assume the HTTP interstitial will trigger (i.e., for fallback HTTP
   // navigations when HTTPS-First Mode is enabled).
   bool IsHttpsFirstModeInterstitialEnabledAcrossSites() const {
-    return IsHttpsFirstModePrefEnabled() || InBalancedMode() || IsIncognito() ||
+    return IsHttpsFirstModePrefEnabled() || InBalancedMode() ||
+           IsIncognitoOrIsolatedBrowser() ||
            safe_browsing::AdvancedProtectionStatusManagerFactory::GetForProfile(
                browser()->GetProfile())
                ->IsUnderAdvancedProtection();
@@ -749,6 +795,10 @@ class HttpsUpgradesBrowserTest
   void EnableCaptivePortalDetection(BrowserWindowInterface* browser);
 
  private:
+#if BUILDFLAG(GOOGLE_CHROME_BRANDING) && !BUILDFLAG(IS_CHROMEOS)
+  chrome::ScopedChannelOverride channel_override_{
+      chrome::ScopedChannelOverride::Channel::kDev};
+#endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING) && !BUILDFLAG(IS_CHROMEOS)
   // TODO(https://crbug.com/423465927): Explore a better approach to make the
   // existing tests run with the prewarm feature enabled.
   test::ScopedPrewarmFeatureList prewarm_feature_list_{
@@ -780,6 +830,7 @@ INSTANTIATE_TEST_SUITE_P(
         HttpsUpgradesTestType::kHttpsFirstModeForTypicallySecureUsers,
         HttpsUpgradesTestType::kAllAutoHFM,
         HttpsUpgradesTestType::kHttpsFirstModeIncognito,
+        HttpsUpgradesTestType::kHttpsFirstModeIsolatedMode,
         HttpsUpgradesTestType::kHttpsFirstBalancedMode,
         HttpsUpgradesTestType::kHttpsFirstModeAdvancedProtection,
         HttpsUpgradesTestType::kAll,
@@ -799,6 +850,8 @@ INSTANTIATE_TEST_SUITE_P(
           return "AllAutoHFM";
         case HttpsUpgradesTestType::kHttpsFirstModeIncognito:
           return "HttpsFirstModeIncognito";
+        case HttpsUpgradesTestType::kHttpsFirstModeIsolatedMode:
+          return "HttpsFirstModeIsolatedMode";
         case HttpsUpgradesTestType::kHttpsFirstBalancedMode:
           return "HttpsFirstBalancedMode";
         case HttpsUpgradesTestType::kHttpsFirstModeAdvancedProtection:
@@ -1127,8 +1180,9 @@ IN_PROC_BROWSER_TEST_P(HttpsUpgradesBrowserTest,
 // HTTPS-First Mode in Incognito should customize the interstitial.
 IN_PROC_BROWSER_TEST_P(HttpsUpgradesBrowserTest,
                        IncognitoInterstitialVariation) {
-  // This test only applies to fully-enabled HFM and HFM-in-Incognito.
-  if (!IsHttpsFirstModePrefEnabled() && !IsIncognito()) {
+  // This test only applies to fully-enabled HFM, HFM-in-Incognito and
+  // HFM-in-Isolated-Mode.
+  if (!IsHttpsFirstModePrefEnabled() && !IsIncognitoOrIsolatedBrowser()) {
     return;
   }
 
@@ -1141,7 +1195,11 @@ IN_PROC_BROWSER_TEST_P(HttpsUpgradesBrowserTest,
 
   if (IsHttpsFirstModePrefEnabled()) {
     EXPECT_EQ(HFMInterstitialType::kStandard, GetHFMInterstitialType(contents));
-  } else if (IsIncognito()) {
+  } else if (IsIsolatedMode()) {
+    // Test that HFM-in-Isolated-Mode overrides the default interstitial text.
+    EXPECT_EQ(HFMInterstitialType::kIsolatedMode,
+              GetHFMInterstitialType(contents));
+  } else if (IsIncognitoMode()) {
     // Test that HFM-in-Incognito overrides the default interstitial text.
     EXPECT_EQ(HFMInterstitialType::kIncognito,
               GetHFMInterstitialType(contents));
@@ -1203,8 +1261,8 @@ MakeInterceptorForSiteEngagementHeuristic() {
 IN_PROC_BROWSER_TEST_P(
     HttpsUpgradesBrowserTest,
     MAYBE_UrlWithHttpScheme_BrokenSSL_SiteEngagementHeuristic_ShouldInterstitial) {
-  // HFM+SE is not enabled in Incognito.
-  if (IsIncognito()) {
+  // HFM+SE is not enabled in Incognito or Isolated Mode.
+  if (IsIncognitoOrIsolatedBrowser()) {
     return;
   }
   // Disable the testing port configuration, as this test doesn't use the
@@ -1424,8 +1482,8 @@ IN_PROC_BROWSER_TEST_P(
 IN_PROC_BROWSER_TEST_P(
     HttpsUpgradesBrowserTest,
     UrlWithHttpScheme_BrokenSSL_SiteEngagementHeuristic_ShouldIgnoreUrlsWithNonDefaultPorts) {
-  // HFM+SE is not enabled in Incognito.
-  if (IsIncognito()) {
+  // HFM+SE is not enabled in Incognito or Isolated Mode.
+  if (IsIncognitoOrIsolatedBrowser()) {
     return;
   }
   // Advanced Protection users have HFM enabled unconditionally, which does not
@@ -1537,8 +1595,9 @@ IN_PROC_BROWSER_TEST_P(
 IN_PROC_BROWSER_TEST_P(
     HttpsUpgradesBrowserTest,
     PRE_UrlWithHttpScheme_BrokenSSL_ShouldInterstitial_TypicallySecureUser) {
-  // HFM-for-Typically-Secure-Users is not enabled in Incognito.
-  if (IsIncognito()) {
+  // HFM-for-Typically-Secure-Users is not enabled in Incognito or Isolated
+  // Mode.
+  if (IsIncognitoOrIsolatedBrowser()) {
     return;
   }
   if (https_upgrades_test_type() ==
@@ -1641,8 +1700,9 @@ IN_PROC_BROWSER_TEST_P(
 IN_PROC_BROWSER_TEST_P(
     HttpsUpgradesBrowserTest,
     MAYBE_UrlWithHttpScheme_BrokenSSL_ShouldInterstitial_TypicallySecureUser) {
-  // HFM-for-Typically-Secure-Users is not enabled in Incognito.
-  if (IsIncognito()) {
+  // HFM-for-Typically-Secure-Users is not enabled in Incognito or Isolated
+  // Mode.
+  if (IsIncognitoOrIsolatedBrowser()) {
     return;
   }
   if (https_upgrades_test_type() ==
@@ -1779,8 +1839,9 @@ IN_PROC_BROWSER_TEST_P(
 IN_PROC_BROWSER_TEST_P(
     HttpsUpgradesBrowserTest,
     TypicallySecure_NonUniqueHostname_ShouldNotShowInterstitial) {
-  // HFM-for-Typically-Secure-Users is not enabled in Incognito.
-  if (IsIncognito()) {
+  // HFM-for-Typically-Secure-Users is not enabled in Incognito or Isolated
+  // Mode.
+  if (IsIncognitoOrIsolatedBrowser()) {
     return;
   }
   if (https_upgrades_test_type() ==
@@ -1827,8 +1888,9 @@ IN_PROC_BROWSER_TEST_P(
 IN_PROC_BROWSER_TEST_P(
     HttpsUpgradesBrowserTest,
     TypicallySecure_NonUniqueHostnameFallbackShouldNotDisableTypicallySecureHeuristic) {
-  // HFM-for-Typically-Secure-Users is not enabled in Incognito.
-  if (IsIncognito()) {
+  // HFM-for-Typically-Secure-Users is not enabled in Incognito or Isolated
+  // Mode.
+  if (IsIncognitoOrIsolatedBrowser()) {
     return;
   }
   // Disable the testing port configuration, as this test doesn't use the
@@ -2178,7 +2240,7 @@ IN_PROC_BROWSER_TEST_P(
     ExemptNetErrorOnUpgrade_UniqueSingleLabelHostname_ShouldFallback) {
   // This test is only interesting when HTTPS-First Strict Mode is enabled.
   // Balanced Mode won't try to upgrade these requests at all.
-  if (!IsHttpsFirstModePrefEnabled() || IsIncognito()) {
+  if (!IsHttpsFirstModePrefEnabled() || IsIncognitoOrIsolatedBrowser()) {
     return;
   }
 
@@ -2335,6 +2397,67 @@ IN_PROC_BROWSER_TEST_P(HttpsUpgradesBrowserTest, HttpPageHttpPost_NotUpgraded) {
   // Verify that no new navigation event metrics were recorded for the POST
   // navigation.
   histograms()->ExpectTotalCount(kEventHistogram, 3);
+}
+
+// Tests that a failing primary main-frame POST navigation does not fall back or
+// redirect to an HTTP fallback URL set on the tab helper.
+IN_PROC_BROWSER_TEST_P(HttpsUpgradesBrowserTest,
+                       FailedPostNavigation_DoesNotFallBack) {
+  std::atomic<int> fallback_request_count{0};
+  net::EmbeddedTestServer fallback_server{net::EmbeddedTestServer::TYPE_HTTP};
+  fallback_server.RegisterRequestHandler(base::BindLambdaForTesting(
+      [&](const net::test_server::HttpRequest& request)
+          -> std::unique_ptr<net::test_server::HttpResponse> {
+        ++fallback_request_count;
+        auto response = std::make_unique<net::test_server::BasicHttpResponse>();
+        response->set_code(net::HTTP_OK);
+        response->set_content_type("text/html");
+        response->set_content("<html>Fallback</html>");
+        return response;
+      }));
+  ASSERT_TRUE(fallback_server.Start());
+
+  const GURL post_url = http_server()->GetURL("foo.com", "/post-target");
+  const GURL fallback_url = fallback_server.GetURL("bar.com", "/fallback.html");
+
+  auto failure_interceptor = std::make_unique<content::URLLoaderInterceptor>(
+      base::BindLambdaForTesting(
+          [&](content::URLLoaderInterceptor::RequestParams* params) {
+            if (params->url_request.url == post_url) {
+              params->client->OnComplete(network::URLLoaderCompletionStatus(
+                  net::ERR_CONNECTION_RESET));
+              return true;
+            }
+            return false;
+          }));
+
+  auto* contents = GetBrowser()->GetTabStripModel()->GetActiveWebContents();
+  content::TestNavigationManager nav_manager(contents, post_url);
+
+  content::NavigationController::LoadURLParams params(post_url);
+  params.load_type = content::NavigationController::LOAD_TYPE_HTTP_POST;
+  params.post_data = network::ResourceRequestBody::CreateFromCopyOfBytes(
+      base::as_byte_span(std::string_view("key=value")));
+  params.extra_headers = "Content-Type: application/x-www-form-urlencoded";
+  contents->GetController().LoadURLWithParams(params);
+
+  ASSERT_TRUE(nav_manager.WaitForRequestStart());
+
+  auto* tab_helper = HttpsOnlyModeTabHelper::FromWebContents(contents);
+  ASSERT_TRUE(tab_helper);
+  tab_helper->set_is_navigation_upgraded(true);
+  tab_helper->set_fallback_url(fallback_url);
+
+  nav_manager.ResumeNavigation();
+  ASSERT_TRUE(nav_manager.WaitForNavigationFinished());
+
+  EXPECT_TRUE(nav_manager.was_committed());
+  EXPECT_FALSE(nav_manager.was_successful());
+  EXPECT_EQ(content::PAGE_TYPE_ERROR,
+            contents->GetController().GetLastCommittedEntry()->GetPageType());
+  EXPECT_EQ(post_url, contents->GetLastCommittedURL());
+  EXPECT_NE(fallback_url, contents->GetLastCommittedURL());
+  EXPECT_EQ(0, fallback_request_count.load());
 }
 
 // Tests that if an HTTPS navigation redirects to HTTP on a different host, it
@@ -3494,11 +3617,11 @@ IN_PROC_BROWSER_TEST_P(HttpsUpgradesBrowserTest, crbug1431026) {
 // HTTP allowlist is cleared.
 IN_PROC_BROWSER_TEST_P(HttpsUpgradesBrowserTest,
                        TogglingSettingClearsAllowlist) {
-  // The allowlist in an Incognito window is in-memory only, and is not cleared
-  // when the main profile's pref changes.
+  // The allowlist in an Incognito or Isolated Mode window is in-memory only,
+  // and is not cleared when the main profile's pref changes.
   // TODO(crbug.com/40937027): Add a test to cover the Incognito allowlisting
   // behavior explicitly.
-  if (IsIncognito()) {
+  if (IsIncognitoOrIsolatedBrowser()) {
     return;
   }
 
@@ -3549,8 +3672,9 @@ IN_PROC_BROWSER_TEST_P(HttpsUpgradesBrowserTest,
 // Regression test for crbug.com/40949400.
 IN_PROC_BROWSER_TEST_P(HttpsUpgradesBrowserTest,
                        IncognitoHasSeparateAllowlist) {
-  // This test only covers the case of HFM-in-Incognito.
-  if (!IsIncognito()) {
+  // This test only covers the cases of HFM-in-Incognito and
+  // HFM-in-Isolated-Mode.
+  if (!IsIncognitoOrIsolatedBrowser()) {
     return;
   }
   // In a regular window, add a host to the HTTP allowlist.
@@ -3586,10 +3710,10 @@ IN_PROC_BROWSER_TEST_P(HttpsUpgradesBrowserTest,
   // Simulate the full URL was typed with an http scheme.
   content::TestNavigationObserver nav_observer(contents, 1);
   omnibox_client->OnAutocompleteAccept(
-      http_url, nullptr, WindowOpenDisposition::CURRENT_TAB,
-      ui::PAGE_TRANSITION_TYPED, AutocompleteMatchType::URL_WHAT_YOU_TYPED,
-      base::TimeTicks(), false, true, std::u16string(), AutocompleteMatch(),
-      AutocompleteMatch());
+      http_url, nullptr, ui::mojom::WindowOpenDisposition::kCurrentTab,
+      ui::PAGE_TRANSITION_TYPED,
+      omnibox::AutocompleteMatchType::kUrlWhatYouTyped, base::TimeTicks(),
+      false, true, std::u16string(), AutocompleteMatch(), AutocompleteMatch());
   nav_observer.Wait();
 
   if (IsStrictInterstitialEnabledForTest()) {
@@ -3619,8 +3743,8 @@ IN_PROC_BROWSER_TEST_P(HttpsUpgradesBrowserTest,
   // Simulate the full URL was autocompleted with an http scheme.
   content::TestNavigationObserver nav_observer(contents, 1);
   omnibox_client->OnAutocompleteAccept(
-      http_url, nullptr, WindowOpenDisposition::CURRENT_TAB,
-      ui::PAGE_TRANSITION_TYPED, AutocompleteMatchType::NAVSUGGEST,
+      http_url, nullptr, ui::mojom::WindowOpenDisposition::kCurrentTab,
+      ui::PAGE_TRANSITION_TYPED, omnibox::AutocompleteMatchType::kNavsuggest,
       base::TimeTicks(), false, false, std::u16string(), AutocompleteMatch(),
       AutocompleteMatch());
   nav_observer.Wait();
@@ -3654,10 +3778,10 @@ IN_PROC_BROWSER_TEST_P(HttpsUpgradesBrowserTest,
   // Simulate the full URL was typed with an http scheme.
   content::TestNavigationObserver nav_observer(contents, 1);
   omnibox_client->OnAutocompleteAccept(
-      http_url, nullptr, WindowOpenDisposition::CURRENT_TAB,
-      ui::PAGE_TRANSITION_TYPED, AutocompleteMatchType::URL_WHAT_YOU_TYPED,
-      base::TimeTicks(), false, true, std::u16string(), AutocompleteMatch(),
-      AutocompleteMatch());
+      http_url, nullptr, ui::mojom::WindowOpenDisposition::kCurrentTab,
+      ui::PAGE_TRANSITION_TYPED,
+      omnibox::AutocompleteMatchType::kUrlWhatYouTyped, base::TimeTicks(),
+      false, true, std::u16string(), AutocompleteMatch(), AutocompleteMatch());
   nav_observer.Wait();
 
   // URL should not have been upgraded, and site should now be in the allowlist.
@@ -3701,10 +3825,10 @@ IN_PROC_BROWSER_TEST_P(HttpsUpgradesBrowserTest,
   // through bar.com and baz.com.
   content::TestNavigationObserver nav_observer(contents, 1);
   omnibox_client->OnAutocompleteAccept(
-      initial_url, nullptr, WindowOpenDisposition::CURRENT_TAB,
-      ui::PAGE_TRANSITION_TYPED, AutocompleteMatchType::URL_WHAT_YOU_TYPED,
-      base::TimeTicks(), false, true, std::u16string(), AutocompleteMatch(),
-      AutocompleteMatch());
+      initial_url, nullptr, ui::mojom::WindowOpenDisposition::kCurrentTab,
+      ui::PAGE_TRANSITION_TYPED,
+      omnibox::AutocompleteMatchType::kUrlWhatYouTyped, base::TimeTicks(),
+      false, true, std::u16string(), AutocompleteMatch(), AutocompleteMatch());
   nav_observer.Wait();
 
   // None of the hops should have been upgraded.
@@ -3842,11 +3966,11 @@ IN_PROC_BROWSER_TEST_F(
   // Simulate a typed schemeless navigation.
   content::TestNavigationObserver nav_observer(contents, 1);
   omnibox_client->OnAutocompleteAccept(
-      http_url, nullptr, WindowOpenDisposition::CURRENT_TAB,
+      http_url, nullptr, ui::mojom::WindowOpenDisposition::kCurrentTab,
       ui::PageTransitionFromInt(ui::PAGE_TRANSITION_TYPED |
                                 ui::PAGE_TRANSITION_FROM_ADDRESS_BAR),
-      AutocompleteMatchType::URL_WHAT_YOU_TYPED, base::TimeTicks(), true, false,
-      std::u16string(), AutocompleteMatch(), AutocompleteMatch());
+      omnibox::AutocompleteMatchType::kUrlWhatYouTyped, base::TimeTicks(), true,
+      false, std::u16string(), AutocompleteMatch(), AutocompleteMatch());
   nav_observer.Wait();
 
   // The navigation should have been upgraded to HTTPS, and failed there.
@@ -3892,11 +4016,11 @@ IN_PROC_BROWSER_TEST_F(
   // Simulate a typed schemeless navigation.
   content::TestNavigationObserver nav_observer(contents, 1);
   omnibox_client->OnAutocompleteAccept(
-      http_url, nullptr, WindowOpenDisposition::CURRENT_TAB,
+      http_url, nullptr, ui::mojom::WindowOpenDisposition::kCurrentTab,
       ui::PageTransitionFromInt(ui::PAGE_TRANSITION_TYPED |
                                 ui::PAGE_TRANSITION_FROM_ADDRESS_BAR),
-      AutocompleteMatchType::URL_WHAT_YOU_TYPED, base::TimeTicks(), true, false,
-      std::u16string(), AutocompleteMatch(), AutocompleteMatch());
+      omnibox::AutocompleteMatchType::kUrlWhatYouTyped, base::TimeTicks(), true,
+      false, std::u16string(), AutocompleteMatch(), AutocompleteMatch());
   nav_observer.Wait();
 
   // The navigation should have been upgraded to HTTPS, failed (cert error), and
@@ -3944,11 +4068,11 @@ IN_PROC_BROWSER_TEST_F(
   // Simulate a typed schemeless navigation.
   content::TestNavigationObserver nav_observer(contents, 1);
   omnibox_client->OnAutocompleteAccept(
-      http_url, nullptr, WindowOpenDisposition::CURRENT_TAB,
+      http_url, nullptr, ui::mojom::WindowOpenDisposition::kCurrentTab,
       ui::PageTransitionFromInt(ui::PAGE_TRANSITION_TYPED |
                                 ui::PAGE_TRANSITION_FROM_ADDRESS_BAR),
-      AutocompleteMatchType::URL_WHAT_YOU_TYPED, base::TimeTicks(), true, false,
-      std::u16string(), AutocompleteMatch(), AutocompleteMatch());
+      omnibox::AutocompleteMatchType::kUrlWhatYouTyped, base::TimeTicks(), true,
+      false, std::u16string(), AutocompleteMatch(), AutocompleteMatch());
   nav_observer.Wait();
 
   // The navigation should have been upgraded to HTTPS, and succeeded.
@@ -4005,11 +4129,11 @@ IN_PROC_BROWSER_TEST_F(
   // Simulate a typed schemeless navigation.
   content::TestNavigationObserver nav_observer(contents, 1);
   omnibox_client->OnAutocompleteAccept(
-      http_url, nullptr, WindowOpenDisposition::CURRENT_TAB,
+      http_url, nullptr, ui::mojom::WindowOpenDisposition::kCurrentTab,
       ui::PageTransitionFromInt(ui::PAGE_TRANSITION_TYPED |
                                 ui::PAGE_TRANSITION_FROM_ADDRESS_BAR),
-      AutocompleteMatchType::URL_WHAT_YOU_TYPED, base::TimeTicks(), true, false,
-      std::u16string(), AutocompleteMatch(), AutocompleteMatch());
+      omnibox::AutocompleteMatchType::kUrlWhatYouTyped, base::TimeTicks(), true,
+      false, std::u16string(), AutocompleteMatch(), AutocompleteMatch());
   nav_observer.Wait();
 
   // The navigation should have been upgraded to HTTPS, failed, and fell back to
@@ -4058,11 +4182,11 @@ IN_PROC_BROWSER_TEST_F(
   // Simulate a typed schemeless navigation.
   content::TestNavigationObserver nav_observer(contents, 1);
   omnibox_client->OnAutocompleteAccept(
-      http_url, nullptr, WindowOpenDisposition::CURRENT_TAB,
+      http_url, nullptr, ui::mojom::WindowOpenDisposition::kCurrentTab,
       ui::PageTransitionFromInt(ui::PAGE_TRANSITION_TYPED |
                                 ui::PAGE_TRANSITION_FROM_ADDRESS_BAR),
-      AutocompleteMatchType::URL_WHAT_YOU_TYPED, base::TimeTicks(), true, false,
-      std::u16string(), AutocompleteMatch(), AutocompleteMatch());
+      omnibox::AutocompleteMatchType::kUrlWhatYouTyped, base::TimeTicks(), true,
+      false, std::u16string(), AutocompleteMatch(), AutocompleteMatch());
   nav_observer.Wait();
 
   // The navigation should have been upgraded to HTTPS, failed (timeout), and
@@ -4139,11 +4263,11 @@ IN_PROC_BROWSER_TEST_F(
   // Simulate a typed schemeless navigation.
   content::TestNavigationObserver nav_observer(contents, 1);
   omnibox_client->OnAutocompleteAccept(
-      http_url, nullptr, WindowOpenDisposition::CURRENT_TAB,
+      http_url, nullptr, ui::mojom::WindowOpenDisposition::kCurrentTab,
       ui::PageTransitionFromInt(ui::PAGE_TRANSITION_TYPED |
                                 ui::PAGE_TRANSITION_FROM_ADDRESS_BAR),
-      AutocompleteMatchType::URL_WHAT_YOU_TYPED, base::TimeTicks(), true, false,
-      std::u16string(), AutocompleteMatch(), AutocompleteMatch());
+      omnibox::AutocompleteMatchType::kUrlWhatYouTyped, base::TimeTicks(), true,
+      false, std::u16string(), AutocompleteMatch(), AutocompleteMatch());
   nav_observer.Wait();
 
   // The navigation should have been upgraded to HTTPS, and failed there.
@@ -4184,11 +4308,11 @@ IN_PROC_BROWSER_TEST_F(
   // Simulate a typed schemeless navigation.
   content::TestNavigationObserver nav_observer(contents, 1);
   omnibox_client->OnAutocompleteAccept(
-      http_url, nullptr, WindowOpenDisposition::CURRENT_TAB,
+      http_url, nullptr, ui::mojom::WindowOpenDisposition::kCurrentTab,
       ui::PageTransitionFromInt(ui::PAGE_TRANSITION_TYPED |
                                 ui::PAGE_TRANSITION_FROM_ADDRESS_BAR),
-      AutocompleteMatchType::URL_WHAT_YOU_TYPED, base::TimeTicks(), true, false,
-      std::u16string(), AutocompleteMatch(), AutocompleteMatch());
+      omnibox::AutocompleteMatchType::kUrlWhatYouTyped, base::TimeTicks(), true,
+      false, std::u16string(), AutocompleteMatch(), AutocompleteMatch());
   nav_observer.Wait();
 
   // The navigation should have been upgraded to HTTPS, failed (cert error), and
@@ -4287,8 +4411,7 @@ void HttpsUpgradesBrowserTest::EnableCaptivePortalDetection(
 IN_PROC_BROWSER_TEST_P(
     HttpsUpgradesBrowserTest,
     CaptivePortal_LoginPageWithValidSSL_ShouldNotUpgradeUnlessInterstitialEnabled) {
-  if (https_upgrades_test_type() ==
-      HttpsUpgradesTestType::kHttpsFirstModeIncognito) {
+  if (IsIncognitoOrIsolatedBrowser()) {
     return;
   }
   auto interceptor =
@@ -4354,8 +4477,7 @@ IN_PROC_BROWSER_TEST_P(
 IN_PROC_BROWSER_TEST_P(
     HttpsUpgradesBrowserTest,
     CaptivePortal_LoginPageWithoutValidSSL_ShouldNotUpgradeUnlessInterstitialEnabled) {
-  if (https_upgrades_test_type() ==
-      HttpsUpgradesTestType::kHttpsFirstModeIncognito) {
+  if (IsIncognitoOrIsolatedBrowser()) {
     return;
   }
   auto interceptor =
@@ -4738,7 +4860,7 @@ INSTANTIATE_TEST_SUITE_P(
 IN_PROC_BROWSER_TEST_P(
     HttpsUpgradesHeuristicsWithoutBalancedModeBrowserTest,
     UrlWithHttpScheme_BrokenSSL_SiteEngagementHeuristicWithoutBalancedMode_ShouldIgnore) {
-  ASSERT_FALSE(IsIncognito() || IsHttpsFirstModePrefEnabled());
+  ASSERT_FALSE(IsIncognitoOrIsolatedBrowser() || IsHttpsFirstModePrefEnabled());
 
   // Disable the testing port configuration, as this test doesn't use the
   // EmbeddedTestServer.
@@ -5075,6 +5197,7 @@ IN_PROC_BROWSER_TEST_F(HttpsUpgradesSilentFallbackDelayTest,
   EXPECT_EQ(http_url, contents->GetLastCommittedURL());
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 // Fixture for testing interactions between HTTPS-Upgrades and Safe Browsing.
 class HttpsUpgradesSafeBrowsingTest : public InProcessBrowserTest {
  public:
@@ -5147,8 +5270,9 @@ class HttpsUpgradesSafeBrowsingTest : public InProcessBrowserTest {
 // Tests that if a navigation gets upgraded and the resulting URL is blocked by
 // Safe Browsing, we don't trigger fallback to HTTP and instead show the Safe
 // Browsing interstitial. Regression test for crbug.com/443741921.
+// TODO(crbug.com/553440870): Re-enable this test.
 IN_PROC_BROWSER_TEST_F(HttpsUpgradesSafeBrowsingTest,
-                       SafeBrowsingBlock_ShouldNotTriggerHFM) {
+                       DISABLED_SafeBrowsingBlock_ShouldNotTriggerHFM) {
   GURL http_url = http_server_.GetURL("malicious.com", "/simple.html");
   GURL https_url = https_server_.GetURL("malicious.com", "/simple.html");
 
@@ -5177,4 +5301,99 @@ IN_PROC_BROWSER_TEST_F(HttpsUpgradesSafeBrowsingTest,
   // Verify that the browser stayed on the HTTPS URL and did not fallback to
   // HTTP.
   EXPECT_EQ(https_url, contents->GetVisibleURL());
+}
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+
+class HttpsUpgradesPrerenderBrowserTest : public InProcessBrowserTest {
+ public:
+  HttpsUpgradesPrerenderBrowserTest()
+      : prerender_helper_(base::BindRepeating(
+            &HttpsUpgradesPrerenderBrowserTest::web_contents,
+            base::Unretained(this))) {
+    feature_list_.InitAndEnableFeature(features::kHttpsUpgrades);
+  }
+  ~HttpsUpgradesPrerenderBrowserTest() override = default;
+
+  void SetUpOnMainThread() override {
+    mock_cert_verifier_.mock_cert_verifier()->set_default_result(net::OK);
+    host_resolver()->AddRule("*", "127.0.0.1");
+
+    http_server_.AddDefaultHandlers(GetChromeTestDataDir());
+    https_server_.AddDefaultHandlers(GetChromeTestDataDir());
+    ASSERT_TRUE(http_server_.Start());
+    ASSERT_TRUE(https_server_.Start());
+
+    HttpsUpgradesInterceptor::SetHttpsPortForTesting(https_server_.port());
+    HttpsUpgradesInterceptor::SetHttpPortForTesting(http_server_.port());
+  }
+
+  void TearDownOnMainThread() override {
+    HttpsUpgradesInterceptor::SetHttpsPortForTesting(0);
+    HttpsUpgradesInterceptor::SetHttpPortForTesting(0);
+  }
+
+  void SetUpCommandLine(base::CommandLine* command_line) override {
+    mock_cert_verifier_.SetUpCommandLine(command_line);
+  }
+
+  void SetUpInProcessBrowserTestFixture() override {
+    mock_cert_verifier_.SetUpInProcessBrowserTestFixture();
+  }
+
+  void TearDownInProcessBrowserTestFixture() override {
+    mock_cert_verifier_.TearDownInProcessBrowserTestFixture();
+  }
+
+ protected:
+  content::WebContents* web_contents() {
+    return browser()->GetTabStripModel()->GetActiveWebContents();
+  }
+
+  content::test::PrerenderTestHelper prerender_helper_;
+  base::test::ScopedFeatureList feature_list_;
+  net::EmbeddedTestServer http_server_{net::EmbeddedTestServer::TYPE_HTTP};
+  net::EmbeddedTestServer https_server_{net::EmbeddedTestServer::TYPE_HTTPS};
+  content::ContentMockCertVerifier mock_cert_verifier_;
+};
+
+// Tests that upgrading a prerender navigation does not write upgrade state to
+// the per-tab HttpsOnlyModeTabHelper.
+IN_PROC_BROWSER_TEST_F(HttpsUpgradesPrerenderBrowserTest,
+                       Prerender_DoesNotSetTabUpgradeState) {
+  const GURL initial_url = http_server_.GetURL("foo.com", "/empty.html");
+  const GURL prerender_url = http_server_.GetURL("foo.com", "/simple.html");
+
+  // Temporarily allow HTTP for "foo.com" so the initial navigation commits
+  // over HTTP, then clear the allowlist so the same-origin HTTP prerender
+  // triggers an upgrade attempt.
+  auto* state = static_cast<StatefulSSLHostStateDelegate*>(
+      browser()->GetProfile()->GetSSLHostStateDelegate());
+  ASSERT_TRUE(state);
+  state->AllowHttpForHost(
+      initial_url.GetHost(),
+      web_contents()->GetPrimaryMainFrame()->GetStoragePartition());
+
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), initial_url));
+  ASSERT_EQ(initial_url, web_contents()->GetLastCommittedURL());
+
+  state->ClearHttpsOnlyModeAllowlist();
+  ASSERT_FALSE(state->IsHttpAllowedForHost(
+      prerender_url.GetHost(),
+      web_contents()->GetPrimaryMainFrame()->GetStoragePartition()));
+
+  base::HistogramTester histograms;
+  content::TestNavigationManager nav_manager(web_contents(), prerender_url);
+  prerender_helper_.AddPrerenderAsync(prerender_url);
+  // The prerender may be cancelled after the upgrade (http -> https is
+  // cross-site/cross-origin without Supports-Loading-Mode) and that's fine;
+  // verify the upgrade actually occurred before checking tab helper state.
+  ASSERT_TRUE(nav_manager.WaitForNavigationFinished());
+
+  histograms.ExpectBucketCount(kNavigationRequestSecurityLevelHistogram,
+                               NavigationRequestSecurityLevel::kUpgraded, 1);
+
+  auto* tab_helper = HttpsOnlyModeTabHelper::FromWebContents(web_contents());
+  ASSERT_TRUE(tab_helper);
+  EXPECT_FALSE(tab_helper->is_navigation_upgraded());
+  EXPECT_TRUE(tab_helper->fallback_url().is_empty());
 }

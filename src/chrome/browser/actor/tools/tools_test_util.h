@@ -5,14 +5,17 @@
 #ifndef CHROME_BROWSER_ACTOR_TOOLS_TOOLS_TEST_UTIL_H_
 #define CHROME_BROWSER_ACTOR_TOOLS_TOOLS_TEST_UTIL_H_
 
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "base/command_line.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/memory/weak_ptr.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
+#include "build/build_config.h"
 #include "chrome/browser/actor/actor_task.h"
 #include "chrome/browser/actor/tools/tool_delegate.h"
 #include "chrome/test/base/platform_browser_test.h"
@@ -20,9 +23,13 @@
 #include "components/password_manager/core/browser/actor_login/actor_login_quality_logger_interface.h"
 #include "components/password_manager/core/browser/actor_login/actor_login_service.h"
 #include "components/password_manager/core/browser/actor_login/actor_login_types.h"
+#include "content/public/browser/frame_tree_node_id.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/webid/identity_credential_source.h"
 #include "testing/gmock/include/gmock/gmock.h"
+
+class GURL;
+class TabListInterface;
 
 namespace content {
 class WebContents;
@@ -102,17 +109,21 @@ class MockToolDelegate : public ToolDelegate {
               (std::unique_ptr<ToolRequest>),
               (override));
   MOCK_METHOD(void,
-              AddTab,
-              (tabs::TabHandle,
+              AddActorSurface,
+              (ActorSurfaceHandle,
                bool,
                base::OnceCallback<void(mojom::ActionResultPtr)>),
               (override));
-  MOCK_METHOD(bool, HasTab, (tabs::TabHandle), (override));
-  MOCK_METHOD(void, RemoveTab, (tabs::TabHandle), (override));
+  MOCK_METHOD(bool, HasActorSurface, (ActorSurfaceHandle), (override));
+  MOCK_METHOD(void, RemoveActorSurface, (ActorSurfaceHandle), (override));
   MOCK_METHOD(void, FailCurrentTool, (mojom::ActionResultCode), (override));
   MOCK_METHOD(base::WeakPtr<actor_login::ActionSequenceDelegate>,
               GetActionSequenceDelegate,
               (),
+              (override));
+  MOCK_METHOD(void,
+              OnActionTargetFrameResolved,
+              (content::RenderFrameHost&),
               (override));
 };
 
@@ -151,6 +162,12 @@ class MockActorLoginService : public actor_login::ActorLoginService {
 
   void SetLoginStatus(actor_login::LoginStatusResultOrError login_status);
 
+  // Makes `AttemptLogin()` report `frame_ids` as the frames it fills, before
+  // replying. Otherwise, the frame filling started callback is saved for
+  // `last_frame_filling_started_cb()`.
+  void SetFramesReportedAsFilled(
+      std::vector<content::FrameTreeNodeId> frame_ids);
+
   using FederatedLoginResumeCallback =
       base::OnceCallback<void(content::webid::FederatedLoginResult)>;
   using FederatedLoginDelayCallback =
@@ -172,6 +189,8 @@ class MockActorLoginService : public actor_login::ActorLoginService {
 
   actor_login::CredentialsOrError credentials_;
   actor_login::LoginStatusResultOrError login_status_;
+  std::optional<std::vector<content::FrameTreeNodeId>>
+      frames_reported_as_filled_;
 
   base::WeakPtr<actor_login::ActionSequenceDelegate> action_sequence_delegate_;
   base::CallbackListSubscription action_sequence_subscription_;
@@ -193,6 +212,9 @@ class ActorToolsTest : public PlatformBrowserTest {
   ActorToolsTest& operator=(const ActorToolsTest&) = delete;
   ~ActorToolsTest() override;
 
+  // Skips the test, before the browser is launched, on OS versions where
+  // actor isn't supported.
+  void SetUp() override;
   void SetUpOnMainThread() override;
   void SetUpCommandLine(base::CommandLine* command_line) override;
   void TearDownOnMainThread() override;
@@ -203,6 +225,14 @@ class ActorToolsTest : public PlatformBrowserTest {
   content::WebContents* web_contents();
   tabs::TabInterface* active_tab();
   content::RenderFrameHost* main_frame();
+
+  // The tab list of the window containing `active_tab()`.
+  TabListInterface* tab_list();
+
+  // Opens `url` in a new tab in the current window, waits for it to load, and
+  // makes it the active tab. Fails the test on error.
+  void OpenForegroundTab(const GURL& url);
+
   ExecutionEngine& execution_engine();
   ActorKeyedService& actor_keyed_service() const;
   ActorTask& actor_task() const;
@@ -222,6 +252,7 @@ class ActorToolsTest : public PlatformBrowserTest {
   base::test::ScopedFeatureList scoped_feature_list_;
   base::HistogramTester histogram_tester_for_init_;
   base::ScopedTempDir temp_dir_;
+  bool previous_suppress_confirm_dialog_ = false;
 };
 
 gfx::RectF GetBoundingClientRect(content::RenderFrameHost& rfh,

@@ -21,8 +21,6 @@ import android.provider.Browser;
 
 import androidx.annotation.VisibleForTesting;
 
-import java.util.Collections;
-
 import org.jni_zero.CalledByNative;
 import org.jni_zero.JniType;
 
@@ -50,6 +48,8 @@ import org.chromium.components.browser_ui.notifications.NotificationWrapper;
 import org.chromium.components.browser_ui.notifications.NotificationWrapperBuilder;
 import org.chromium.components.browser_ui.notifications.PendingIntentProvider;
 import org.chromium.components.external_intents.ExternalNavigationHandler;
+
+import java.util.Collections;
 
 /**
  * Manages all SendTabToSelf related notifications for Android. This includes displaying, handling
@@ -128,9 +128,11 @@ public class NotificationManager {
      * Opens the URI in the matching native app, if there is one.
      *
      * @param uri The URI to open.
+     * @param entryPoint The UI entry point that triggered the native app launch.
      * @return true if the native app was launched, false otherwise.
      */
-    public static boolean openInNativeAppIfPossible(@Nullable Uri uri) {
+    public static boolean openInNativeAppIfPossible(
+            @Nullable Uri uri, @NativeAppOpenEntryPoint int entryPoint) {
         if (!canOpenInNativeApp(uri)) {
             return false;
         }
@@ -138,7 +140,11 @@ public class NotificationManager {
         Intent intent = new Intent(Intent.ACTION_VIEW, uri);
         ExternalNavigationHandler.sanitizeQueryIntentActivitiesIntent(intent);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        return IntentUtils.safeStartActivity(context, intent);
+        if (!IntentUtils.safeStartActivity(context, intent)) {
+            return false;
+        }
+        SendTabToSelfMetricsRecorder.recordOpenedInNativeApp(entryPoint);
+        return true;
     }
 
     /**
@@ -157,7 +163,7 @@ public class NotificationManager {
             @Nullable Uri uri,
             @Nullable String scrollToTextFragment,
             byte @Nullable [] pageContext) {
-        if (openInNativeAppIfPossible(uri)) {
+        if (openInNativeAppIfPossible(uri, NativeAppOpenEntryPoint.MOBILE_NOTIFICATION)) {
             return;
         }
 
@@ -173,15 +179,11 @@ public class NotificationManager {
                         .putExtra(WebappConstants.REUSE_URL_MATCHING_TAB_ELSE_NEW_TAB, true)
                         .putExtra(IntentHandler.EXTRA_FROM_SEND_TAB_TO_SELF, true);
 
-        if (scrollToTextFragment != null
-                && ChromeFeatureList.isEnabled(
-                        ChromeFeatureList.SEND_TAB_TO_SELF_PROPAGATE_SCROLL_POSITION)) {
+        if (scrollToTextFragment != null) {
             intent.putExtra(IntentHandler.EXTRA_SCROLL_TO_TEXT_FRAGMENT, scrollToTextFragment);
         }
 
-        if (pageContext != null
-                && ChromeFeatureList.isEnabled(
-                        ChromeFeatureList.SEND_TAB_TO_SELF_PROPAGATE_FORM_FIELDS)) {
+        if (pageContext != null) {
             intent.putExtra(IntentHandler.EXTRA_SEND_TAB_TO_SELF_PAGE_CONTEXT, pageContext);
         }
 
@@ -296,14 +298,10 @@ public class NotificationManager {
                         .setData(uri)
                         .setAction(NOTIFICATION_ACTION_TAP)
                         .putExtra(NOTIFICATION_GUID_EXTRA, guid);
-        if (scrollToTextFragment != null
-                && ChromeFeatureList.isEnabled(
-                        ChromeFeatureList.SEND_TAB_TO_SELF_PROPAGATE_SCROLL_POSITION)) {
+        if (scrollToTextFragment != null) {
             tapIntent.putExtra(IntentHandler.EXTRA_SCROLL_TO_TEXT_FRAGMENT, scrollToTextFragment);
         }
-        if (pageContext != null
-                && ChromeFeatureList.isEnabled(
-                        ChromeFeatureList.SEND_TAB_TO_SELF_PROPAGATE_FORM_FIELDS)) {
+        if (pageContext != null) {
             tapIntent.putExtra(IntentHandler.EXTRA_SEND_TAB_TO_SELF_PAGE_CONTEXT, pageContext);
         }
 

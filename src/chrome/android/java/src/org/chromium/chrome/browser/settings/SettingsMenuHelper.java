@@ -8,6 +8,7 @@ import static org.chromium.build.NullUtil.assumeNonNull;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.text.TextUtils;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
@@ -42,6 +43,13 @@ import org.chromium.components.browser_ui.util.TraceEventVectorDrawableCompat;
 public class SettingsMenuHelper {
     /** Delegate for handling settings menu actions. */
     public interface Delegate {
+        /**
+         * Returns whether settings is being shown in a browser tab. The value is fixed for the
+         * lifetime of the host, so it does not change when the screen width changes (e.g. the
+         * device is folded or unfolded).
+         */
+        boolean isShownInTab();
+
         /** Returns the current main fragment. */
         @Nullable Fragment getMainFragment();
 
@@ -69,10 +77,11 @@ public class SettingsMenuHelper {
      *
      * @param menu The Menu to populate.
      * @param activity The Activity hosting the menu.
+     * @param delegate The Delegate to provide the host state.
      */
-    public static void onCreateOptionsMenu(Menu menu, Activity activity) {
-        // SettingsInTab does not have a help icon / options menu.
-        if (SettingsInTab.isEnabled()) return;
+    public static void onCreateOptionsMenu(Menu menu, Activity activity, Delegate delegate) {
+        // Settings shown in a tab does not have a help icon / options menu.
+        if (delegate.isShownInTab()) return;
 
         // By default, every screen in Settings shows a "Help & feedback" menu item.
         MenuItem help =
@@ -90,9 +99,10 @@ public class SettingsMenuHelper {
      * Helper to prepare the options menu.
      *
      * @param menu The Menu to prepare.
+     * @param delegate The Delegate to provide the host state.
      */
-    public static void onPrepareOptionsMenu(Menu menu) {
-        if (SettingsInTab.isEnabled()) {
+    public static void onPrepareOptionsMenu(Menu menu, Delegate delegate) {
+        if (delegate.isShownInTab()) {
             removeHelpMenuItems(menu);
         }
         for (int i = 0; i < menu.size(); i++) {
@@ -105,7 +115,7 @@ public class SettingsMenuHelper {
 
     /**
      * Removes any help menu items (general, targeted, site settings or editor) from the menu when
-     * SettingsInTab is enabled.
+     * settings is shown in a tab.
      */
     private static void removeHelpMenuItems(Menu menu) {
         menu.removeItem(R.id.menu_id_general_help);
@@ -116,7 +126,7 @@ public class SettingsMenuHelper {
 
     /**
      * Removes menu items whose action view is a {@link SearchView}. Used when the fragment's search
-     * UI is hosted somewhere else (see MultiColumnTitleUpdater), to avoid showing a duplicate
+     * UI is hosted somewhere else (see DetailedPaneSearchController), to avoid showing a duplicate
      * search icon in the toolbar.
      */
     private static void removeSearchMenuItems(Menu menu) {
@@ -133,12 +143,12 @@ public class SettingsMenuHelper {
 
     /**
      * Returns whether the detailed page title hosts the fragment's own search UI. In that case the
-     * search icon lives next to the page title (see MultiColumnTitleUpdater) and must not be
+     * search icon lives next to the page title (see DetailedPaneSearchController) and must not be
      * duplicated in the toolbar. The detailed page title is only visible in two-column layouts.
      */
     private static boolean isSearchShownInDetailedPageTitle(
             @Nullable Fragment mainFragment, Delegate delegate) {
-        if (!SettingsInTab.isEnabled()) return false;
+        if (!delegate.isShownInTab()) return false;
 
         if (!(mainFragment instanceof SearchViewProvider)) return false;
 
@@ -157,23 +167,24 @@ public class SettingsMenuHelper {
         Menu menu = toolbar.getMenu();
         menu.clear();
 
-        onCreateOptionsMenu(menu, activity);
+        onCreateOptionsMenu(menu, activity, delegate);
 
-        // SettingsInTab removes help menu items in onPrepareOptionsMenu(), but we still need
-        // to allow detail pages to add their own menu items (e.g. delete icon for payment cards).
+        // Settings shown in a tab removes help menu items in onPrepareOptionsMenu(), but we still
+        // need to allow detail pages to add their own menu items (e.g. delete icon for payment
+        // cards).
         Fragment mainFragment = delegate.getMainFragment();
         if (mainFragment != null && mainFragment.isAdded() && mainFragment.hasOptionsMenu()) {
             mainFragment.onCreateOptionsMenu(menu, activity.getMenuInflater());
             mainFragment.onPrepareOptionsMenu(menu);
 
-            // The search icon is handled by MultiColumnTitleUpdater because it appears next to
+            // The search icon is handled by DetailedPaneSearchController because it appears next to
             // the detailed page title in two-column layouts.
             if (isSearchShownInDetailedPageTitle(mainFragment, delegate)) {
                 removeSearchMenuItems(menu);
             }
         }
 
-        onPrepareOptionsMenu(menu);
+        onPrepareOptionsMenu(menu, delegate);
     }
 
     /**
@@ -186,6 +197,20 @@ public class SettingsMenuHelper {
      */
     public static boolean onOptionsItemSelected(
             MenuItem item, Activity activity, Delegate delegate) {
+        // In single-column mode, a default detail fragment (e.g. GoogleServicesSettings) is still
+        // attached in the hidden detail pane and sets R.id.menu_id_targeted_help on the toolbar.
+        // When the detail pane is closed (showing only MainSettings), open general settings help
+        // instead of forwarding to the hidden detail fragment.
+        MultiColumnSettings multiColumnSettings = delegate.getMultiColumnSettings();
+        boolean isShowingMainSettingsOnly =
+                multiColumnSettings != null && !multiColumnSettings.isLayoutOpen();
+        if (isShowingMainSettingsOnly && item.getItemId() == R.id.menu_id_targeted_help) {
+            RecordUserAction.record("Settings.MobileHelpAndFeedback");
+            delegate.getHelpAndFeedbackLauncher()
+                    .show(activity, activity.getString(R.string.help_context_settings), null);
+            return true;
+        }
+
         Fragment mainFragment = delegate.getMainFragment();
         if (mainFragment != null && mainFragment.onOptionsItemSelected(item)) {
             if (item.getItemId() == R.id.menu_id_targeted_help) {
@@ -236,18 +261,19 @@ public class SettingsMenuHelper {
 
     /**
      * Configures the navigation icon and click listener on the toolbar based on column layout. The
-     * Chrome logo is shown in multi-column layouts, or in single-column layouts when SettingsInTab
-     * is enabled and showing the top-level main settings. A back button is shown in single-column
-     * layouts otherwise.
+     * Chrome logo is shown in multi-column layouts, or in single-column layouts when settings is
+     * shown in a tab and showing the top-level main settings. A back button is shown in
+     * single-column layouts otherwise.
      */
     public static void updateNavigationIcon(
             Toolbar toolbar,
             Activity activity,
+            boolean shownInTab,
             boolean show,
             boolean isMultiColumn,
             boolean isMainSettings) {
         if (show) {
-            if (isMultiColumn || (SettingsInTab.isEnabled() && isMainSettings)) {
+            if (isMultiColumn || (shownInTab && isMainSettings)) {
                 // Show the Chrome logo at 32x32 dp without tinting.
                 toolbar.setNavigationIcon(R.drawable.app_icon_32dp);
                 if (toolbar instanceof MaterialToolbar materialToolbar) {
@@ -271,6 +297,12 @@ public class SettingsMenuHelper {
                             }
                         });
             } else {
+                // Compute whether the navigation icon was a back button before changing it.
+                boolean wasBackButton =
+                        TextUtils.equals(
+                                toolbar.getNavigationContentDescription(),
+                                activity.getString(R.string.back));
+
                 // Show a back button.
                 toolbar.setNavigationIcon(R.drawable.ic_arrow_back_24dp);
                 toolbar.setNavigationOnClickListener(v -> activity.onBackPressed());
@@ -281,8 +313,14 @@ public class SettingsMenuHelper {
                 navigationButton.setClickable(true);
                 navigationButton.setFocusable(true);
                 ViewCompat.setAccessibilityDelegate(navigationButton, null);
-                if (SettingsInTab.isEnabled()) {
-                    requestAccessibilityFocus(navigationButton);
+
+                // Move focus to the back button only when the user navigates to a subpage, that is,
+                // when the toolbar is already on screen and it was showing a different icon. Do not
+                // move focus while the toolbar is being built (e.g. on Activity recreation) or on
+                // repeated layout, title and search updates, because that overrides where the
+                // screen reader wants focus. See crbug.com/556140901.
+                if (shownInTab && !wasBackButton && navigationButton.isAttachedToWindow()) {
+                    focusAndSendAccessibilityEvent(navigationButton);
                 }
             }
         } else {
@@ -328,7 +366,8 @@ public class SettingsMenuHelper {
     private static View getNavigationButtonView(Toolbar toolbar) {
         for (int i = 0; i < toolbar.getChildCount(); i++) {
             View child = toolbar.getChildAt(i);
-            if (child instanceof ImageButton) {
+            if (child instanceof ImageButton imageButton
+                    && imageButton.getDrawable() == toolbar.getNavigationIcon()) {
                 return child;
             }
         }

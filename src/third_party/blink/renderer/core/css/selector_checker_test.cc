@@ -229,7 +229,7 @@ TEST_P(ScopeProximityTest, All) {
   auto* style_rule = DynamicTo<StyleRule>(rule);
   ASSERT_TRUE(style_rule);
 
-  Element* target = GetDocument().getElementById(AtomicString("target"));
+  Element* target = GetElementById("target");
   ASSERT_TRUE(target);
 
   SelectorChecker checker(SelectorChecker::kResolvingStyle);
@@ -265,6 +265,9 @@ constexpr MatchFlags FocusWithin() {
 constexpr MatchFlags Hover() {
   return static_cast<MatchFlags>(MatchFlag::kAffectedByHover);
 }
+constexpr MatchFlags HoverSelector() {
+  return static_cast<MatchFlags>(MatchFlag::kAffectedByNonSubjectHoverSelector);
+}
 
 MatchFlagsTestData result_flags_test_data[] = {
     // clang-format off
@@ -282,9 +285,9 @@ MatchFlagsTestData result_flags_test_data[] = {
     { ":active *", 0 },
     { ":-webkit-drag *", 0 },
     { ":focus-within *", 0 },
-    { ":hover *", 0 },
-    { ":is(:hover) *", 0 },
-    { ":not(:hover) *", 0 },
+    { ":hover *", HoverSelector() },
+    { ":is(:hover) *", HoverSelector() },
+    { ":not(:hover) *", HoverSelector() },
 
     // Within pseudo-classes:
     { ":is(:active, :hover)", Active() | Hover() },
@@ -318,7 +321,7 @@ TEST_P(MatchFlagsTest, All) {
   )HTML");
   UpdateAllLifecyclePhasesForTest();
 
-  Element* element = GetDocument().getElementById(AtomicString("target"));
+  Element* element = GetElementById("target");
   ASSERT_TRUE(element);
 
   CSSSelectorList* selector_list =
@@ -339,7 +342,7 @@ TEST_P(MatchFlagsTest, All) {
   using Bits = std::bitset<sizeof(MatchFlags) * 8>;
 
   SCOPED_TRACE(param.selector);
-  EXPECT_EQ(Bits(param.expected), Bits(result.flags));
+  EXPECT_EQ(Bits(param.expected), Bits(result.flags & ~kPrecomputedHoverMask));
 }
 
 class ImpactTest : public PageTestBase {
@@ -359,15 +362,9 @@ class ImpactTest : public PageTestBase {
     UpdateAllLifecyclePhasesForTest();
   }
 
-  Element& Outer() const {
-    return *GetDocument().getElementById(AtomicString("outer"));
-  }
-  Element& Middle() const {
-    return *GetDocument().getElementById(AtomicString("middle"));
-  }
-  Element& Inner() const {
-    return *GetDocument().getElementById(AtomicString("inner"));
-  }
+  Element& Outer() const { return *GetElementById("outer"); }
+  Element& Middle() const { return *GetElementById("middle"); }
+  Element& Inner() const { return *GetElementById("inner"); }
 
   using Impact = SelectorChecker::Impact;
 
@@ -386,7 +383,7 @@ class ImpactTest : public PageTestBase {
     SelectorChecker::MatchResult result;
     checker.Match(context, result);
 
-    return result.flags;
+    return result.flags & ~kPrecomputedHoverMask;
   }
 };
 
@@ -402,7 +399,7 @@ TEST_F(ImpactTest, HoverSubjectOnly) {
 
 TEST_F(ImpactTest, HoverNonSubjectOnly) {
   MatchFlags flags = Match("#inner:hover", Inner(), Impact::kNonSubject);
-  EXPECT_EQ(0u, flags);
+  EXPECT_EQ(HoverSelector(), flags);
   EXPECT_TRUE(Inner().ChildrenOrSiblingsAffectedByHover());
   EXPECT_FALSE(Middle().ChildrenOrSiblingsAffectedByHover());
   EXPECT_FALSE(Outer().ChildrenOrSiblingsAffectedByHover());
@@ -418,7 +415,7 @@ TEST_F(ImpactTest, HoverBoth) {
 
 TEST_F(ImpactTest, HoverDescendantCombinatorSubject) {
   MatchFlags flags = Match(":hover #inner", Inner(), Impact::kSubject);
-  EXPECT_EQ(0u, flags);
+  EXPECT_EQ(HoverSelector(), flags);
   EXPECT_FALSE(Inner().ChildrenOrSiblingsAffectedByHover());
   EXPECT_TRUE(Middle().ChildrenOrSiblingsAffectedByHover());
   EXPECT_TRUE(Outer().ChildrenOrSiblingsAffectedByHover());
@@ -686,7 +683,7 @@ TEST_P(MatchFlagsShadowTest, Host) {
   )HTML");
   UpdateAllLifecyclePhasesForTest();
 
-  Element* host = GetDocument().getElementById(AtomicString("host"));
+  Element* host = GetElementById("host");
   ASSERT_TRUE(host);
   ASSERT_TRUE(host->GetShadowRoot());
 
@@ -728,18 +725,14 @@ class MatchFlagsScopeTest : public PageTestBase {
   }
 
   void SetStyle(String text) {
-    Element* style = GetDocument().getElementById(AtomicString("style"));
+    Element* style = GetElementById("style");
     DCHECK(style);
     style->setTextContent(text);
     UpdateAllLifecyclePhasesForTest();
   }
 
-  Element& Outer() const {
-    return *GetDocument().getElementById(AtomicString("outer"));
-  }
-  Element& Inner() const {
-    return *GetDocument().getElementById(AtomicString("inner"));
-  }
+  Element& Outer() const { return *GetElementById("outer"); }
+  Element& Inner() const { return *GetElementById("inner"); }
 
   bool AffectedByHover(Element& element) {
     return element.ComputedStyleRef().AffectedByHover();
@@ -1009,7 +1002,7 @@ class PseudoChildMatchTest
   void SetUp() override {
     PageTestBase::SetUp();
     SetHtmlInnerHTML("<div id=a class=b></div>");
-    originating_element_ = GetDocument().getElementById(AtomicString("a"));
+    originating_element_ = GetElementById("a");
     CHECK(originating_element_);
   }
 
@@ -1165,7 +1158,7 @@ TEST_F(EasySelectorCheckerTest, IsEasy) {
   EXPECT_FALSE(IsEasy(".a > .b .c"));
   EXPECT_FALSE(IsEasy(".a ~ .b"));
   EXPECT_FALSE(IsEasy("&"));
-  EXPECT_FALSE(IsEasy(":not(.a)"));
+  EXPECT_TRUE(IsEasy(":not(.a)"));
   EXPECT_TRUE(IsEasy(":not(div)"));
 }
 
@@ -1194,6 +1187,9 @@ TEST_F(EasySelectorCheckerTest, SmokeTest) {
   EXPECT_FALSE(Matches("div#a #c.cls1", "b"));
   EXPECT_FALSE(Matches("#c .cls1", "c"));
   EXPECT_FALSE(Matches("div #a .cls1", "c"));
+  EXPECT_TRUE(Matches(":not(.cls1)", "b"));
+  EXPECT_FALSE(Matches(":not(.cls1)", "c"));
+  EXPECT_TRUE(Matches("div:not(.cls1)", "b"));
 }
 
 class SelectorCheckerTest : public PageTestBase {};
@@ -1207,7 +1203,7 @@ TEST_F(SelectorCheckerTest, PseudoScopeWithoutScope) {
   ASSERT_TRUE(selector_list);
   ASSERT_TRUE(selector_list->First());
 
-  Element* foo = GetDocument().getElementById(AtomicString("foo"));
+  Element* foo = GetElementById("foo");
   ASSERT_TRUE(foo);
 
   SelectorChecker checker(SelectorChecker::kResolvingStyle);
@@ -1220,6 +1216,174 @@ TEST_F(SelectorCheckerTest, PseudoScopeWithoutScope) {
 
   // Don't crash.
   EXPECT_FALSE(checker.Match(context, result));
+}
+
+// Verifies internal MatchResult state (invalidation flags,
+// pseudo_ancestor_index, dynamic_pseudo, custom_highlight_name) and nested
+// ::before::marker backtracking across @scope activations, which cannot be
+// inspected via getComputedStyle in portable web tests.
+TEST_F(SelectorCheckerTest,
+       ScopeActivationPreservesFlagsAndIsolatesPseudoState) {
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>
+      #target::before { content: "x"; display: list-item; }
+      @scope (.a) {
+        #outer:scope #target:not(:scope)::before::marker {
+          unicode-bidi: bidi-override;
+        }
+        :scope:empty :not(:scope):not(:hover) {
+          outline-offset: 5px;
+        }
+      }
+    </style>
+    <div id="outer" class="a outer">
+      <div class="a">
+        <div class="a">
+          <ol><li id="item">item</li></ol>
+          <div id="target"></div>
+          <div id="regular"></div>
+        </div>
+      </div>
+    </div>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  // Multi-level nested @scope roots backtracking over a ::before::marker rule
+  // must not incorrectly advance pseudo_ancestor_index across failed attempts
+  // and must match the outer root.
+  Element* target = GetElementById("target");
+  ASSERT_TRUE(target);
+  PseudoElement* target_before = target->GetPseudoElement(kPseudoIdBefore);
+  ASSERT_TRUE(target_before);
+  PseudoElement* target_nested_marker =
+      target_before->GetPseudoElement(kPseudoIdMarker);
+  ASSERT_TRUE(target_nested_marker);
+  ASSERT_TRUE(target_nested_marker->GetComputedStyle());
+  EXPECT_EQ(UnicodeBidi::kBidiOverride,
+            target_nested_marker->ComputedStyleRef().GetUnicodeBidi());
+
+  Element* item = GetElementById("item");
+  ASSERT_TRUE(item);
+  PseudoElement* item_marker = item->GetPseudoElement(kPseudoIdMarker);
+  ASSERT_TRUE(item_marker);
+
+  Element* regular = GetElementById("regular");
+  ASSERT_TRUE(regular);
+  EXPECT_TRUE(regular->ComputedStyleRef().AffectedByHover());
+
+  auto match_scoped_rule = [&](const char* rule_text, Element& match_element,
+                               SelectorChecker::MatchResult& result) -> bool {
+    auto* scope_rule = DynamicTo<StyleRuleScope>(
+        css_test_helpers::ParseRule(GetDocument(), rule_text));
+    CHECK(scope_rule);
+    CHECK_EQ(1u, scope_rule->ChildRules().size());
+    auto* inner_rule = DynamicTo<StyleRule>(scope_rule->ChildRules()[0].Get());
+    CHECK(inner_rule);
+
+    SelectorChecker checker(SelectorChecker::kResolvingStyle);
+    ElementResolveContext element_context(match_element);
+    StyleScopeFrame style_scope_frame(
+        element_context.GetUltimateOriginatingElementOrSelf(),
+        /*parent=*/nullptr);
+    SelectorChecker::SelectorCheckingContext context{element_context};
+    context.selector = inner_rule->FirstSelector();
+    context.style_scope = &scope_rule->GetStyleScope();
+    context.style_scope_frame = &style_scope_frame;
+    return checker.Match(context, result);
+  };
+
+  // Failed @scope retries preserve invalidation flags without advancing
+  // pseudo_ancestor_index or retaining dynamic_pseudo.
+  {
+    SelectorChecker::MatchResult result;
+    EXPECT_FALSE(
+        match_scoped_rule("@scope (.a) { :not(:scope):not(:hover)::before {} }",
+                          *item_marker, result));
+    EXPECT_TRUE(result.HasFlag(MatchFlag::kAffectedByHover));
+    EXPECT_EQ(kNotFound, result.pseudo_ancestor_index);
+    EXPECT_EQ(kPseudoIdNone, result.dynamic_pseudo);
+  }
+  {
+    SelectorChecker::MatchResult result;
+    EXPECT_FALSE(match_scoped_rule(
+        "@scope (.a) { :scope:empty :not(:scope):not(:hover)::marker {} }",
+        *item_marker, result));
+    EXPECT_TRUE(result.HasFlag(MatchFlag::kAffectedByHover));
+    EXPECT_EQ(kNotFound, result.pseudo_ancestor_index);
+    EXPECT_EQ(kPseudoIdNone, result.dynamic_pseudo);
+  }
+  {
+    SelectorChecker::MatchResult result;
+    EXPECT_FALSE(match_scoped_rule(
+        "@scope (.a) { :scope:empty :not(:scope)::before {} }", *regular,
+        result));
+    EXPECT_EQ(kPseudoIdNone, result.dynamic_pseudo);
+  }
+  // Matching @scope propagates dynamic_pseudo and custom_highlight_name.
+  {
+    SelectorChecker::MatchResult result;
+    EXPECT_TRUE(match_scoped_rule(
+        "@scope (.a) { :not(:scope)::highlight(foo) {} }", *regular, result));
+    EXPECT_EQ(kPseudoIdHighlight, result.dynamic_pseudo);
+    EXPECT_EQ(AtomicString("foo"), AtomicString(result.custom_highlight_name));
+  }
+  // Scope activation at IsLastInComplexSelector() (e.g. @import scope(...))
+  // preserves already-matched dynamic_pseudo.
+  {
+    auto* scope_rule = DynamicTo<StyleRuleScope>(
+        css_test_helpers::ParseRule(GetDocument(), "@scope (.a) {}"));
+    ASSERT_TRUE(scope_rule);
+    auto* style_rule = DynamicTo<StyleRule>(
+        css_test_helpers::ParseRule(GetDocument(), "::before:not(:is()) {}"));
+    ASSERT_TRUE(style_rule);
+
+    SelectorChecker checker(SelectorChecker::kResolvingStyle);
+    ElementResolveContext element_context(*regular);
+    StyleScopeFrame style_scope_frame(*regular, /*parent=*/nullptr);
+    SelectorChecker::SelectorCheckingContext context{element_context};
+    context.selector = style_rule->FirstSelector();
+    context.pseudo_id = kPseudoIdBefore;
+    context.style_scope = &scope_rule->GetStyleScope();
+    context.style_scope_frame = &style_scope_frame;
+
+    SelectorChecker::MatchResult result;
+    EXPECT_TRUE(checker.Match(context, result));
+    EXPECT_EQ(kPseudoIdBefore, result.dynamic_pseudo);
+  }
+}
+
+// Direct uncached check for descendant :has(&) on a PseudoElement, since
+// StyleEngine::RecalcStyle otherwise caches :has() while styling the
+// originating element.
+TEST_F(SelectorCheckerTest,
+       UncachedPseudoHasDoesNotAdvancePseudoAncestorIndex) {
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <ol><li id="item-has" class="has-case"><span>item</span></li></ol>
+  )HTML");
+  UpdateAllLifecyclePhasesForTest();
+
+  Element* item_has = GetElementById("item-has");
+  ASSERT_TRUE(item_has);
+  PseudoElement* marker = item_has->GetPseudoElement(kPseudoIdMarker);
+  ASSERT_TRUE(marker);
+
+  auto* parent_rule = DynamicTo<StyleRule>(css_test_helpers::ParseRule(
+      GetDocument(),
+      "::after, span { li.has-case:has(&)::before:not(:is()) {} }"));
+  ASSERT_TRUE(parent_rule);
+  ASSERT_TRUE(parent_rule->ChildRules());
+  ASSERT_EQ(1u, parent_rule->ChildRules()->size());
+  auto* child_rule =
+      DynamicTo<StyleRule>((*parent_rule->ChildRules())[0].Get());
+  ASSERT_TRUE(child_rule);
+
+  SelectorChecker checker(SelectorChecker::kResolvingStyle);
+  ElementResolveContext element_context(*marker);
+  SelectorChecker::SelectorCheckingContext context{element_context};
+  context.selector = child_rule->FirstSelector();
+  SelectorChecker::MatchResult result;
+  EXPECT_FALSE(checker.Match(context, result));
+  EXPECT_EQ(kNotFound, result.pseudo_ancestor_index);
 }
 
 class LangTest : public PageTestBase {
@@ -1256,11 +1420,9 @@ class LangTest : public PageTestBase {
         <div id="xml-bad-over-good" lang="en"></div>
         <div id="xml-good-over-bad" lang="en_US"></div>
       )HTML");
-    GetDocument()
-        .getElementById(AtomicString("xml-bad-over-good"))
+    GetElementById("xml-bad-over-good")
         ->setAttribute(xml_names::kLangAttr, AtomicString("en_US"));
-    GetDocument()
-        .getElementById(AtomicString("xml-good-over-bad"))
+    GetElementById("xml-good-over-bad")
         ->setAttribute(xml_names::kLangAttr, AtomicString("en"));
     UpdateAllLifecyclePhasesForTest();
   }
@@ -1269,7 +1431,7 @@ class LangTest : public PageTestBase {
     CSSSelectorList* selector_list =
         css_test_helpers::ParseSelectorList(selector_text);
 
-    Element* element = GetDocument().getElementById(AtomicString(element_id));
+    Element* element = GetElementById(element_id);
     DCHECK(element);
 
     SelectorChecker checker(SelectorChecker::kResolvingStyle);

@@ -7,6 +7,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -32,14 +33,13 @@ std::string NormalizeDomain(std::string_view domain);
 // Parses and normalizes a comma-separated allowlist of domains into a set.
 base::flat_set<std::string> ParseAllowlistedDomains(std::string_view allowlist);
 
-// Returns true if `domain` is present in the comma-separated `allowlist`.
-bool IsDomainInAllowlist(std::string_view domain, std::string_view allowlist);
-
 // Interface for the core logic of managing site-specific tokens.
 class SiteTokenProvider {
  public:
-  using TokenUpdateCallback =
-      base::RepeatingCallback<void(std::map<std::string, std::string>)>;
+  // Called with the fetched tokens (possibly empty), or nullopt if the fetch
+  // failed and previously cached tokens should be kept.
+  using TokenUpdateCallback = base::RepeatingCallback<void(
+      std::optional<std::map<std::string, std::string>>)>;
 
   static std::unique_ptr<SiteTokenProvider> Create(
       signin::IdentityManager* identity_manager,
@@ -50,7 +50,7 @@ class SiteTokenProvider {
   // Registers the callback to receive site token updates.
   virtual void SetTokenUpdateCallback(TokenUpdateCallback callback) = 0;
 
-  // Triggers local state synchronization updates.
+  // Fetches fresh tokens and reports the result through the callback.
   virtual void UpdateState() = 0;
 };
 

@@ -5,15 +5,20 @@
 #ifndef CHROME_BROWSER_DOWNLOAD_DOWNLOAD_HISTORY_H_
 #define CHROME_BROWSER_DOWNLOAD_DOWNLOAD_HISTORY_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <set>
+#include <string>
 #include <vector>
 
+#include "base/auto_reset.h"
+#include "base/files/file_path.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/observer_list.h"
+#include "base/time/time.h"
 #include "build/build_config.h"
 #include "components/download/content/public/all_download_item_notifier.h"
 #include "components/download/public/common/download_item.h"
@@ -86,6 +91,16 @@ class DownloadHistory : public download::AllDownloadItemNotifier::Observer {
   // persisted state may not yet have been updated for a download that was
   // restored from history.
   static bool IsPersisted(const download::DownloadItem* item);
+
+  // Returns `path` (as UTF-8) with any trailing " (1)".." (100)" or
+  // " - YYYY-MM-DDTHHMMSS.mmm" uniquifier before the extension removed (e.g.
+  // "/foo/bar (1).pdf" -> "/foo/bar.pdf").
+  static std::string GetPathWithoutUniquifier(const base::FilePath& path);
+
+  // Overrides the minimum number of loaded downloads required to emit
+  // Download.History.HeavyProfile.* histograms.
+  static base::AutoReset<size_t> SetHeavyProfileThresholdForTesting(
+      size_t threshold);
 
   // Neither |manager| nor |history| may be NULL.
   // DownloadService creates DownloadHistory some time after DownloadManager is
@@ -167,6 +182,8 @@ class DownloadHistory : public download::AllDownloadItemNotifier::Observer {
   IdSet removed_while_adding_;
 
   bool initial_history_query_complete_;
+
+  const base::TimeTicks load_start_time_{base::TimeTicks::Now()};
 
   base::ObserverList<Observer>::Unchecked observers_;
 

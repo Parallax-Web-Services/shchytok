@@ -4,9 +4,12 @@
 
 #include "net/socket/connect_job.h"
 
-#include <set>
+#include <optional>
+#include <string>
 #include <utility>
 
+#include "base/check.h"
+#include "base/containers/flat_set.h"
 #include "base/trace_event/trace_event.h"
 #include "net/base/connection_endpoint_metadata.h"
 #include "net/base/net_errors.h"
@@ -102,8 +105,9 @@ ConnectJob::ConnectJob(RequestPriority priority,
 
 ConnectJob::~ConnectJob() {
   // Log end of Connect event if ConnectJob was still in-progress when
-  // destroyed.
-  if (delegate_) {
+  // destroyed. `net_error_` is used instead of `delegate_`, since the delegate
+  // may have been detached.
+  if (!net_error_.has_value()) {
     StopTimerAndLogConnectCompletion(ERR_ABORTED);
   }
   if (top_level_job_) {
@@ -118,6 +122,13 @@ std::unique_ptr<StreamSocket> ConnectJob::PassSocket() {
 void ConnectJob::ChangePriority(RequestPriority priority) {
   priority_ = priority;
   ChangePriorityInternal(priority);
+}
+
+void ConnectJob::DetachDelegate() {
+  // Completion isn't logged until destruction, so subclasses can destroy nested
+  // ConnectJobs that share `net_log_` first, and their events end first.
+  timer_.Stop();
+  delegate_ = nullptr;
 }
 
 int ConnectJob::Connect() {
@@ -177,8 +188,9 @@ bool ConnectJob::IsConnectedViaStaleDns() const {
   return false;
 }
 
-void ConnectJob::SetSocket(std::unique_ptr<StreamSocket> socket,
-                           std::optional<std::set<std::string>> dns_aliases) {
+void ConnectJob::SetSocket(
+    std::unique_ptr<StreamSocket> socket,
+    std::optional<base::flat_set<std::string>> dns_aliases) {
   if (socket) {
     net_log().AddEventReferencingSource(NetLogEventType::CONNECT_JOB_SET_SOCKET,
                                         socket->NetLog().source());
@@ -190,6 +202,9 @@ void ConnectJob::SetSocket(std::unique_ptr<StreamSocket> socket,
 }
 
 void ConnectJob::NotifyDelegateOfCompletion(int rv) {
+  // Not valid after completion or DetachDelegate().
+  CHECK(delegate_);
+
   TRACE_EVENT0(NetTracingCategory(), "ConnectJob::NotifyDelegateOfCompletion");
   // The delegate will own |this|.
   Delegate* delegate = delegate_;
@@ -203,6 +218,8 @@ void ConnectJob::NotifyDelegateOfProxyAuth(
     const HttpResponseInfo& response,
     HttpAuthController* auth_controller,
     base::OnceClosure restart_with_auth_callback) {
+  // Not valid after completion or DetachDelegate().
+  CHECK(delegate_);
   delegate_->OnNeedsProxyAuth(response, auth_controller,
                               std::move(restart_with_auth_callback), this);
 }

@@ -12,23 +12,24 @@
 #import "base/run_loop.h"
 #import "base/test/bind.h"
 #import "base/test/metrics/histogram_tester.h"
+#import "base/test/run_until.h"
 #import "base/test/scoped_feature_list.h"
 #import "components/content_settings/core/browser/host_content_settings_map.h"
 #import "components/prefs/pref_service.h"
 #import "components/prefs/testing_pref_service.h"
 #import "components/safe_browsing/core/browser/db/database_manager.h"
 #import "components/safe_browsing/core/browser/db/sb_database.h"
+#import "components/safe_browsing/core/browser/db/sb_protocol_manager_util.h"
 #import "components/safe_browsing/core/browser/db/sb_test_util.h"
 #import "components/safe_browsing/core/browser/db/util.h"
 #import "components/safe_browsing/core/browser/db/v4_get_hash_protocol_manager.h"
-#import "components/safe_browsing/core/browser/db/v4_protocol_manager_util.h"
 #import "components/safe_browsing/core/browser/db/v5_get_hash_protocol_manager.h"
 #import "components/safe_browsing/core/browser/db/v5_search_hashes_cache.h"
 #import "components/safe_browsing/core/browser/hashprefix_realtime/hash_realtime_service.h"
 #import "components/safe_browsing/core/browser/hashprefix_realtime/ohttp_key_service.h"
 #import "components/safe_browsing/core/browser/realtime/url_lookup_service.h"
 #import "components/safe_browsing/core/browser/safe_browsing_token_fetcher.h"
-#import "components/safe_browsing/core/browser/safe_browsing_url_checker_impl.h"
+#import "components/safe_browsing/core/browser/url_checker/safe_browsing_url_checker_impl.h"
 #import "components/safe_browsing/core/browser/verdict_cache_manager.h"
 #import "components/safe_browsing/core/common/features.h"
 #import "components/safe_browsing/core/common/proto/realtimeapi.pb.h"
@@ -236,10 +237,11 @@ class SafeBrowsingServiceTest : public PlatformTest,
                                 public ::testing::WithParamInterface<bool> {
  public:
   SafeBrowsingServiceTest()
-      : SafeBrowsingServiceTest(/*enable_hash_prefix_realtime=*/std::nullopt) {}
+      : SafeBrowsingServiceTest(/*enable_hash_prefix_realtime=*/std::nullopt,
+                                /*enable_suspicious_site_warnings=*/false) {}
 
-  explicit SafeBrowsingServiceTest(
-      std::optional<bool> enable_hash_prefix_realtime)
+  SafeBrowsingServiceTest(std::optional<bool> enable_hash_prefix_realtime,
+                          bool enable_suspicious_site_warnings)
       : browser_state_(new web::FakeBrowserState()) {
     std::vector<base::test::FeatureRef> enabled_features;
     std::vector<base::test::FeatureRef> disabled_features;
@@ -255,10 +257,12 @@ class SafeBrowsingServiceTest : public PlatformTest,
         disabled_features.push_back(safe_browsing::kHashPrefixRealTimeLookups);
       }
     }
+    if (enable_suspicious_site_warnings) {
+      enabled_features.push_back(safe_browsing::kSuspiciousSiteWarnings);
+    }
     scoped_feature_list_.InitWithFeatures(enabled_features, disabled_features);
 
-    // TODO(crbug.com/362791941): Handle v4 references.
-    store_factory_ = new safe_browsing::TestV4StoreFactory();
+    store_factory_ = new safe_browsing::TestSBStoreFactory();
     safe_browsing::SBDatabase::RegisterStoreFactoryForTest(
         base::WrapUnique(store_factory_.get()));
 
@@ -295,14 +299,16 @@ class SafeBrowsingServiceTest : public PlatformTest,
             base::BindRepeating(
                 []() -> network::mojom::NetworkContext* { return nullptr; }),
             v5_cache_.get(), ohttp_key_service_.get(),
-            /*webui_delegate=*/nullptr);
+            /*webui_delegate=*/nullptr,
+            /*profile_mode_suffix=*/"Regular");
     safe_browsing_client_->set_hash_real_time_service(
         hash_real_time_service_.get());
 
     v5_get_hash_protocol_manager_ =
         std::make_unique<safe_browsing::V5GetHashProtocolManager>(
             safe_browsing_service_->GetURLLoaderFactory(),
-            safe_browsing::GetTestSBProtocolConfig(), v5_cache_.get());
+            safe_browsing::GetTestSBProtocolConfig(), v5_cache_.get(),
+            /*webui_delegate=*/nullptr);
     safe_browsing_client_->set_v5_get_hash_protocol_manager(
         v5_get_hash_protocol_manager_.get());
 
@@ -348,6 +354,25 @@ class SafeBrowsingServiceTest : public PlatformTest,
         safe_browsing::RTLookupResponse::ThreatInfo::SOCIAL_ENGINEERING);
     threat_info->set_cache_duration_sec(100);
     threat_info->set_cache_expression_using_match_type(bad_url.GetHost() + "/");
+    threat_info->set_cache_expression_match_type(
+        safe_browsing::RTLookupResponse::ThreatInfo::COVERING_MATCH);
+    verdict_cache_manager_->CacheRealTimeUrlVerdict(response,
+                                                    base::Time::Now());
+  }
+
+  // Caches `suspicious_url` as a warnable suspicious site (`ThreatInfo::WARN`
+  // + `ThreatInfo::SOCIAL_ENGINEERING`) in `VerdictCacheManager`.
+  void MarkUrlAsRealTimeSuspicious(const GURL& suspicious_url) {
+    safe_browsing::RTLookupResponse response;
+    safe_browsing::RTLookupResponse::ThreatInfo* threat_info =
+        response.add_threat_info();
+    threat_info->set_verdict_type(
+        safe_browsing::RTLookupResponse::ThreatInfo::WARN);
+    threat_info->set_threat_type(
+        safe_browsing::RTLookupResponse::ThreatInfo::SOCIAL_ENGINEERING);
+    threat_info->set_cache_duration_sec(100);
+    threat_info->set_cache_expression_using_match_type(
+        suspicious_url.GetHost() + "/");
     threat_info->set_cache_expression_match_type(
         safe_browsing::RTLookupResponse::ThreatInfo::COVERING_MATCH);
     verdict_cache_manager_->CacheRealTimeUrlVerdict(response,
@@ -451,7 +476,7 @@ class SafeBrowsingServiceTest : public PlatformTest,
   raw_ptr<safe_browsing::TestV4GetHashProtocolManagerFactory, DanglingUntriaged>
       v4_get_hash_factory_;
   // Owned by SBDatabase.
-  raw_ptr<safe_browsing::TestV4StoreFactory, DanglingUntriaged> store_factory_;
+  raw_ptr<safe_browsing::TestSBStoreFactory, DanglingUntriaged> store_factory_;
   scoped_refptr<HostContentSettingsMap> host_content_settings_map_;
   std::unique_ptr<safe_browsing::VerdictCacheManager> verdict_cache_manager_;
 };
@@ -937,7 +962,8 @@ class SafeBrowsingServiceHashPrefixEnabledTest
     : public SafeBrowsingServiceTest {
  public:
   SafeBrowsingServiceHashPrefixEnabledTest()
-      : SafeBrowsingServiceTest(/*enable_hash_prefix_realtime=*/true) {}
+      : SafeBrowsingServiceTest(/*enable_hash_prefix_realtime=*/true,
+                                /*enable_suspicious_site_warnings=*/false) {}
 };
 
 // Verifies that Safe Browsing hash prefix metrics are correctly recorded and
@@ -981,7 +1007,8 @@ class SafeBrowsingServiceHashPrefixDisabledTest
     : public SafeBrowsingServiceTest {
  public:
   SafeBrowsingServiceHashPrefixDisabledTest()
-      : SafeBrowsingServiceTest(/*enable_hash_prefix_realtime=*/false) {}
+      : SafeBrowsingServiceTest(/*enable_hash_prefix_realtime=*/false,
+                                /*enable_suspicious_site_warnings=*/false) {}
 };
 
 // Verifies that Safe Browsing hash prefix metrics are correctly recorded and
@@ -1019,6 +1046,43 @@ TEST_P(SafeBrowsingServiceHashPrefixDisabledTest, HashPrefixDisabled) {
       /*expected_bucket_count=*/1);
 
   task_environment_.RunUntilIdle();
+}
+
+class SafeBrowsingServiceSuspiciousSiteTest : public SafeBrowsingServiceTest {
+ public:
+  SafeBrowsingServiceSuspiciousSiteTest()
+      : SafeBrowsingServiceTest(/*enable_hash_prefix_realtime=*/std::nullopt,
+                                /*enable_suspicious_site_warnings=*/true) {}
+};
+
+// Tests that a real-time `WARN` verdict for `SOCIAL_ENGINEERING` allows the
+// navigation to proceed while notifying `SafeBrowsingClient` of a suspicious
+// site warning when Enhanced Safe Browsing and `kSuspiciousSiteWarnings` are
+// enabled.
+TEST_P(SafeBrowsingServiceSuspiciousSiteTest, RealTimeWarnableSuspiciousSite) {
+  TestUrlCheckerClient client(safe_browsing_service_.get(),
+                              browser_state_.get(),
+                              safe_browsing_client_.get());
+
+  // Wait for an initial result to ensure the Safe Browsing database has
+  // finished initializing before caching real-time verdicts.
+  GURL safe_url(kSafePage);
+  client.CheckUrlWithAsyncChecker(safe_url);
+  client.WaitForResult();
+
+  pref_service_.SetBoolean(prefs::kSafeBrowsingEnhanced, true);
+
+  GURL suspicious_url("https://suspicious.test/login.html");
+  MarkUrlAsRealTimeSuspicious(suspicious_url);
+  client.CheckUrlWithAsyncChecker(suspicious_url);
+  EXPECT_TRUE(client.result_pending());
+  client.WaitForResult();
+  EXPECT_FALSE(client.result_pending());
+  EXPECT_FALSE(client.url_is_unsafe());
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return safe_browsing_client_->on_suspicious_site_warning_triggered_called();
+  }));
+  EXPECT_EQ(suspicious_url, safe_browsing_client_->last_suspicious_site_url());
 }
 
 // Verifies that Safe Browsing preference metrics are correctly recorded when
@@ -1061,6 +1125,9 @@ INSTANTIATE_TEST_SUITE_P(All,
                          ::testing::Bool());
 INSTANTIATE_TEST_SUITE_P(All,
                          SafeBrowsingServiceHashPrefixDisabledTest,
+                         ::testing::Bool());
+INSTANTIATE_TEST_SUITE_P(All,
+                         SafeBrowsingServiceSuspiciousSiteTest,
                          ::testing::Bool());
 
 using SafeBrowsingServiceInitializationTest = PlatformTest;

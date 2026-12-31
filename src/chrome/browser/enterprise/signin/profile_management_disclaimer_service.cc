@@ -45,11 +45,13 @@
 #include "chrome/browser/ui/profiles/profile_colors_util.h"
 #include "chrome/browser/ui/profiles/profile_picker.h"
 #include "chrome/browser/ui/signin/signin_view_controller.h"
+#include "chrome/browser/ui/webui/signin/signin_policy_fetch_tracker.h"
 #include "chrome/browser/ui/webui/signin/signin_utils.h"
 #include "chrome/browser/ui/window_feature_controller/window_feature_controller.h"
 #include "chrome/common/channel_info.h"
 #include "chrome/common/chrome_switches.h"
 #include "components/device_signals/core/browser/pref_names.h"
+#include "components/policy/core/browser/cloud/user_cloud_management_status_fetcher.h"
 #include "components/policy/core/browser/signin/profile_separation_policies.h"
 #include "components/policy/core/browser/signin/user_cloud_signin_restriction_policy_fetcher.h"
 #include "components/policy/core/common/features.h"
@@ -66,9 +68,8 @@
 
 namespace {
 
-// TODO(b/537182192): Replace with a P-link.
 constexpr char kSignalsDisclaimerLearnMoreURL[] =
-    "https://support.google.com/chrome/a/answer/16191236";
+    "https://support.google.com/chrome/a?p=managed_profile_signals";
 
 bool CanTryPolicyRegistration(std::optional<base::Time> last_failure_time) {
   if (!last_failure_time) {
@@ -160,8 +161,7 @@ void ProfileManagementDisclaimerService::MaybeResetAcceptManagementDisclaimer(
   }
 }
 
-ProfileManagementDisclaimerService::ResetableState::ResetableState() =
-    default;
+ProfileManagementDisclaimerService::ResetableState::ResetableState() = default;
 
 ProfileManagementDisclaimerService::ResetableState::~ResetableState() {
   callbacks.Notify(profile_to_continue_in.get(),
@@ -176,6 +176,13 @@ void ProfileManagementDisclaimerService::EnsureManagedProfileForAccount(
   state_->callbacks.AddUnsafe(std::move(callback));
   state_->cancelable = false;
   MaybeShowEnterpriseManagementDisclaimer(account_id, access_point);
+}
+
+void ProfileManagementDisclaimerService::AddCallbackForTesting(
+    base::OnceCallback<void(Profile*, bool)> callback) {
+  CHECK_IS_TEST();
+  CHECK(callback);
+  state_->callbacks.AddUnsafe(std::move(callback));
 }
 
 const CoreAccountId& ProfileManagementDisclaimerService::
@@ -243,8 +250,9 @@ void ProfileManagementDisclaimerService::
   }
   state_->access_point = access_point;
 
-  // Wait for the current disclaimer to be closed.
-  if (state_->profile_creation_controller) {
+  // Wait for the current disclaimer or in-flight status fetch to complete.
+  if (state_->profile_creation_controller ||
+      state_->is_fetching_management_status) {
     return;
   }
 
@@ -305,8 +313,45 @@ void ProfileManagementDisclaimerService::
   if (!CanTryPolicyRegistration(
           signin_prefs_.GetPolicyDisclaimerLastRegistrationFailureTime(
               info.GetGaiaId()))) {
-    OnRegisteredForPolicy(/*is_from_cached_registration_result=*/true,
+    OnRegisteredForPolicy(account_id,
+                          /*is_from_cached_registration_result=*/true,
                           /*is_managed_account=*/false);
+    return;
+  }
+
+  if (policy::features::IsMigrateSecureConnectApiToDmServerEnabled()) {
+    state_->is_fetching_management_status = true;
+    if (profile_separation_policies_for_testing_.has_value() ||
+        user_choice_for_testing_.has_value() || auto_accept_management_) {
+      if (!auto_accept_management_) {
+        CHECK_IS_TEST();
+      }
+      policy::UserManagementStatus status;
+      status.is_account_managed = true;
+      status.is_chrome_profile_management_enabled = true;
+
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE,
+          base::BindOnce(
+              &ProfileManagementDisclaimerService::OnManagementStatusFetched,
+              weak_ptr_factory_.GetWeakPtr(),
+              state_->weak_ptr_factory.GetWeakPtr(), account_id, status,
+              profile_separation_policies_for_testing_.value_or(
+                  policy::ProfileSeparationPolicies())));
+      return;
+    }
+    policy::UserCloudManagementStatusFetcher::FetchStatusAndPolicies(
+        policy::UserCloudManagementStatusFetcher::Caller::
+            kProfileManagementDisclaimer,
+        g_browser_process->browser_policy_connector()
+            ->device_management_service(),
+        g_browser_process->system_network_context_manager()
+            ->GetSharedURLLoaderFactory(),
+        GetIdentityManager(), account_id, /*should_fetch_policies=*/true,
+        base::BindOnce(
+            &ProfileManagementDisclaimerService::OnManagementStatusFetched,
+            weak_ptr_factory_.GetWeakPtr(),
+            state_->weak_ptr_factory.GetWeakPtr(), account_id));
     return;
   }
 
@@ -319,7 +364,8 @@ void ProfileManagementDisclaimerService::
           .value_or(false);
 
   if (has_cached_successful_registration_result) {
-    OnRegisteredForPolicy(/*is_from_cached_registration_result=*/true,
+    OnRegisteredForPolicy(account_id,
+                          /*is_from_cached_registration_result=*/true,
                           /*is_managed_account=*/true);
     return;
   }
@@ -327,12 +373,12 @@ void ProfileManagementDisclaimerService::
   // Create a new tracker for the account, if it doesn't exist yet or if it had
   // a cached failure. This will also reset any cached failure.
   policy_fetch_tracker_by_account_id_[account_id] =
-      TurnSyncOnHelperPolicyFetchTracker::CreateInstance(
-          &profile_.get(), info.GetCoreAccountInfo());
+      SigninPolicyFetchTracker::CreateInstance(&profile_.get(),
+                                               info.GetCoreAccountInfo());
 
   policy_fetch_tracker_by_account_id_[account_id]->RegisterForPolicy(
       base::BindOnce(&ProfileManagementDisclaimerService::OnRegisteredForPolicy,
-                     weak_ptr_factory_.GetWeakPtr(),
+                     weak_ptr_factory_.GetWeakPtr(), account_id,
                      /*is_from_cached_registration_result=*/false),
       !IsSigninRegistration(*state_->access_point));
 }
@@ -481,51 +527,118 @@ void ProfileManagementDisclaimerService::HandleDeviceSignalsDisclaimerChoice(
   }
 }
 
-void ProfileManagementDisclaimerService::OnRegisteredForPolicy(
-    bool is_from_cached_registration_result,
+void ProfileManagementDisclaimerService::UpdatePolicyRegistrationFailureTime(
+    const GaiaId& gaia_id,
+    bool is_managed_account,
+    bool update_failure_time_on_unmanaged) {
+  if (!enable_management_disclaimer_ || gaia_id.empty()) {
+    return;
+  }
+  if (is_managed_account) {
+    signin_prefs_.ClearPolicyDisclaimerLastRegistrationFailureTime(gaia_id);
+  } else if (update_failure_time_on_unmanaged) {
+    signin_prefs_.SetPolicyDisclaimerLastRegistrationFailureTime(
+        gaia_id, base::Time::Now());
+  }
+}
+
+bool ProfileManagementDisclaimerService::IsEligibleForManagementDisclaimer(
     bool is_managed_account) {
   if (!enable_management_disclaimer_) {
-    Reset();
+    return false;
+  }
+  if (!state_ || state_->account_id.empty()) {
+    return false;
+  }
+  if (GetExtendedAccountInfo(state_->account_id).GetGaiaId().empty()) {
+    return false;
+  }
+  return is_managed_account;
+}
+
+bool ProfileManagementDisclaimerService::MaybeAutoAcceptManagement() {
+  if (!auto_accept_management_) {
+    return false;
+  }
+  // When auto-accepting management, directly record the user acceptance and
+  // signal success without showing the disclaimer dialog.
+  enterprise_util::SetUserAcceptedAccountManagement(&profile_.get(), true);
+  OnManagedProfileCreationResult(base::ok<Profile*>(&profile_.get()),
+                                 /*profile_creation_required_by_policy=*/false);
+  return true;
+}
+
+void ProfileManagementDisclaimerService::OnManagementStatusFetched(
+    base::WeakPtr<ResetableState> state_weak_ptr,
+    const CoreAccountId& account_id,
+    std::optional<policy::UserManagementStatus> status,
+    policy::ProfileSeparationPolicies profile_separation_policies) {
+  // Ensure the fetched management status corresponds to the active state and
+  // account currently being evaluated. This protects against stale callbacks if
+  // `Reset()`, an account switch, or signout occurred while the asynchronous
+  // network fetch was in flight.
+  if (!state_weak_ptr || !state_ || state_->account_id != account_id) {
     return;
   }
+  state_->is_fetching_management_status = false;
+
+  const bool is_managed_account =
+      status.has_value() && status->CanBeSubjectedToEnterprisePolicies();
   GaiaId gaia_id = GetExtendedAccountInfo(state_->account_id).GetGaiaId();
-  // If the account has been removed in the meantime, reset the state.
-  if (gaia_id.empty()) {
-    state_->profile_to_continue_in = nullptr;
-    Reset();
-    return;
-  }
-  if (!is_managed_account) {
-    if (!is_from_cached_registration_result) {
-      signin_prefs_.SetPolicyDisclaimerLastRegistrationFailureTime(
-          gaia_id, base::Time::Now());
+  UpdatePolicyRegistrationFailureTime(
+      gaia_id, is_managed_account,
+      /*update_failure_time_on_unmanaged=*/true);
+
+  if (!IsEligibleForManagementDisclaimer(is_managed_account)) {
+    if (gaia_id.empty()) {
+      state_->profile_to_continue_in = nullptr;
     }
     Reset();
     return;
   }
-  signin_prefs_.ClearPolicyDisclaimerLastRegistrationFailureTime(gaia_id);
 
-  if (auto_accept_management_) {
-    enterprise_util::SetUserAcceptedAccountManagement(&profile_.get(), true);
-    OnManagedProfileCreationResult(
-        base::ok<Profile*>(&profile_.get()),
-        /*profile_creation_required_by_policy=*/false);
+  if (MaybeAutoAcceptManagement()) {
+    return;
+  }
+
+  OnProfileSeparationPoliciesFetched(std::move(profile_separation_policies));
+}
+
+void ProfileManagementDisclaimerService::OnRegisteredForPolicy(
+    const CoreAccountId& account_id,
+    bool is_from_cached_registration_result,
+    bool is_managed_account) {
+  // Ensure the fetched management status corresponds to the account currently
+  // being evaluated. This protects against cross-account race conditions where
+  // an account switch or signout occurred while the asynchronous network fetch
+  // was in flight.
+  if (!state_ || state_->account_id != account_id) {
+    return;
+  }
+
+  GaiaId gaia_id = GetExtendedAccountInfo(state_->account_id).GetGaiaId();
+  UpdatePolicyRegistrationFailureTime(gaia_id, is_managed_account,
+                                      /*update_failure_time_on_unmanaged=*/
+                                      !is_from_cached_registration_result);
+
+  if (!IsEligibleForManagementDisclaimer(is_managed_account)) {
+    if (gaia_id.empty()) {
+      state_->profile_to_continue_in = nullptr;
+    }
+    Reset();
+    return;
+  }
+
+  if (MaybeAutoAcceptManagement()) {
     return;
   }
 
   if (profile_separation_policies_for_testing_.has_value() ||
       user_choice_for_testing_.has_value()) {
     CHECK_IS_TEST();
-    state_->profile_creation_controller =
-        ManagedProfileCreationController::CreateManagedProfileForTesting(
-            &profile_.get(), GetExtendedAccountInfo(state_->account_id),
-            // The access point always has a value if the account_id is set.
-            *state_->access_point,
-            base::BindOnce(&ProfileManagementDisclaimerService::
-                               OnManagedProfileCreationResult,
-                           weak_ptr_factory_.GetWeakPtr()),
-            profile_separation_policies_for_testing_,
-            user_choice_for_testing_);
+    OnProfileSeparationPoliciesFetched(
+        profile_separation_policies_for_testing_.value_or(
+            policy::ProfileSeparationPolicies()));
     return;
   }
 
@@ -555,6 +668,23 @@ void ProfileManagementDisclaimerService::OnProfileSeparationPoliciesFetched(
     Reset();
     return;
   }
+  CHECK(state_->access_point.has_value());
+
+  if (profile_separation_policies_for_testing_.has_value() ||
+      user_choice_for_testing_.has_value()) {
+    CHECK_IS_TEST();
+    state_->profile_creation_controller =
+        ManagedProfileCreationController::CreateManagedProfileForTesting(
+            &profile_.get(), GetExtendedAccountInfo(state_->account_id),
+            *state_->access_point,
+            base::BindOnce(&ProfileManagementDisclaimerService::
+                               OnManagedProfileCreationResult,
+                           weak_ptr_factory_.GetWeakPtr()),
+            profile_separation_policies_for_testing_.value_or(
+                std::move(profile_separation_policies)),
+            user_choice_for_testing_);
+    return;
+  }
 
   state_->profile_creation_controller =
       ManagedProfileCreationController::CreateManagedProfile(
@@ -575,6 +705,15 @@ void ProfileManagementDisclaimerService::OnManagedProfileCreationResult(
   }
   state_->profile_creation_required_by_policy =
       profile_creation_required_by_policy;
+
+  // In the new flow (`kMigrateSecureConnectApiToDmServer`), we should never
+  // register for policies nor fetch policies.
+  if (policy::features::IsMigrateSecureConnectApiToDmServerEnabled()) {
+    CHECK(!policy_fetch_tracker_by_account_id_.contains(state_->account_id));
+    Reset();
+    return;
+  }
+
   auto& policy_fetch_tracker =
       policy_fetch_tracker_by_account_id_[state_->account_id];
   if (state_->profile_to_continue_in && policy_fetch_tracker) {

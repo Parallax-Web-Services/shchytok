@@ -31,6 +31,7 @@
 #include "media/base/media_switches.h"
 #include "media/capture/video/video_capture_device_descriptor.h"
 #include "net/cookies/site_for_cookies.h"
+#include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "url/origin.h"
 
 namespace content {
@@ -48,7 +49,7 @@ void GotSalt(const std::string& frame_salt,
              MediaDeviceSaltAndOriginCallback callback,
              bool are_persistent_device_ids_allowed,
              const std::string& salt) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   std::string device_id_salt = salt;
   if (!are_persistent_device_ids_allowed) {
     device_id_salt += frame_salt;
@@ -130,7 +131,7 @@ MediaDeviceSaltAndOrigin MediaDeviceSaltAndOrigin::Empty() {
 
 void GetMediaDeviceSaltAndOrigin(GlobalRenderFrameHostId render_frame_host_id,
                                  MediaDeviceSaltAndOriginCallback callback) {
-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
   RenderFrameHostImpl* frame_host =
       RenderFrameHostImpl::FromID(render_frame_host_id);
   if (!frame_host) {
@@ -152,9 +153,14 @@ void GetMediaDeviceSaltAndOrigin(GlobalRenderFrameHostId render_frame_host_id,
   WebContents* web_contents = WebContents::FromRenderFrameHost(frame_host);
   bool is_background = web_contents && web_contents->IsNeverComposited();
   std::string frame_salt = frame_host->GetMediaDeviceIDSaltBase();
+  // Copy the storage key instead of passing `frame_host->GetStorageKey()`
+  // directly: the embedder's `GetMediaDeviceIDSalt()` may synchronously
+  // dispatch UI/observer notifications (e.g., for site data access) that
+  // destroy `frame_host`, invalidating a reference into `frame_host`.
+  blink::StorageKey storage_key = frame_host->GetStorageKey();
 
   GetContentClient()->browser()->GetMediaDeviceIDSalt(
-      frame_host, site_for_cookies, frame_host->GetStorageKey(),
+      frame_host, site_for_cookies, storage_key,
       base::BindOnce(&GotSalt, std::move(frame_salt), std::move(origin),
                      has_focus, is_background, std::move(source_id),
                      std::move(callback)));
@@ -271,9 +277,10 @@ void GetRawDeviceIDForMediaStreamHMAC(
     std::string hmac_device_id,
     scoped_refptr<base::SequencedTaskRunner> task_runner,
     OptionalDeviceIdCallback callback) {
-  DCHECK_CURRENTLY_ON(BrowserThread::IO);
-  DCHECK(stream_type == MediaStreamType::DEVICE_AUDIO_CAPTURE ||
-         stream_type == MediaStreamType::DEVICE_VIDEO_CAPTURE);
+  CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M160);
+  CHECK(stream_type == MediaStreamType::DEVICE_AUDIO_CAPTURE ||
+            stream_type == MediaStreamType::DEVICE_VIDEO_CAPTURE,
+        base::NotFatalUntil::M160);
   MediaDeviceType device_type = ConvertToMediaDeviceType(stream_type);
   GetRawDeviceIDForMediaDeviceHMAC(device_type, std::move(salt_and_origin),
                                    std::move(hmac_device_id),
@@ -286,7 +293,7 @@ void GetRawDeviceIDForMediaDeviceHMAC(
     std::string hmac_device_id,
     scoped_refptr<base::SequencedTaskRunner> task_runner,
     OptionalDeviceIdCallback callback) {
-  DCHECK_CURRENTLY_ON(BrowserThread::IO);
+  CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M160);
   MediaDevicesManager::BoolDeviceTypes requested_types;
   requested_types[static_cast<size_t>(device_type)] = true;
   MediaStreamManager::GetInstance()->media_devices_manager()->EnumerateDevices(

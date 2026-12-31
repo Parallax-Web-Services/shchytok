@@ -34,8 +34,6 @@
 #include "base/task/thread_pool.h"
 #include "base/timer/timer.h"
 #include "base/trace_event/trace_event.h"
-#include "chrome/browser/apps/app_service/app_service_proxy.h"
-#include "chrome/browser/apps/app_service/app_service_proxy_factory.h"
 #include "chrome/browser/apps/app_service/browser_app_launcher.h"
 #include "chrome/browser/apps/app_service/policy_util.h"
 #include "chrome/browser/apps/platform_apps/app_load_service.h"
@@ -46,7 +44,6 @@
 #include "chrome/browser/ash/login/demo_mode/demo_setup_controller.h"
 #include "chrome/browser/ash/policy/core/browser_policy_connector_ash.h"
 #include "chrome/browser/ash/system_web_apps/system_web_app_manager.h"
-#include "chrome/browser/metrics/chrome_metrics_service_accessor.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/ui/ash/system/system_tray_client_impl.h"
 #include "chrome/browser/ui/ash/system_web_apps/system_web_app_ui_utils.h"
@@ -56,7 +53,6 @@
 #include "chromeos/ash/components/growth/growth_metrics.h"
 #include "chromeos/ash/components/system/statistics_provider.h"
 #include "chromeos/constants/chromeos_features.h"
-#include "components/account_manager_core/pref_names.h"
 #include "components/application_locale_storage/application_locale_storage.h"
 #include "components/language/core/browser/pref_names.h"
 #include "components/policy/core/common/policy_pref_names.h"
@@ -65,6 +61,7 @@
 #include "components/services/app_service/public/cpp/app_launch_params.h"
 #include "components/services/app_service/public/cpp/app_launch_util.h"
 #include "components/services/app_service/public/cpp/app_types.h"
+#include "components/session_manager/core/session.h"
 #include "components/user_manager/user.h"
 #include "components/user_manager/user_manager.h"
 #include "components/variations/synthetic_trials.h"
@@ -250,7 +247,7 @@ std::vector<CountryCodeAndFullNamePair> GetSortedCountryCodeAndNamePairList(
   UErrorCode error_code = U_ZERO_ERROR;
   std::unique_ptr<icu::Collator> collator(
       icu::Collator::createInstance(error_code));
-  DCHECK(U_SUCCESS(error_code));
+  CHECK(U_SUCCESS(error_code), base::NotFatalUntil::M160);
 
   std::sort(result.begin(), result.end(),
             [&collator](const CountryCodeAndFullNamePair& pair1,
@@ -282,7 +279,7 @@ std::string DemoSession::DemoConfigToString(
 // static
 DemoSession::DemoModeConfig DemoSession::GetDemoConfig(
     const PrefService& local_state) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M160);
 
   if (g_force_demo_config.has_value())
     return *g_force_demo_config;
@@ -541,13 +538,12 @@ DemoSession::~DemoSession() {
 
 // static
 
-void DemoSession::InstallDemoResources() {
-  DCHECK(components_->resources_component_loaded());
+void DemoSession::InstallDemoResources(const AccountId& account_id) {
+  CHECK(components_->resources_component_loaded(), base::NotFatalUntil::M160);
 
-  Profile* const profile = ProfileManager::GetActiveUserProfile();
-  DCHECK(profile);
-  const base::FilePath downloads =
-      file_manager::util::GetDownloadsFolderForProfile(profile);
+  const user_manager::User& user =
+      CHECK_DEREF(user_manager::UserManager::Get()->FindUser(account_id));
+  const base::FilePath downloads = file_manager::util::GetDownloadsFolder(user);
   auto install_media = base::BindOnce(
       &InstallDemoMedia, components_->resources_component_path(), downloads);
 
@@ -598,8 +594,7 @@ void DemoSession::OnSessionStateChanged() {
       if (features::IsDemoModeSecondaryGoogleAccountSigninAllowedFalse()) {
         // Prevent users from signing in with their own account.
         ProfileManager::GetActiveUserProfile()->GetPrefs()->SetBoolean(
-            account_manager::prefs::kSecondaryGoogleAccountSigninAllowed,
-            false);
+            policy::policy_prefs::kSecondaryGoogleAccountSigninAllowed, false);
       }
 
       RestoreDefaultLocaleForNextSession();
@@ -644,8 +639,11 @@ void DemoSession::OnSessionStateChanged() {
                            weak_ptr_factory_.GetWeakPtr()));
       }
 
-      EnsureResourcesLoaded(base::BindOnce(&DemoSession::InstallDemoResources,
-                                           weak_ptr_factory_.GetWeakPtr()));
+      EnsureResourcesLoaded(base::BindOnce(
+          &DemoSession::InstallDemoResources, weak_ptr_factory_.GetWeakPtr(),
+          CHECK_DEREF(
+              session_manager::SessionManager::Get()->GetActiveSession())
+              .account_id()));
 
       // When the session successfully starts, we record the action
       // DemoMode.DemoSessionStarts.
@@ -660,8 +658,9 @@ void DemoSession::OnSessionStateChanged() {
 }
 
 base::FilePath DemoSession::GetDemoAppComponentPath() {
-  DCHECK(components_);
-  DCHECK(!components_->default_app_component_path().empty());
+  CHECK(components_, base::NotFatalUntil::M160);
+  CHECK(!components_->default_app_component_path().empty(),
+        base::NotFatalUntil::M160);
   return base::FilePath(
       GetSwitchOrDefault(switches::kDemoModeSwaContentDirectory,
                          components_->default_app_component_path().value()));
@@ -677,7 +676,9 @@ DemoSession::GetBlockingTaskRunnerForTest() {
 }
 
 void DemoSession::OnLocalFilesCleanupCompleted() {
-  InstallDemoResources();
+  InstallDemoResources(
+      CHECK_DEREF(session_manager::SessionManager::Get()->GetActiveSession())
+          .account_id());
 }
 
 void DemoSession::OnDemoAppComponentLoaded() {
@@ -722,7 +723,8 @@ void DemoSession::ShowSplashScreen(base::FilePath image_path) {
 }
 
 void DemoSession::ConfigureAndStartSplashScreen() {
-  const std::string current_locale = application_locale_storage_->Get();
+  const std::string current_locale(
+      application_locale_storage_->GetTag().tag_string());
   base::FilePath localized_image_path = components_->resources_component_path()
                                             .Append(kSplashScreensPath)
                                             .Append(current_locale + ".jpg");
@@ -773,7 +775,7 @@ void DemoSession::RestoreDefaultLocaleForNextSession() {
     return;
   }
   Profile* profile = ProfileManager::GetActiveUserProfile();
-  DCHECK(profile);
+  CHECK(profile, base::NotFatalUntil::M160);
   const std::string current_locale =
       profile->GetPrefs()->GetString(language::prefs::kApplicationLocale);
   if (current_locale.empty()) {

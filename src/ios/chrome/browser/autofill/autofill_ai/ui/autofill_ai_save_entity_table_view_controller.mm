@@ -4,6 +4,8 @@
 
 #import "ios/chrome/browser/autofill/autofill_ai/ui/autofill_ai_save_entity_table_view_controller.h"
 
+#import <vector>
+
 #import "base/apple/foundation_util.h"
 #import "base/strings/sys_string_conversions.h"
 #import "components/autofill/core/browser/filling/field_filling_util.h"
@@ -17,7 +19,6 @@
 #import "ios/chrome/browser/shared/ui/table_view/cells/table_view_text_header_footer_item.h"
 #import "ios/chrome/browser/shared/ui/table_view/table_view_utils.h"
 #import "ios/chrome/common/ui/colors/semantic_color_names.h"
-#import "ios/chrome/grit/ios_strings.h"
 #import "ui/base/l10n/l10n_util.h"
 
 namespace {
@@ -114,8 +115,9 @@ TableViewTextHeaderFooterView* GetHeaderView(UITableView* table_view,
   // Old entity to compare against.
   std::optional<autofill::EntityInstance> _oldEntity;
 
-  // User email to display in the footer.
-  std::u16string _userEmail;
+  // Footer text and tappable link URLs pushed by the mediator.
+  NSString* _footerText;
+  NSArray<CrURL*>* _footerURLs;
 
   // Diffable data source for the table view.
   UITableViewDiffableDataSource<NSNumber*, TableViewItem*>* _dataSource;
@@ -180,13 +182,26 @@ TableViewTextHeaderFooterView* GetHeaderView(UITableView* table_view,
 #pragma mark - Public Methods
 
 - (void)setNewEntity:(autofill::EntityInstance)newEntity
-           oldEntity:(std::optional<autofill::EntityInstance>)oldEntity
-           userEmail:(const std::u16string&)userEmail {
+           oldEntity:(std::optional<autofill::EntityInstance>)oldEntity {
   _newEntity = std::move(newEntity);
   _oldEntity = std::move(oldEntity);
-  _userEmail = userEmail;
   if (self.viewLoaded) {
     [self loadModel];
+  }
+}
+
+- (void)setFooterText:(NSString*)footerText urls:(NSArray<CrURL*>*)urls {
+  if ((footerText == _footerText || [_footerText isEqualToString:footerText]) &&
+      autofill::AreCrURLArraysEqual(_footerURLs, urls)) {
+    return;
+  }
+  _footerText = [footerText copy];
+  _footerURLs = [urls copy];
+  if (self.viewLoaded && _dataSource) {
+    NSDiffableDataSourceSnapshot<NSNumber*, TableViewItem*>* snapshot =
+        _dataSource.snapshot;
+    [snapshot reloadSectionsWithIdentifiers:@[ @(SectionIdentifierFooter) ]];
+    [_dataSource applySnapshot:snapshot animatingDifferences:NO];
   }
 }
 
@@ -217,16 +232,12 @@ TableViewTextHeaderFooterView* GetHeaderView(UITableView* table_view,
   SectionIdentifier sectionIdentifier =
       [self sectionIdentifierForSection:section];
 
-  if (sectionIdentifier == SectionIdentifierFooter) {
+  if (sectionIdentifier == SectionIdentifierFooter && _footerText.length > 0) {
     TableViewLinkHeaderFooterView* footer =
         DequeueTableViewHeaderFooter<TableViewLinkHeaderFooterView>(tableView);
     footer.delegate = self;
-    if ([self isSaveToWallet]) {
-      GURL url = [self isUpdateDialog] ? autofill::GetGoogleWalletPassesURL()
-                                       : autofill::GetManageYourInfoURL();
-      footer.urls = @[ [[CrURL alloc] initWithGURL:url] ];
-    }
-    [footer setText:[self footerText]
+    footer.urls = _footerURLs;
+    [footer setText:_footerText
           withColor:[UIColor colorNamed:kTextSecondaryColor]];
     return footer;
   }
@@ -288,26 +299,6 @@ TableViewTextHeaderFooterView* GetHeaderView(UITableView* table_view,
 // current dialog is the `Save` dialog.
 - (BOOL)isUpdateDialog {
   return _oldEntity.has_value();
-}
-
-- (BOOL)isSaveToWallet {
-  return _newEntity.has_value() &&
-         _newEntity->record_type() ==
-             autofill::EntityInstance::RecordType::kServerWallet;
-}
-
-- (NSString*)footerText {
-  if ([self isSaveToWallet]) {
-    if ([self isUpdateDialog]) {
-      return autofill::GetUpdateEntitySavedInWalletFooterText(
-          base::SysUTF16ToNSString(_userEmail));
-    } else {
-      return autofill::GetSaveEntityToWalletFooterText(
-          base::SysUTF16ToNSString(_userEmail));
-    }
-  } else {
-    return l10n_util::GetNSString(IDS_IOS_AUTOFILL_AI_FOOTER_SAVE_TO_DEVICE);
-  }
 }
 
 #pragma mark - TableViewLinkHeaderFooterItemDelegate

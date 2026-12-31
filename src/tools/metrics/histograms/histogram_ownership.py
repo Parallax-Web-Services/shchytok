@@ -15,6 +15,7 @@ from xml.etree import ElementTree as ET
 
 import setup_modules  # pylint: disable=unused-import
 
+
 import chromium_src.tools.metrics.common.path_util as path_util
 import chromium_src.tools.metrics.histograms.histogram_paths as histogram_paths
 import chromium_src.tools.metrics.histograms.merge_xml as merge_xml
@@ -27,7 +28,7 @@ def PrintOwners(root):
     if node.tag == 'histograms':
       histograms = node
       break
-  assert histograms
+  assert histograms is not None
 
   for histogram in histograms:
     if histogram.tag != 'histogram':

@@ -14,6 +14,7 @@
 #include "base/logging.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/strings/string_util.h"
+#include "base/task/sequenced_task_runner.h"
 #include "components/payments/content/content_payment_request_delegate.h"
 #include "components/payments/content/has_enrolled_instrument_query_factory.h"
 #include "components/payments/content/payment_app.h"
@@ -136,8 +137,11 @@ constexpr char kTimeToCheckoutShowToCompleteSuccessfullyHistogramName[] =
 
 PaymentRequest::PaymentRequest(
     std::unique_ptr<ContentPaymentRequestDelegate> delegate,
-    mojo::PendingReceiver<mojom::PaymentRequest> receiver)
-    : DocumentService(*delegate->GetRenderFrameHost(), std::move(receiver)),
+    mojo::PendingReceiver<mojom::PaymentRequest> receiver,
+    base::SelfDeletingPassKey key)
+    : DocumentService(*delegate->GetRenderFrameHost(),
+                      std::move(receiver),
+                      key),
       WebContentsObserver(content::WebContents::FromRenderFrameHost(
           delegate->GetRenderFrameHost())),
       log_(web_contents()),
@@ -185,6 +189,12 @@ void PaymentRequest::Init(
 
   if (is_initialized_) {
     log_.Error(errors::kAttemptedInitializationTwice);
+    ResetAndDeleteThis();
+    return;
+  }
+
+  if (!web_contents() || web_contents()->WasDiscarded()) {
+    RecordFirstAbortReason(JourneyLogger::ABORT_REASON_OTHER);
     ResetAndDeleteThis();
     return;
   }
@@ -563,6 +573,13 @@ void PaymentRequest::UpdateWith(mojom::PaymentDetailsPtr details) {
     return;
   }
 
+  bool is_resolving_promise_passed_into_show_method = !spec_->IsInitialized();
+  if (is_resolving_promise_passed_into_show_method && !details->error.empty()) {
+    log_.Error(errors::kInvalidState);
+    ResetAndDeleteThis();
+    return;
+  }
+
   if (state()->selected_app() && state()->IsPaymentAppInvoked() &&
       state()->selected_app()->IsWaitingForPaymentDetailsUpdate()) {
     state()->selected_app()->UpdateWith(
@@ -571,8 +588,6 @@ void PaymentRequest::UpdateWith(mojom::PaymentDetailsPtr details) {
             base::BindRepeating(&PaymentApp::IsValidForPaymentMethodIdentifier,
                                 state()->selected_app()->AsWeakPtr())));
   }
-
-  bool is_resolving_promise_passed_into_show_method = !spec_->IsInitialized();
 
   // spec_->UpdateWith() can synchronously trigger observers that destroy the
   // payment window's WebContents and delete `this`.
@@ -958,8 +973,16 @@ void PaymentRequest::OnPaymentResponseAvailable(
   // apps request a CVC, so they are always interactive at this point. A payment
   // handler may elect to be non-interactive by not showing a confirmation page
   // to the user.
-  if (delegate_->IsInteractive())
+  if (delegate_->IsInteractive()) {
+    // ShowProcessingSpinner() can synchronously change view visibility and
+    // trigger re-entrant teardown of the document or WebContents, deleting
+    // `this`.
+    auto weak_this = weak_ptr_factory_.GetWeakPtr();
     delegate_->ShowProcessingSpinner();
+    if (!weak_this) {
+      return;
+    }
+  }
 
   client_->OnPaymentResponse(std::move(response));
 }
@@ -1004,21 +1027,13 @@ void PaymentRequest::OnPayerInfoSelected(mojom::PayerDetailPtr payer_info) {
 }
 
 void PaymentRequest::OnInternalError(const std::string& error_message) {
-  // If |client_| is not bound, then the object is already being destroyed as
-  // a result of a renderer event.
-  if (!client_.is_bound()) {
-    return;
-  }
-
-  RecordFirstAbortReason(JourneyLogger::ABORT_REASON_INTERNAL_ERROR);
-
-  client_->OnError(mojom::PaymentErrorReason::NOT_SUPPORTED, error_message);
-
-  if (observer_for_testing_) {
-    observer_for_testing_->OnInternalError();
-  }
-
-  ResetAndDeleteThis();
+  // To avoid tearing down the PaymentRequest class while it or its delegate
+  // may still be on the call stack (e.g., during ShowDialog() or if showing
+  // the dialog triggers a synchronous browser window resize), post the error
+  // handling and self-deletion asynchronously.
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(&PaymentRequest::OnInternalErrorImpl,
+                                weak_ptr_factory_.GetWeakPtr(), error_message));
 }
 
 void PaymentRequest::SetWindowSizeCheckRejectionReason(
@@ -1121,6 +1136,21 @@ void PaymentRequest::ReadyToCommitNavigation(
   RecordFirstAbortReason(is_user_initiated
                              ? JourneyLogger::ABORT_REASON_USER_NAVIGATION
                              : JourneyLogger::ABORT_REASON_MERCHANT_NAVIGATION);
+}
+
+void PaymentRequest::WasDiscarded() {
+  // WebContentsImpl::Discard() notifies observers even when
+  // FrameTree::Discard() declines the discard (e.g., pending-commit
+  // navigation), leaving WebContents::WasDiscarded() false.
+  if (!web_contents() || !web_contents()->WasDiscarded()) {
+    return;
+  }
+  // Under kWebContentsDiscard, discarding a tab preserves the RenderFrameHost
+  // and its DocumentServices until the next reload. Tear down the
+  // PaymentRequest immediately so it and its dialog cannot outlive the
+  // discarded document.
+  RecordFirstAbortReason(JourneyLogger::ABORT_REASON_OTHER);
+  ResetAndDeleteThis();
 }
 
 void PaymentRequest::WillBeDestroyed(
@@ -1279,6 +1309,24 @@ void PaymentRequest::OnAbortResult(bool aborted) {
     RecordFirstAbortReason(JourneyLogger::ABORT_REASON_ABORTED_BY_MERCHANT);
     state_->OnAbort();
   }
+}
+
+void PaymentRequest::OnInternalErrorImpl(const std::string& error_message) {
+  // If |client_| is not bound, then the object is already being destroyed as
+  // a result of a renderer event.
+  if (!client_.is_bound()) {
+    return;
+  }
+
+  RecordFirstAbortReason(JourneyLogger::ABORT_REASON_INTERNAL_ERROR);
+
+  client_->OnError(mojom::PaymentErrorReason::NOT_SUPPORTED, error_message);
+
+  if (observer_for_testing_) {
+    observer_for_testing_->OnInternalError();
+  }
+
+  ResetAndDeleteThis();
 }
 
 void PaymentRequest::ShowErrorMessageAndAbortPayment() {

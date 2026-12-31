@@ -30,6 +30,7 @@
 
 #include <complex>
 #include <memory>
+#include <numbers>
 
 #include "base/check_op.h"
 #include "base/compiler_specific.h"
@@ -132,10 +133,8 @@ std::unique_ptr<FFTFrame> FFTFrame::CreateInterpolatedFrame(
 }
 
 void FFTFrame::ScaleFFT(float factor) {
-  vector_math::Vsmul(real_data_.as_span(), factor, real_data_.as_span(),
-                     real_data_.size());
-  vector_math::Vsmul(imag_data_.as_span(), factor, imag_data_.as_span(),
-                     imag_data_.size());
+  vector_math::Vsmul(real_data_.as_span(), factor, real_data_.as_span());
+  vector_math::Vsmul(imag_data_.as_span(), factor, imag_data_.as_span());
 }
 
 void FFTFrame::InterpolateFrequencyComponents(const FFTFrame& frame1,
@@ -218,26 +217,26 @@ void FFTFrame::InterpolateFrequencyComponents(const FFTFrame& frame1,
     last_phase2 = phase2;
 
     // Unwrap phase deltas
-    if (delta_phase1 > kPiDouble) {
+    if (delta_phase1 > std::numbers::pi) {
       delta_phase1 -= kTwoPiDouble;
     }
-    if (delta_phase1 < -kPiDouble) {
+    if (delta_phase1 < -std::numbers::pi) {
       delta_phase1 += kTwoPiDouble;
     }
-    if (delta_phase2 > kPiDouble) {
+    if (delta_phase2 > std::numbers::pi) {
       delta_phase2 -= kTwoPiDouble;
     }
-    if (delta_phase2 < -kPiDouble) {
+    if (delta_phase2 < -std::numbers::pi) {
       delta_phase2 += kTwoPiDouble;
     }
 
     // Blend group-delays
-    double delta_phase_blend;
+    double delta_phase_blend = 0.0;
 
-    if (delta_phase1 - delta_phase2 > kPiDouble) {
+    if (delta_phase1 - delta_phase2 > std::numbers::pi) {
       delta_phase_blend =
           s1 * delta_phase1 + s2 * (kTwoPiDouble + delta_phase2);
-    } else if (delta_phase2 - delta_phase1 > kPiDouble) {
+    } else if (delta_phase2 - delta_phase1 > std::numbers::pi) {
       delta_phase_blend =
           s1 * (kTwoPiDouble + delta_phase1) + s2 * delta_phase2;
     } else {
@@ -247,10 +246,10 @@ void FFTFrame::InterpolateFrequencyComponents(const FFTFrame& frame1,
     phase_accum += delta_phase_blend;
 
     // Unwrap
-    if (phase_accum > kPiDouble) {
+    if (phase_accum > std::numbers::pi) {
       phase_accum -= kTwoPiDouble;
     }
-    if (phase_accum < -kPiDouble) {
+    if (phase_accum < -std::numbers::pi) {
       phase_accum += kTwoPiDouble;
     }
 
@@ -284,10 +283,10 @@ double FFTFrame::ExtractAverageGroupDelay() {
     last_phase = phase;
 
     // Unwrap
-    if (delta_phase < -kPiDouble) {
+    if (delta_phase < -std::numbers::pi) {
       delta_phase += kTwoPiDouble;
     }
-    if (delta_phase > kPiDouble) {
+    if (delta_phase > std::numbers::pi) {
       delta_phase -= kTwoPiDouble;
     }
 
@@ -349,18 +348,11 @@ void FFTFrame::Multiply(const FFTFrame& frame) {
   const AudioFloatArray& real2 = frame2.RealData();
   const AudioFloatArray& imag2 = frame2.ImagData();
 
-  const unsigned packed_size = real1.size();
   float real0 = real1[0];
   float imag0 = imag1[0];
 
-  DCHECK_GE(real1.size(), packed_size);
-  DCHECK_GE(imag1.size(), packed_size);
-  DCHECK_GE(real2.size(), packed_size);
-  DCHECK_GE(imag2.size(), packed_size);
-
   vector_math::Zvmul(real1.as_span(), imag1.as_span(), real2.as_span(),
-                     imag2.as_span(), real1.as_span(), imag1.as_span(),
-                     packed_size);
+                     imag2.as_span(), real1.as_span(), imag1.as_span());
 
   // Multiply the packed DC/nyquist component
   real1[0] = real0 * real2[0];

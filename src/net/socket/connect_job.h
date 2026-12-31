@@ -7,10 +7,10 @@
 
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <variant>
 
+#include "base/containers/flat_set.h"
 #include "base/containers/span.h"
 #include "base/functional/callback_forward.h"
 #include "base/functional/callback_helpers.h"
@@ -145,7 +145,7 @@ using OnHostResolutionCallback =
     base::RepeatingCallback<OnHostResolutionCallbackResult(
         const HostPortPair& host_port_pair,
         const HostResolverEndpointsOrServiceEndpoints& endpoint_results,
-        const std::set<std::string>& aliases)>;
+        const base::flat_set<std::string>& aliases)>;
 
 using OnConnectJobCompleteCallback = base::OnceCallback<void(int)>;
 
@@ -222,6 +222,14 @@ class NET_EXPORT_PRIVATE ConnectJob {
   StreamSocket* socket() { return socket_.get(); }
 
   void ChangePriority(RequestPriority priority);
+
+  // Detaches the ConnectJob from its delegate, which will not be notified of
+  // anything else, and stops the timeout timer. If the ConnectJob is still in
+  // progress, it logs that it was aborted when destroyed. Used when the
+  // ConnectJob may be destroyed after its delegate. The ConnectJob must be
+  // destroyed before returning to the message loop, as it will CHECK if it
+  // tries to notify the delegate.
+  void DetachDelegate();
 
   // Begins connecting the socket.  Returns OK on success, ERR_IO_PENDING if it
   // cannot complete synchronously without blocking, or another net error code
@@ -317,7 +325,7 @@ class NET_EXPORT_PRIVATE ConnectJob {
   }
 
   void SetSocket(std::unique_ptr<StreamSocket> socket,
-                 std::optional<std::set<std::string>> dns_aliases);
+                 std::optional<base::flat_set<std::string>> dns_aliases);
   void NotifyDelegateOfCompletion(int rv);
   void NotifyDelegateOfProxyAuth(const HttpResponseInfo& response,
                                  HttpAuthController* auth_controller,

@@ -9,16 +9,23 @@
 
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
+#include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
 #include "chrome/browser/ui/content_settings/content_setting_image_model.h"
 #include "chrome/browser/ui/content_settings/content_setting_image_view_delegate.h"
 #include "chrome/browser/ui/views/toolbar/mock_webui_toolbar_control_delegate.h"
 #include "chrome/grit/generated_resources.h"
-#include "chrome/test/base/chrome_render_view_host_test_harness.h"
+#include "chrome/test/base/testing_profile.h"
+#include "chrome/test/views/chrome_views_test_base.h"
+#include "components/content_settings/core/common/features.h"
 #include "content/public/browser/page.h"
+#include "content/public/test/test_renderer_host.h"
+#include "content/public/test/web_contents_tester.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/base/l10n/l10n_util.h"
+#include "ui/views/test/widget_test.h"
+#include "ui/views/widget/widget.h"
 
 namespace {
 
@@ -92,14 +99,15 @@ class MockContentSettingImageModel : public FakeContentSettingImageModel {
 
 }  // namespace
 
-class WebUIContentSettingImageControlTest
-    : public ChromeRenderViewHostTestHarness {
+class WebUIContentSettingImageControlTest : public ChromeViewsTestBase {
  public:
   void SetUp() override {
-    ChromeRenderViewHostTestHarness::SetUp();
+    ChromeViewsTestBase::SetUp();
 
+    web_contents_ =
+        content::WebContentsTester::CreateTestWebContents(&profile_, nullptr);
     delegate_ = std::make_unique<TestDelegate>();
-    delegate_->SetWebContents(web_contents());
+    delegate_->SetWebContents(web_contents_.get());
     control_ =
         std::make_unique<WebUIContentSettingImageControl>(delegate_.get());
   }
@@ -107,15 +115,25 @@ class WebUIContentSettingImageControlTest
   void TearDown() override {
     control_.reset();
     delegate_.reset();
-    ChromeRenderViewHostTestHarness::TearDown();
+    web_contents_.reset();
+    ChromeViewsTestBase::TearDown();
   }
 
+  content::WebContents* web_contents() { return web_contents_.get(); }
+
   void CloseBubble() { control_->bubble_reopen_suppressor_.CloseForTesting(); }
+  void ObserveBubbleWidget(views::Widget* widget, ImageType type) {
+    control_->bubble_reopen_suppressor_.Observe(widget);
+    control_->last_tracked_bubble_type_ = type;
+  }
   void SetCurrentBubbleType(std::optional<ImageType> type) {
     control_->last_tracked_bubble_type_ = type;
   }
 
  protected:
+  content::RenderViewHostTestEnabler rvh_test_enabler_;
+  TestingProfile profile_;
+  std::unique_ptr<content::WebContents> web_contents_;
   std::unique_ptr<TestDelegate> delegate_;
   std::unique_ptr<WebUIContentSettingImageControl> control_;
 };
@@ -208,6 +226,53 @@ TEST_F(WebUIContentSettingImageControlTest,
   EXPECT_EQ(ImageType::kPopups, popup_state->type);
   EXPECT_FALSE(popup_state->is_blocked);
   EXPECT_EQ(u"Popup Tooltip", popup_state->tooltip);
+}
+
+// The camera/mic indicator is always drawn by the Permissions Dashboard on the
+// left-hand side, while the sensor indicator is drawn on the left-hand side
+// only while the corresponding feature is enabled (falling back to a
+// right-hand-side content setting image when disabled).
+TEST_F(WebUIContentSettingImageControlTest,
+       ProcessContentSettingState_ActivityIndicators) {
+  const struct TestCase {
+    bool enable_lhs_indicators;
+    std::vector<ImageType> expected_types;
+  } kTestCases[] = {
+      {false, {ImageType::kSensors}},
+      {true, {}},
+  };
+
+  for (const auto& test_case : kTestCases) {
+    SCOPED_TRACE(test_case.enable_lhs_indicators);
+
+    // A `ScopedFeatureList` can only be initialized once, so it has to be
+    // re-created on every iteration.
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitWithFeatureState(
+        content_settings::features::kLeftHandSideSensorActivityIndicators,
+        test_case.enable_lhs_indicators);
+
+    std::vector<std::unique_ptr<ContentSettingImageModel>> models;
+    auto media_model_ptr = std::make_unique<FakeContentSettingImageModel>(
+        ImageType::kMediaStream, ContentSettingsType::MEDIASTREAM_CAMERA);
+    auto* media_model = media_model_ptr.get();
+    models.push_back(std::move(media_model_ptr));
+    auto sensors_model_ptr = std::make_unique<FakeContentSettingImageModel>(
+        ImageType::kSensors, ContentSettingsType::SENSORS);
+    auto* sensors_model = sensors_model_ptr.get();
+    models.push_back(std::move(sensors_model_ptr));
+
+    control_->InitForTesting(std::move(models));
+
+    media_model->set_visible(true);
+    sensors_model->set_visible(true);
+
+    auto state = control_->ProcessContentSettingState(web_contents());
+    ASSERT_EQ(test_case.expected_types.size(), state.size());
+    for (size_t i = 0; i < state.size(); ++i) {
+      EXPECT_EQ(test_case.expected_types[i], state[i]->type);
+    }
+  }
 }
 
 TEST_F(WebUIContentSettingImageControlTest, ShowContentSettingsBubble) {
@@ -347,9 +412,6 @@ TEST_F(WebUIContentSettingImageControlTest,
   auto state1 = control_->ProcessContentSettingState(web_contents());
   ASSERT_EQ(1u, state1.size());
   EXPECT_TRUE(state1[0]->should_run_animation);
-
-  // WebUI finishes animation and calls OnContentSettingImageAnimationEnded.
-  control_->OnContentSettingImageAnimationEnded(ImageType::kPopups);
 
   // Second update: animation has already run, so AnnounceAlert should not be
   // called again.
@@ -523,4 +585,46 @@ TEST_F(WebUIContentSettingImageControlTest, IsContentSettingImageVisible) {
   delegate_->set_should_hide(true);
   control_->ProcessContentSettingState(web_contents());
   EXPECT_FALSE(control_->IsContentSettingImageVisible(0));
+}
+
+TEST_F(WebUIContentSettingImageControlTest, AutoCloseBubbleWhenHidden) {
+  std::vector<std::unique_ptr<ContentSettingImageModel>> models;
+  auto cookies_model_ptr = std::make_unique<FakeContentSettingImageModel>(
+      ImageType::kCookies, ContentSettingsType::COOKIES);
+  auto* cookies_model = cookies_model_ptr.get();
+  cookies_model->set_visible(true);
+  models.push_back(std::move(cookies_model_ptr));
+
+  auto notifications_model_ptr = std::make_unique<FakeContentSettingImageModel>(
+      ImageType::kNotifications, ContentSettingsType::NOTIFICATIONS);
+  auto* notifications_model = notifications_model_ptr.get();
+  notifications_model->set_visible(true);
+  models.push_back(std::move(notifications_model_ptr));
+
+  control_->InitForTesting(std::move(models));
+  control_->ProcessContentSettingState(web_contents());
+
+  auto widget = CreateTestWidget(views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+  widget->Show();
+
+  // Hiding one model does not close a different model's bubble.
+  ObserveBubbleWidget(widget.get(), ImageType::kCookies);
+  ASSERT_TRUE(control_->IsBubbleShowing(0));
+  notifications_model->set_visible(false);
+  control_->ProcessContentSettingState(web_contents());
+  EXPECT_FALSE(widget->IsClosed());
+  EXPECT_TRUE(control_->IsBubbleShowing(0));
+
+  // Hiding the model whose bubble is open closes that bubble.
+  notifications_model->set_visible(true);
+  control_->ProcessContentSettingState(web_contents());
+  ObserveBubbleWidget(widget.get(), ImageType::kNotifications);
+  ASSERT_TRUE(control_->IsBubbleShowing(1));
+
+  views::test::WidgetDestroyedWaiter bubble_destroyed_waiter(widget.get());
+  notifications_model->set_visible(false);
+  control_->ProcessContentSettingState(web_contents());
+  EXPECT_TRUE(widget->IsClosed());
+  bubble_destroyed_waiter.Wait();
+  EXPECT_FALSE(control_->IsBubbleShowing(1));
 }

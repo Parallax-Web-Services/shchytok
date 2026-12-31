@@ -19,7 +19,6 @@ import org.chromium.base.TimeUtils;
 import org.chromium.base.shared_preferences.SharedPreferencesManager;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
-import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.magic_stack.ModuleDelegate.ModuleType;
 import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
 import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
@@ -110,9 +109,6 @@ public class SetupListManager
                     ModuleType.ADDRESS_BAR_PLACEMENT_PROMO);
     // TODO(crbug.com/469425754): Deprecate module and cleanup related logic.
     // ModuleType.DEFAULT_BROWSER_PROMO,
-    // ModuleType.SIGN_IN_PROMO,
-    // ModuleType.SAVE_PASSWORDS_PROMO,
-    // ModuleType.PASSWORD_CHECKUP_PROMO,
 
     private static final Set<Integer> BASE_SETUP_LIST_SET = new HashSet<>(BASE_SETUP_LIST_ORDER);
 
@@ -277,7 +273,7 @@ public class SetupListManager
     }
 
     private static boolean isSetupListAllowed() {
-        return ChromeFeatureList.sAndroidSetupList.isEnabled() && !isFirstRunTriggered();
+        return !isFirstRunTriggered();
     }
 
     /**

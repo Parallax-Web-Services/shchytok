@@ -7,6 +7,7 @@
 #include "base/containers/enum_set.h"
 #include "base/test/scoped_feature_list.h"
 #include "chrome/browser/dictation/features.h"
+#include "chrome/browser/ttc/core/features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
@@ -32,7 +33,10 @@ constexpr auto kDeprecatedToastIds =
     std::to_array<std::underlying_type_t<ToastId>>(
         {/*kLensOverlay=*/4, /*kAddedToComparisonTable=*/6,
          /*kPlusAddressOverride=*/8, /*kMultistepFilterSuggestion=*/31,
-         /*kMultistepFilterSuggestionRecent=*/32});
+         /*kMultistepFilterSuggestionRecent=*/32,
+         // IDs 67-72 are only defined on newer milestones; this merge added
+         // kIndigoWebAndAppActivityOff = 73 to keep its ID.
+         67, 68, 69, 70, 71, 72});
 
 ToastIdEnumSet GetActiveToastIds() {
   auto result = ToastIdEnumSet::All();
@@ -60,8 +64,10 @@ class ToastServiceBrowserTest : public InProcessBrowserTest {
          {multistep_filter::kMultistepFilter, {}},
          {features::kIndigo, {}},
          {autofill::features::kAutofillAmbientAutofill, {}},
+         {autofill::features::kAutofillAmbientAutofillSuppression, {}},
          {autofill::features::kAutofillAtMemory, {}},
-         {dictation::kDictation, {}}},
+         {dictation::kDictation, {}},
+         {ttc::kTtc, {}}},
         /*disabled_features*/ {});
     InProcessBrowserTest::SetUp();
   }

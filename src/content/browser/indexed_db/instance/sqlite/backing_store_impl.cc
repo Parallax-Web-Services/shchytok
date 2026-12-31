@@ -60,13 +60,16 @@ BackingStoreImpl::~BackingStoreImpl() = default;
 // static
 uint64_t BackingStoreImpl::SumSizesOfDatabaseFiles(
     const base::FilePath& directory,
+    bool include_legacy_blobs,
     base::FunctionRef<bool(const base::FilePath&)> filter) {
   uint64_t total_size = 0;
   EnumerateDatabasesInDirectory(directory, [&](const base::FilePath& path) {
     if (filter(path)) {
-      total_size += base::GetFileSize(path).value_or(0) +
-                    base::ComputeDirectorySize(
-                        DatabaseConnection::GetLegacyBlobDirectory(path));
+      total_size += base::GetFileSize(path).value_or(0);
+      if (include_legacy_blobs) {
+        total_size += base::ComputeDirectorySize(
+            DatabaseConnection::GetLegacyBlobDirectory(path));
+      }
     }
   });
   return total_size;
@@ -146,8 +149,9 @@ uint64_t BackingStoreImpl::EstimateSize(bool /*write_in_progress*/) const {
   }
 
   if (!in_memory()) {
-    total_size +=
-        SumSizesOfDatabaseFiles(directory_, [&](const base::FilePath& path) {
+    total_size += SumSizesOfDatabaseFiles(
+        directory_, /*include_legacy_blobs=*/true,
+        [&](const base::FilePath& path) {
           return !already_open_file_names.contains(path.BaseName());
         });
   }
@@ -239,6 +243,13 @@ BackingStoreImpl::CreateOrOpenDatabase(const std::u16string& name) {
   if (auto it = open_connections_.find(name); it != open_connections_.end()) {
     return it->second->CreateDatabaseWrapper();
   }
+  if (auto it = self_destructed_connections_.find(name);
+      it != self_destructed_connections_.end()) {
+    base::UmaHistogramMediumTimes(
+        "IndexedDB.SQLite.ConnectionReopenedAfterDestruction",
+        base::TimeTicks::Now() - it->second);
+    self_destructed_connections_.erase(it);
+  }
   base::FilePath db_path =
       in_memory() ? base::FilePath()
                   : directory_.Append(DatabaseNameToFileName(name));
@@ -278,6 +289,11 @@ void BackingStoreImpl::FlushForTesting() {
     cleanup_task_runner_->PostTask(FROM_HERE, run_loop.QuitClosure());
     run_loop.Run();
   }
+}
+
+void BackingStoreImpl::DestructionGracePeriodElapsed(
+    const std::u16string& name) {
+  self_destructed_connections_[name] = base::TimeTicks::Now();
 }
 
 void BackingStoreImpl::DestroyConnection(const std::u16string& name,

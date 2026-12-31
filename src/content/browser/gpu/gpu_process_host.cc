@@ -151,13 +151,6 @@ static_assert(RESULT_CODE_HUNG == static_cast<int>(gpu::RESULT_CODE_HUNG),
 
 namespace {
 
-#if BUILDFLAG(IS_MAC)
-// If enabled, the GPU process will not inherit the browser process's TCC
-// responsibilities (https://crbug.com/507596239).
-BASE_FEATURE(kMacDisclaimGpuTccResponsibility,
-             base::FEATURE_ENABLED_BY_DEFAULT);
-#endif
-
 // UMA histogram names.
 constexpr char kFallbackEventCause[] = "GPU.FallbackEventCause";
 constexpr char kProcessLifetimeEventsHardwareAccelerated[] =
@@ -293,6 +286,7 @@ static const char* const kSwitchNames[] = {
     switches::kDoubleBufferCompositing,
     switches::kHeadless,
     switches::kEnableLowEndDeviceMode,
+    switches::kDisableDumpWithoutCrashingOnAnglePortabilityMessages,
     switches::kDisableSkiaGraphite,
     switches::kDisableSkiaGraphitePrecompilation,
     switches::kDisableLowEndDeviceMode,
@@ -476,8 +470,7 @@ class GpuSandboxedProcessLauncherDelegate
   bool DisclaimResponsibility() override {
     // Disclaim the GPU process if we've inherited TCC responsibilities from a
     // different (possibly privileged) process.
-    return base::FeatureList::IsEnabled(kMacDisclaimGpuTccResponsibility) &&
-           !base::IsCurrentProcessSelfResponsible();
+    return !base::IsCurrentProcessSelfResponsible();
   }
 #endif
 
@@ -584,18 +577,16 @@ void InitGpuPersistentCacheFileFactoryOnce() {
   }
 }
 
-// True while the OS is ending the user session (Windows logoff, shutdown,
-// restart): it is killing this browser's child processes and refuses to start
-// new ones, which says nothing about the GPU.
-bool IsSessionEnding() {
+}  // anonymous namespace
+
+// static
+bool GpuProcessHost::IsSessionEnding() {
 #if BUILDFLAG(IS_WIN)
   return ::GetSystemMetrics(SM_SHUTTINGDOWN) != 0;
 #else
   return false;
 #endif
 }
-
-}  // anonymous namespace
 
 // static
 bool GpuProcessHost::ValidateHost(GpuProcessHost* host) {
@@ -1412,8 +1403,9 @@ bool GpuProcessHost::LaunchGpuProcess() {
   // Because AppendExtraCommandLineSwitches is called here, we should call
   // LaunchWithoutExtraCommandLineSwitches() instead of Launch for gpu process
   // launch below.
+  // TODO(crbug.com/379869738): Remove GetUnsafeValue.
   GetContentClient()->browser()->AppendExtraCommandLineSwitches(
-      cmd_line.get(), process_->GetData().id);
+      cmd_line.get(), process_->GetData().GetChildProcessId().GetUnsafeValue());
 
   // TODO(kylechar): The command line flags added here should be based on
   // |mode_|.
@@ -1538,9 +1530,5 @@ GpuProcessHost::info_collection_gpu_service() {
   return gpu_host_->info_collection_gpu_service();
 }
 #endif
-
-int GpuProcessHost::GetIDForTesting() const {
-  return process_->GetData().id;
-}
 
 }  // namespace content

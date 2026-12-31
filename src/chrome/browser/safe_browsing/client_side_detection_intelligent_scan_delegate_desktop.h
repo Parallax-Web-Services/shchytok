@@ -5,11 +5,13 @@
 #ifndef CHROME_BROWSER_SAFE_BROWSING_CLIENT_SIDE_DETECTION_INTELLIGENT_SCAN_DELEGATE_DESKTOP_H_
 #define CHROME_BROWSER_SAFE_BROWSING_CLIENT_SIDE_DETECTION_INTELLIGENT_SCAN_DELEGATE_DESKTOP_H_
 
+#include <memory>
+
 #include "base/containers/flat_map.h"
 #include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
 #include "base/unguessable_token.h"
-#include "components/optimization_guide/core/model_execution/feature_keys.h"
+#include "components/optimization_guide/core/feature_registry/feature_keys.h"
 #include "components/optimization_guide/core/model_execution/on_device_capability.h"
 #include "components/optimization_guide/core/model_execution/remote_model_executor.h"
 #include "components/optimization_guide/public/mojom/model_broker.mojom-forward.h"
@@ -52,6 +54,8 @@ class ClientSideDetectionIntelligentScanDelegateDesktop
       bool log_failed_eligibility_reason) override;
   std::optional<base::UnguessableToken> StartIntelligentScan(
       std::string rendered_texts,
+      std::string url,
+      std::optional<std::string> tab_screenshot,
       IntelligentScanDoneCallback callback) override;
   bool CancelIntelligentScan(const base::UnguessableToken& scan_id) override;
   bool ShouldShowScamWarning(
@@ -70,11 +74,13 @@ class ClientSideDetectionIntelligentScanDelegateDesktop
   // Starts listening to the on-device model update through OptimizationGuide.
   // This will be called when the user preferences change and the user is
   // subscribed to Enhanced Safe Browsing. Does nothing if it is already
-  // listening to the on-device model update.
+  // listening to the on-device model update or if the model is already
+  // available.
   void StartListeningToOnDeviceModelUpdate();
   // Stops listening to the on-device model update through OptimizationGuide.
   // Does nothing if it is not listening to the on-device model update.
   void StopListeningToOnDeviceModelUpdate();
+  void RequestOnDeviceModelAssets();
 
   // optimization_guide::OnDeviceModelAvailabilityObserver
   void OnDeviceModelAvailabilityChanged(

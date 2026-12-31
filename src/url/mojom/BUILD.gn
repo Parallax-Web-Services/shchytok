@@ -5,6 +5,7 @@
 import("//mojo/public/tools/bindings/mojom.gni")
 
 mojom("url_mojom_gurl") {
+  generate_rust = true
   generate_blink = true
   generate_java = true
   sources = [ "url.mojom" ]
@@ -31,7 +32,6 @@ mojom("url_mojom_gurl") {
         {
           mojom = "url.mojom.Url"
           cpp = "::blink::KURL"
-          force_serialize = true
         },
       ]
       traits_headers = [
@@ -161,6 +161,4 @@ component("mojom_traits") {
     "//mojo/public/cpp/base:shared_typemap_traits",
     "//url",
   ]
-
-  configs += [ "//build/config/compiler:wexit_time_destructors" ]
 }

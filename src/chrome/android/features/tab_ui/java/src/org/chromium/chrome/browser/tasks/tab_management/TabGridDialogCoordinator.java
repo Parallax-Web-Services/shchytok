@@ -49,6 +49,7 @@ import org.chromium.chrome.browser.tab_ui.RecyclerViewPosition;
 import org.chromium.chrome.browser.tab_ui.TabContentManager;
 import org.chromium.chrome.browser.tab_ui.TabContentManagerThumbnailProvider;
 import org.chromium.chrome.browser.tab_ui.TabListMode;
+import org.chromium.chrome.browser.tab_ui.undo_tab_close_snackbar.UndoBarThrottle;
 import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tasks.tab_management.TabGridDialogMediator.AnimationSourceViewProvider;
 import org.chromium.chrome.browser.tasks.tab_management.TabListEditorCoordinator.CreationMode;
@@ -62,8 +63,8 @@ import org.chromium.chrome.browser.tasks.tab_management.color_picker.TabGroupCol
 import org.chromium.chrome.browser.tasks.tab_management.color_picker.TabGroupColorPickerCoordinator;
 import org.chromium.chrome.browser.tasks.tab_management.color_picker.TabGroupColorPickerCoordinator.TabGroupColorPickerLayoutType;
 import org.chromium.chrome.browser.tasks.tab_management.color_picker.TabGroupColorPickerType;
+import org.chromium.chrome.browser.tasks.tab_management.labels.TabLabeller;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
-import org.chromium.chrome.browser.undo_tab_close_snackbar.UndoBarThrottle;
 import org.chromium.chrome.tab_ui.R;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
 import org.chromium.components.browser_ui.desktop_windowing.DesktopWindowStateManager;
@@ -260,8 +261,7 @@ public class TabGridDialogCoordinator implements TabGridDialogMediator.DialogCon
                             /* tabSwitcherDragHandler= */ null,
                             /* undoBarExplicitTrigger= */ null,
                             mSnackbarManager,
-                            TabListEditorCoordinator.UNLIMITED_SELECTION,
-                            /* isSingleContextMode= */ false);
+                            TabListEditorCoordinator.UNLIMITED_SELECTION);
             mTabListCoordinator.setOnLongPressTabItemEventListener(mMediator);
             mTabListCoordinator.registerItemType(
                     UiType.COLLABORATION_ACTIVITY_MESSAGE,
@@ -374,8 +374,7 @@ public class TabGridDialogCoordinator implements TabGridDialogMediator.DialogCon
                             /* itemPickerSelectionHandler= */ null,
                             /* undoBarExplicitTrigger= */ null,
                             /* componentId= */ null,
-                            TabListEditorCoordinator.UNLIMITED_SELECTION,
-                            /* isSingleContextMode= */ false);
+                            TabListEditorCoordinator.UNLIMITED_SELECTION);
         }
 
         return mTabListEditorCoordinator.getController();
@@ -439,16 +438,17 @@ public class TabGridDialogCoordinator implements TabGridDialogMediator.DialogCon
                         : R.drawable.menu_bg_tinted;
 
         mColorIconPopupWindow =
-                new AnchoredPopupWindow(
-                        mActivity,
-                        decorView,
-                        AppCompatResources.getDrawable(mActivity, bgDrawableId),
-                        root,
-                        new ViewRectProvider(anchorView));
-        mColorIconPopupWindow.addOnDismissListener(onDismissListener);
-        mColorIconPopupWindow.setFocusable(true);
-        mColorIconPopupWindow.setHorizontalOverlapAnchor(true);
-        mColorIconPopupWindow.setVerticalOverlapAnchor(true);
+                new AnchoredPopupWindow.Builder(
+                                mActivity,
+                                decorView,
+                                AppCompatResources.getDrawable(mActivity, bgDrawableId),
+                                () -> root,
+                                new ViewRectProvider(anchorView))
+                        .addOnDismissListener(onDismissListener)
+                        .setFocusable(true)
+                        .setHorizontalOverlapAnchor(true)
+                        .setVerticalOverlapAnchor(true)
+                        .build();
         mColorIconPopupWindow.show();
     }
 

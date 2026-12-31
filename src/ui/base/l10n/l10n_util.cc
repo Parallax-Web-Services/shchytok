@@ -49,7 +49,7 @@
 #include "ui/base/ui_base_paths.h"
 
 #if BUILDFLAG(IS_ANDROID)
-#include "base/android/locale_utils.h"
+#include "base/i18n/android_locale.h"
 #include "ui/base/l10n/l10n_util_android.h"
 #endif
 
@@ -131,7 +131,6 @@ std::u16string GetDisplayNameForLocaleInternal(
 #endif  // BUILDFLAG(IS_IOS)
 }
 
-#if !BUILDFLAG(IS_APPLE)
 // Use --lang and the app pref on Windows.  On Linux, only look at the LC_*/LANG
 // environment variables.
 std::vector<LanguageTag> GetCandidates() {
@@ -146,10 +145,7 @@ std::vector<LanguageTag> GetCandidates() {
   }
 #elif BUILDFLAG(IS_ANDROID)
   // On Android, query java.util.Locale for the default locale.
-  if (std::optional<LanguageTag> language_tag =
-          GetLanguageTagFromString(base::android::GetDefaultLocaleString())) {
-    candidates.push_back(*std::move(language_tag));
-  }
+  candidates.push_back(base::i18n::GetAndroidDefaultLocale());
 #elif defined(USE_GLIB) && !BUILDFLAG(IS_CHROMEOS)
   for (const char* var_name : {"LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"}) {
     const char* val = std::getenv(var_name);
@@ -167,8 +163,6 @@ std::vector<LanguageTag> GetCandidates() {
 #endif  // BUILDFLAG(IS_WIN)
   return candidates;
 }
-
-#endif  // !BUILDFLAG(IS_APPLE)
 
 // Preferred locales are enabled everywhere but Linux systems with GLib. This
 // function parses `preferred_locale` into a `LanguageTag` if they are enabled.
@@ -213,23 +207,7 @@ std::optional<std::string> CheckAndResolveLocale(std::string_view locale,
       });
 }
 
-#if BUILDFLAG(IS_APPLE)
-std::string GetApplicationLocaleInternalMac(std::string_view pref_locale) {
-  std::optional<LanguageTag> preferred_locale_tag =
-      GetPreferredTag(pref_locale);
-
-  // The above should handle all of the cases Chrome normally hits, but for some
-  // unit tests, fallback is needed too.
-  if (!preferred_locale_tag) {
-    return "en-US";
-  }
-
-  return std::string(preferred_locale_tag->tag_string());
-}
-#endif
-
-#if !BUILDFLAG(IS_APPLE)
-std::string GetApplicationLocaleInternalNonMac(std::string_view pref_locale) {
+std::string GetApplicationLocaleInternal(std::string_view pref_locale) {
   // The `preferred_tag` is separated from the other candidates.
   std::optional<LanguageTag> preferred_tag = GetPreferredTag(pref_locale);
   // If `preferred_tag`, it attempts to get a match for it, even if it is not
@@ -261,15 +239,6 @@ std::string GetApplicationLocaleInternalNonMac(std::string_view pref_locale) {
 
   // Fallback to "en-US"
   return IsResourceBundleLocale(GetKnownLanguageTag("en-US")) ? "en-US" : "";
-}
-#endif  // !BUILDFLAG(IS_APPLE)
-
-std::string GetApplicationLocaleInternal(std::string_view pref_locale) {
-#if BUILDFLAG(IS_APPLE)
-  return GetApplicationLocaleInternalMac(pref_locale);
-#else
-  return GetApplicationLocaleInternalNonMac(pref_locale);
-#endif
 }
 
 std::string GetApplicationLocale(std::string_view pref_locale,
@@ -327,24 +296,6 @@ std::u16string GetDisplayNameForLocale(std::string_view locale,
   }
 
   return GetDisplayNameForLocale(*locale_tag, *display_locale_tag, is_for_ui,
-                                 disallow_default);
-}
-
-std::u16string GetDisplayNameForLocaleWithoutCountry(
-    std::string_view locale,
-    std::string_view display_locale,
-    bool is_for_ui,
-    bool disallow_default) {
-  std::optional<LanguageTag> locale_tag = GetLanguageTagFromString(locale);
-  std::optional<LanguageTag> display_locale_tag =
-      GetLanguageTagFromString(display_locale);
-
-  if (!locale_tag || !display_locale_tag) {
-    return std::u16string();
-  }
-
-  return GetDisplayNameForLocale(locale_tag->WithLanguageSubtagOnly(),
-                                 *display_locale_tag, is_for_ui,
                                  disallow_default);
 }
 
@@ -495,11 +446,11 @@ std::u16string GetStringFUTF16(int message_id,
 std::u16string GetStringFUTF16(int message_id,
                                const std::u16string& a,
                                size_t* offset) {
-  DCHECK(offset);
+  CHECK(offset, base::NotFatalUntil::M163);
   std::vector<size_t> offsets;
   std::vector<std::u16string> replacements = {a};
   std::u16string result = GetStringFUTF16(message_id, replacements, &offsets);
-  DCHECK_EQ(1u, offsets.size());
+  CHECK_EQ(1u, offsets.size(), base::NotFatalUntil::M163);
   *offset = offsets[0];
   return result;
 }
@@ -606,6 +557,19 @@ std::vector<std::string> GetAcceptLanguagesForLocale(
   return result;
 }
 
+std::vector<LanguageTag> GetAcceptLanguageTagsForLocale(
+    const LanguageTag& display_locale) {
+  std::vector<LanguageTag> result;
+  for (const LanguageTag& tag : GetAcceptLanguageTags()) {
+    if (!l10n_util::IsLocaleNameTranslated(tag.tag_string(),
+                                           display_locale.tag_string())) {
+      continue;
+    }
+    result.push_back(tag);
+  }
+  return result;
+}
+
 void GetAcceptLanguages(std::vector<std::string>* locale_codes) {
   for (const LanguageTag& tag : GetAcceptLanguageTags()) {
     locale_codes->emplace_back(tag.tag_string());
@@ -627,18 +591,21 @@ bool IsAcceptLanguageDisplayable(std::string_view display_locale,
          l10n_util::IsLocaleNameTranslated(locale, display_locale);
 }
 
-std::vector<std::string> KeepAcceptedLanguages(
-    base::span<const std::string> languages) {
-  std::vector<std::string> filtered_languages;
-  std::ranges::copy_if(languages, std::back_inserter(filtered_languages),
-                       IsPossibleAcceptLanguage);
+std::vector<LanguageTag> KeepAcceptedLanguages(
+    base::span<const LanguageTag> languages) {
+  std::vector<LanguageTag> filtered_languages;
+  std::ranges::copy_if(
+      languages, std::back_inserter(filtered_languages),
+      [](const LanguageTag& language) {
+        return GetAcceptLanguageMatcher().Match(language).has_value();
+      });
   return filtered_languages;
 }
 
 int GetLocalizedContentsWidthInPixels(int pixel_resource_id) {
   int width = 0;
   base::StringToInt(l10n_util::GetStringUTF8(pixel_resource_id), &width);
-  DCHECK_GT(width, 0);
+  CHECK_GT(width, 0, base::NotFatalUntil::M163);
   return width;
 }
 

@@ -61,10 +61,10 @@ deps = {
     'condition': 'non_git_source',
     'objects': [
       {
-        'object_name': 'chromium-bidi/759e84df3c3f81e3538537edf7fb4016a5299c3d45b1d7cc986355508afff192',
-        'sha256sum': '759e84df3c3f81e3538537edf7fb4016a5299c3d45b1d7cc986355508afff192',
-        'size_bytes': 20000150,
-        'generation': 1788961898124777,
+        'object_name': 'chromium-bidi/7da310bf46956828c164237a912a201d21f51220dfbe60df454188dbad75889c',
+        'sha256sum': '7da310bf46956828c164237a912a201d21f51220dfbe60df454188dbad75889c',
+        'size_bytes': 20868481,
+        'generation': 1790681952304657,
         'output_file': 'node_modules.tar.gz',
       },
     ],

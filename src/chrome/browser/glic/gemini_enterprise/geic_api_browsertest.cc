@@ -2,17 +2,28 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <utility>
+
 #include "base/command_line.h"
-#include "base/run_loop.h"
+#include "base/test/metrics/histogram_tester.h"
+#include "base/test/metrics/user_action_tester.h"
 #include "base/test/scoped_feature_list.h"
-#include "chrome/browser/glic/gemini_enterprise/gemini_enterprise.mojom.h"
+#include "chrome/browser/glic/gemini_enterprise/geic_enabling.h"
+#include "chrome/browser/glic/gemini_enterprise/geic_fre.h"
+#include "chrome/browser/glic/gemini_enterprise/geic_pref_names.h"
+#include "chrome/browser/glic/glic_metrics.h"
+#include "chrome/browser/glic/glic_pref_names.h"
+#include "chrome/browser/glic/host/host.h"
 #include "chrome/browser/glic/public/features.h"
+#include "chrome/browser/glic/public/glic_enabling.h"
 #include "chrome/browser/glic/service/glic_instance_impl.h"
 #include "chrome/browser/glic/test_support/glic_api_test.h"
 #include "chrome/browser/glic/test_support/glic_browser_test.h"
-#include "chrome/common/chrome_switches.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/signin/identity_manager_factory.h"
+#include "components/prefs/pref_service.h"
+#include "components/signin/public/identity_manager/identity_test_utils.h"
 #include "content/public/test/browser_test.h"
-#include "mojo/public/cpp/bindings/remote.h"
 
 namespace glic {
 namespace {
@@ -21,20 +32,17 @@ class GlicGeicApiBrowserTest : public GlicApiBrowserTest {
  public:
   GlicGeicApiBrowserTest()
       : GlicApiBrowserTest(GlicTestJsPath("./geic_api_browsertest.js")) {
-    scoped_feature_list_.InitAndEnableFeature(
-        features::kGlicGeminiEnterpriseSettingsEnabled);
+    feature_list_.InitAndEnableFeature(features::kGeic);
   }
 
   void SetUpCommandLine(base::CommandLine* command_line) override {
     GlicApiBrowserTest::SetUpCommandLine(command_line);
-    command_line->AppendSwitchASCII(
-        switches::kGlicGeminiEnterpriseSettingsOverride,
-        "{\"project_id\": \"test-project\", \"app_id\": \"test-app\", "
-        "\"location\": \"test-location\"}");
+    command_line->AppendSwitchASCII(geic::kGeicGuestURLSwitch,
+                                    GetGuestURL().spec());
   }
 
  private:
-  base::test::ScopedFeatureList scoped_feature_list_;
+  base::test::ScopedFeatureList feature_list_;
 };
 
 IN_PROC_BROWSER_TEST_F(GlicGeicApiBrowserTest, testGeicSignInTab) {
@@ -42,28 +50,76 @@ IN_PROC_BROWSER_TEST_F(GlicGeicApiBrowserTest, testGeicSignInTab) {
   ExecuteJsTest();
 }
 
-class GlicGeicConsumerBrowserTest : public GlicApiBrowserTest {
+IN_PROC_BROWSER_TEST_F(GlicGeicApiBrowserTest, testGeicAuthTab) {
+  ASSERT_OK(OpenGlicForActiveTab());
+  ExecuteJsTest();
+}
+
+// GEiC doesn't use the Chrome primary account: the GE web app handles sign-in,
+// and there is no AuthController. Pausing Chrome sign-in leaves the GE guest
+// showing, and the web client can still call the host API.
+IN_PROC_BROWSER_TEST_F(GlicGeicApiBrowserTest, testSignInPauseStateGeic) {
+  ASSERT_OK_AND_ASSIGN(GlicInstanceImpl * instance, OpenGlicForActiveTab());
+  ExecuteJsTest();
+
+  // Pause the sign-in.
+  signin::SetInvalidRefreshTokenForPrimaryAccount(
+      IdentityManagerFactory::GetForProfile(GetProfile()));
+
+  // The web client calls the host API again after the pause.
+  ContinueJsTest();
+  ASSERT_OK(WaitUntilGuestIsShowing());
+  EXPECT_TRUE(instance->host().IsWebClientConnected());
+  EXPECT_TRUE(FindGlicGuestMainFrame());
+}
+
+class GlicGeicFreApiBrowserTest : public GlicGeicApiBrowserTest {
  public:
-  GlicGeicConsumerBrowserTest()
-      : GlicApiBrowserTest(GlicTestJsPath("./geic_api_browsertest.js")) {}
+  GlicGeicFreApiBrowserTest() {
+    geic_fre_feature_list_.InitAndEnableFeature(features::kGeicFre);
+    // Start with neither FRE completed. The GEiC FRE ignores this, since it
+    // can only be completed.
+    glic_test_environment().SetFreStatusForNewProfiles(
+        prefs::FreStatus::kNotStarted);
+  }
+
+ private:
+  base::test::ScopedFeatureList geic_fre_feature_list_;
 };
 
-IN_PROC_BROWSER_TEST_F(GlicGeicConsumerBrowserTest,
-                       NonEnterpriseInstanceRefusesGeminiEnterpriseHandler) {
+// The onboarding API completes the GEiC FRE and skips the consumer-only
+// onboarding steps, but records provider-split onboarding metrics.
+IN_PROC_BROWSER_TEST_F(GlicGeicFreApiBrowserTest,
+                       testGeicSetOnboardingCompleted) {
   ASSERT_OK(OpenGlicForActiveTab());
-  GlicInstanceImpl* instance = GetOnlyGlicInstance();
-  ASSERT_TRUE(instance);
+  ExecuteJsTest();
 
-  mojo::Remote<mojom::GeminiEnterpriseHandler> remote;
-  mojo::PendingReceiver<mojom::GeminiEnterpriseHandler> receiver =
-      remote.BindNewPipeAndPassReceiver();
-  base::RunLoop run_loop;
-  remote.set_disconnect_handler(run_loop.QuitClosure());
+  ASSERT_FALSE(GlicEnabling::HasConsentedForProfile(GetProfile()));
+  base::UserActionTester user_action_tester;
+  base::HistogramTester histogram_tester;
 
-  instance->CreateGeminiEnterpriseHandler(std::move(receiver));
+  ContinueJsTest();
 
-  run_loop.Run();
-  EXPECT_FALSE(remote.is_connected());
+  EXPECT_TRUE(GlicEnabling::HasConsentedForProfile(GetProfile()));
+  EXPECT_EQ(geic::GetFreStatus(GetProfile()),
+            geic::prefs::GeicFreStatus::kCompleted);
+  // The consumer FRE is untouched.
+  EXPECT_EQ(GetProfile()->GetPrefs()->GetInteger(prefs::kGlicCompletedFre),
+            std::to_underlying(prefs::FreStatus::kNotStarted));
+  EXPECT_EQ(1,
+            user_action_tester.GetActionCount("Glic.Onboarding.OptInAccept"));
+  histogram_tester.ExpectUniqueSample("Glic.Fre.Accept.FlowSource",
+                                      OptInFlow::kGlicFre, 1);
+
+  // `OpenGlicForActiveTab()` opens the panel from the top Chrome button.
+  histogram_tester.ExpectUniqueSample(
+      "Glic.Enterprise.Fre.Accept.InvocationSource",
+      mojom::InvocationSource::kTopChromeButton, 1);
+  histogram_tester.ExpectTotalCount("Glic.Consumer.Fre.Accept.InvocationSource",
+                                    0);
+  histogram_tester.ExpectUniqueSample("Glic.Fre.Accept.InvocationSource",
+                                      mojom::InvocationSource::kTopChromeButton,
+                                      1);
 }
 
 }  // namespace

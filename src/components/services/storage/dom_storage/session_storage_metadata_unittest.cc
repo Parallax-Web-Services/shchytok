@@ -28,6 +28,7 @@
 #include "components/services/storage/dom_storage/test_support/dom_storage_database_testing.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/common/dom_storage/session_storage_namespace_id.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
 
 namespace storage {
@@ -35,6 +36,29 @@ namespace {
 
 std::vector<uint8_t> StdStringToUint8Vector(const std::string& s) {
   return std::vector<uint8_t>(s.begin(), s.end());
+}
+
+TEST(SessionStorageNamespaceIdTest, ValidNamespaceIds) {
+  for (const char* namespace_id : {
+           "36356e0b_1627_4492_a474_db76a8996bed",
+           "36356E0B_1627_4492_A474_DB76A8996BED",
+           "36356e0B_1627_4492_A474_db76A8996bEd",
+       }) {
+    EXPECT_TRUE(IsNamespaceIdValid(namespace_id)) << namespace_id;
+  }
+}
+
+TEST(SessionStorageNamespaceIdTest, InvalidNamespaceIds) {
+  for (const char* namespace_id : {
+           "",
+           "36356E0B_1627_4492_A474_DB76A8996BE",
+           "36356E0B_1627_4492_A474_DB76A8996BED0",
+           "36356E0B-1627-4492-A474-DB76A8996BED",
+           "36356E0B_1627_4492-A474_DB76A8996BED",
+           "36356E0B_1627_4492_A474_DB76A8996BEG",
+       }) {
+    EXPECT_FALSE(IsNamespaceIdValid(namespace_id)) << namespace_id;
+  }
 }
 
 class SessionStorageMetadataTest : public base::test::WithFeatureOverride,
@@ -114,11 +138,11 @@ class SessionStorageMetadataTest : public base::test::WithFeatureOverride,
   const DomStorageDatabase::Value kValue4 = StdStringToUint8Vector("data4");
 
   const std::string test_namespace1_id_ =
-      base::Uuid::GenerateRandomV4().AsLowercaseString();
+      blink::AllocateSessionStorageNamespaceId();
   const std::string test_namespace2_id_ =
-      base::Uuid::GenerateRandomV4().AsLowercaseString();
+      blink::AllocateSessionStorageNamespaceId();
   const std::string test_namespace3_id_ =
-      base::Uuid::GenerateRandomV4().AsLowercaseString();
+      blink::AllocateSessionStorageNamespaceId();
 
   const blink::StorageKey test_storage_key1_ =
       blink::StorageKey::CreateFromStringForTesting("http://host1:1/");

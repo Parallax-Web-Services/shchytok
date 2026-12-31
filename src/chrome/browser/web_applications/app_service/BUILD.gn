@@ -14,10 +14,7 @@ source_set("app_service") {
     "web_apps.h",
   ]
 
-  allow_circular_includes_from = []
-
   public_deps = [
-    "//chrome/browser:browser_public_dependencies",
     "//chrome/browser/badging",
     "//chrome/browser/media/webrtc",
     "//chrome/browser/notifications",
@@ -80,6 +77,7 @@ source_set("unit_tests") {
     "//chrome/browser/apps/link_capturing:test_support",
     "//chrome/browser/content_settings:content_settings_factory",
     "//chrome/browser/web_applications",
+    "//chrome/browser/web_applications:features",
     "//chrome/browser/web_applications:web_app_test",
     "//chrome/test:test_support",
     "//components/services/app_service",

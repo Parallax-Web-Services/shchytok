@@ -42,13 +42,6 @@ AtomicString::AtomicString(base::span<const UChar> chars,
                            AtomicStringUCharEncoding encoding)
     : string_(AtomicStringTable::Instance().Add(chars, encoding)) {}
 
-AtomicString::AtomicString(const UChar* chars)
-    : string_(AtomicStringTable::Instance().Add(
-          // SAFETY: safe when `chars` points to a null-terminated cstring.
-          UNSAFE_BUFFERS({base::unchecked, chars,
-                          chars ? LengthOfNullTerminatedString(chars) : 0}),
-          AtomicStringUCharEncoding::kUnknown)) {}
-
 String AtomicString::AddSlowCase(const StringView& string_view) {
   return AtomicStringTable::Instance().Add(string_view);
 }
@@ -61,6 +54,14 @@ String AtomicString::AddSlowCase(String&& string) {
 String AtomicString::AddSlowCase(StringImpl* string) {
   DCHECK(!string->IsAtomic());
   return AtomicStringTable::Instance().Add(string);
+}
+
+AtomicString AtomicString::AddStaticLiteral(const StringImpl* string) {
+  DCHECK(string->IsStatic());
+  DCHECK(string->IsAtomic());
+  return AtomicString(AtomicStringTable::Instance().AddStaticLiteral(
+                          const_cast<StringImpl*>(string)),
+                      StaticAtomTag{});
 }
 
 bool AtomicString::contains(const StringView& value) const {

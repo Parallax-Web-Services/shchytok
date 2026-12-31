@@ -68,10 +68,14 @@ QueueName GetUITaskQueueName(BrowserTaskQueues::QueueType queue_type) {
       return QueueName::UI_USER_INPUT_TQ;
     case BrowserTaskQueues::QueueType::kNavigationNetworkResponse:
       return QueueName::UI_NAVIGATION_NETWORK_RESPONSE_TQ;
+    case BrowserTaskQueues::QueueType::kMainFrameNavigationNetworkResponse:
+      return QueueName::UI_MAIN_FRAME_NAVIGATION_NETWORK_RESPONSE_TQ;
     case BrowserTaskQueues::QueueType::kServiceWorkerStorageControlResponse:
       return QueueName::UI_SERVICE_WORKER_STORAGE_CONTROL_RESPONSE_TQ;
     case BrowserTaskQueues::QueueType::kBeforeUnloadBrowserResponse:
       return QueueName::UI_BEFORE_UNLOAD_BROWSER_RESPONSE_TQ;
+    case BrowserTaskQueues::QueueType::kSubresourceLoaderProxy:
+      return QueueName::UI_SUBRESOURCE_LOADER_PROXY_TQ;
     case BrowserTaskQueues::QueueType::kStartup:
       return QueueName::UI_STARTUP_TQ;
   }
@@ -91,10 +95,14 @@ QueueName GetIOTaskQueueName(BrowserTaskQueues::QueueType queue_type) {
       return QueueName::IO_USER_INPUT_TQ;
     case BrowserTaskQueues::QueueType::kNavigationNetworkResponse:
       return QueueName::IO_NAVIGATION_NETWORK_RESPONSE_TQ;
+    case BrowserTaskQueues::QueueType::kMainFrameNavigationNetworkResponse:
+      return QueueName::IO_MAIN_FRAME_NAVIGATION_NETWORK_RESPONSE_TQ;
     case BrowserTaskQueues::QueueType::kServiceWorkerStorageControlResponse:
       return QueueName::IO_SERVICE_WORKER_STORAGE_CONTROL_RESPONSE_TQ;
     case BrowserTaskQueues::QueueType::kBeforeUnloadBrowserResponse:
       return QueueName::IO_BEFORE_UNLOAD_BROWSER_RESPONSE_TQ;
+    case BrowserTaskQueues::QueueType::kSubresourceLoaderProxy:
+      return QueueName::IO_SUBRESOURCE_LOADER_PROXY_TQ;
     case BrowserTaskQueues::QueueType::kStartup:
       return QueueName::IO_STARTUP_TQ;
   }
@@ -182,10 +190,16 @@ BrowserTaskQueues::BrowserTaskQueues(
   GetBrowserTaskQueue(QueueType::kNavigationNetworkResponse)
       ->SetQueuePriority(BrowserTaskPriority::kHighPriority);
 
+  GetBrowserTaskQueue(QueueType::kMainFrameNavigationNetworkResponse)
+      ->SetQueuePriority(BrowserTaskPriority::kHighestPriority);
+
   GetBrowserTaskQueue(QueueType::kServiceWorkerStorageControlResponse)
       ->SetQueuePriority(BrowserTaskPriority::kHighestPriority);
 
   GetBrowserTaskQueue(QueueType::kBeforeUnloadBrowserResponse)
+      ->SetQueuePriority(BrowserTaskPriority::kHighPriority);
+
+  GetBrowserTaskQueue(QueueType::kSubresourceLoaderProxy)
       ->SetQueuePriority(BrowserTaskPriority::kHighPriority);
 
   if (IsPrioritizeResizeEnabled()) {
@@ -240,20 +254,20 @@ void BrowserTaskQueues::OnStartupComplete() {
   }
 
   // Update ServiceWorker task queue priority.
-  DCHECK_EQ(
+  CHECK_EQ(
       static_cast<BrowserTaskPriority>(
           GetBrowserTaskQueue(QueueType::kServiceWorkerStorageControlResponse)
               ->GetQueuePriority()),
-      BrowserTaskPriority::kHighestPriority);
+      BrowserTaskPriority::kHighestPriority, base::NotFatalUntil::M160);
   GetBrowserTaskQueue(QueueType::kServiceWorkerStorageControlResponse)
       ->SetQueuePriority(BrowserTaskPriority::kHighPriority);
 
   if (startup_queue_prioritized_) {
     // Update Startup task queue priority back to normal priority now that
     // startup has completed.
-    DCHECK_EQ(static_cast<BrowserTaskPriority>(
-                  GetBrowserTaskQueue(QueueType::kStartup)->GetQueuePriority()),
-              BrowserTaskPriority::kHighestPriority);
+    CHECK_EQ(static_cast<BrowserTaskPriority>(
+                 GetBrowserTaskQueue(QueueType::kStartup)->GetQueuePriority()),
+             BrowserTaskPriority::kHighestPriority, base::NotFatalUntil::M160);
     GetBrowserTaskQueue(QueueType::kStartup)
         ->SetQueuePriority(BrowserTaskPriority::kNormalPriority);
     startup_queue_prioritized_ = false;

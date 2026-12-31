@@ -30,7 +30,6 @@ import org.chromium.base.test.util.CriteriaNotSatisfiedException;
 import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.base.test.util.Restriction;
 import org.chromium.chrome.R;
-import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.ntp.NewTabPage;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
@@ -54,10 +53,7 @@ import java.util.concurrent.TimeoutException;
 
 /** Tests for checking whether the media are paused when unplugging the headset */
 @RunWith(ChromeJUnit4ClassRunner.class)
-@CommandLineFlags.Add({
-    MediaSwitches.AUTOPLAY_NO_GESTURE_REQUIRED_POLICY,
-    ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE
-})
+@CommandLineFlags.Add(MediaSwitches.AUTOPLAY_NO_GESTURE_REQUIRED_POLICY)
 @Batch(Batch.PER_CLASS)
 public class MediaSessionTest {
     @Rule
@@ -78,6 +74,7 @@ public class MediaSessionTest {
     @After
     public void tearDown() {
         MediaNotificationManager.resetForTesting();
+        ThreadUtils.runOnUiThreadBlocking(AudioBecomingNoisyReceiver::resetForTesting);
     }
 
     @Test
@@ -130,7 +127,7 @@ public class MediaSessionTest {
 
         Tab tab = mActivityTestRule.getActivityTab();
         mActivityTestRule.loadUrl(getOriginalNativeNtpUrl());
-        NewTabPageTestUtils.waitForNtpLoaded(tab);
+        NewTabPageTestUtils.waitForNativeNtpLoaded(tab);
 
         Assert.assertTrue(tab.getNativePage() instanceof NewTabPage);
 
@@ -156,6 +153,7 @@ public class MediaSessionTest {
     @Before
     public void setUp() {
         mTestServer = mActivityTestRule.getTestServer();
+        ThreadUtils.runOnUiThreadBlocking(AudioBecomingNoisyReceiver::resetForTesting);
     }
 
     private void waitForNotificationReady() {
