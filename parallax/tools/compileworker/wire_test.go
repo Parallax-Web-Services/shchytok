@@ -22,7 +22,7 @@ func TestReleasePlan(t *testing.T) {
 	if got := strings.Join(flags, " "); got != "/O2 /clang:-O2 /Oy- -m64 -msse3 /Brepro -mllvm -instcombine-lower-dbg-declare=0" {
 		t.Fatalf("unexpected worker flags: %v", got)
 	}
-	for _, a := range []string{"@flags", "-m32", "/Yuprecomp.h", "-flto", "-fsanitize=address", "/Zi", "/Z7", "-mllvm", "/Foother.obj", "--target=arm64-pc-windows", "/arch:unknown", "/clang:-fprofile-generate"} {
+	for _, a := range []string{"@flags", "-m32", "/Yuprecomp.h", "-flto", "-fsanitize=address", "-fsanitize=alloc-token", "/Zi", "/Z7", "-mllvm", "/Foother.obj", "--target=arm64-pc-windows", "/arch:unknown", "/clang:-fprofile-generate"} {
 		_, _, output := plan(append(args, a))
 		if output != "" {
 			t.Fatalf("%s must stay local", a)
@@ -34,6 +34,18 @@ func TestReleasePlan(t *testing.T) {
 		}
 	}
 }
+func TestAllocTokenMode(t *testing.T) {
+	args := strings.Fields("/c unit.cc /O2 /Brepro /Founit.obj -fsanitize=alloc-token -Xclang -falloc-token-mode=other")
+	if _, _, out := plan(args); out != "" {
+		t.Fatal("unknown allocation mode must stay local")
+	}
+	args[len(args)-1] = "-falloc-token-mode=typefunchashpointersplit"
+	front, back, out := plan(args)
+	if out == "" || !slices.Equal(front[4:7], args[5:]) || strings.Join(back, " ") != "/O2 /Brepro" {
+		t.Fatalf("unexpected allocation tracking plan: %v %v", front, back)
+	}
+}
+
 func TestRestrictedWorker(t *testing.T) {
 	ir := append(slices.Clone(bitcode), []byte("x86_64-pc-windows-msvc19.52.37032")...)
 	for _, s := range []string{"@flags", "/Foother", "/O2 -Xclang -load", "/c file.cc", "/link", "/O2;echo", "--target=aarch64-pc-windows", "-I../..", strings.Repeat(" ", 2049)} {
@@ -91,6 +103,11 @@ func TestFrames(t *testing.T) {
 }
 
 func TestClangWindowsObject(t *testing.T) {
+	t.Run("regular", func(t *testing.T) { checkWindowsObject(t, false) })
+	t.Run("alloc-token", func(t *testing.T) { checkWindowsObject(t, true) })
+}
+
+func checkWindowsObject(t *testing.T, allocToken bool) {
 	cc, err := filepath.Abs("../../../src/third_party/llvm-build/Release+Asserts/bin/clang-cl")
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +116,7 @@ func TestClangWindowsObject(t *testing.T) {
 		t.Skip("requires the Chromium Linux clang package")
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "unit.cc"), []byte("extern \"C\" int work(int x) { return x * x + 5; }"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "unit.cc"), []byte("extern \"C\" int work(int x) { return x * x + 5; } int *heap(int x) { return new int(x); }"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	run := func(args []string) {
@@ -117,7 +134,13 @@ func TestClangWindowsObject(t *testing.T) {
 		return b
 	}
 	args := strings.Fields("/c unit.cc /Fonative.obj /TP /Brepro /O2 /clang:-O2 -m64 -msse3 -mllvm -split-threshold-for-reg-with-hint=0 /Gy /Gw /WX")
+	if allocToken {
+		args = append(args, "-fsanitize=alloc-token", "-Xclang", "-falloc-token-mode=typefunchashpointersplit")
+	}
 	run(args)
+	if allocToken && !bytes.Contains(read("native.obj"), []byte("__alloc_token_")) {
+		t.Fatal("missing allocation instrumentation")
+	}
 	front, flags, _ := plan(args)
 	run(append(front, "/Founit.bc"))
 	back, err := backend([]byte(strings.Join(flags, " ")), read("unit.bc"))

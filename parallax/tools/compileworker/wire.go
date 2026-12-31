@@ -133,7 +133,13 @@ func plan(args []string) (front []string, back []string, output string) {
 		if norm == "-mllvm" && (i+1 == len(args) || (args[i+1] != "-instcombine-lower-dbg-declare=0" && args[i+1] != "-split-threshold-for-reg-with-hint=0")) {
 			return reject()
 		}
-		if codegen(a) {
+		// Chromium 159's allocation tokens are represented in the IR. Keep
+		// the exact frontend options together. Never forward -Xclang to a worker.
+		if a == "-fsanitize=alloc-token" {
+			if i+2 >= len(args) || args[i+1] != "-Xclang" || args[i+2] != "-falloc-token-mode=typefunchashpointersplit" {
+				return reject()
+			}
+		} else if codegen(a) {
 			back = append(back, a)
 		} else if codegen(norm) {
 			back = append(back, norm)
